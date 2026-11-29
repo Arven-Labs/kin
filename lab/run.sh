@@ -983,7 +983,15 @@ stale_connection() { # modo: rst | silent
   check "o a refez a conversa em ${wait_s} s (conversa cifrada pronta)" test -n "$t_ready"
   [ -n "$t_ready" ] || return
   say a "depois da troca"
-  check "o b recebe a mensagem mandada depois da troca" wait_log b "peer: depois da troca" 30
+  # MEDIÇÃO (branch descartável, P38/P36): espera até 120 s e imprime quando a mensagem chegou ao b; o check segue
+  # exigindo 30 s, então a falha de hoje continua sendo falha (e o passo de logs despeja o log inteiro).
+  local t_got="" k
+  for k in $(seq 120); do
+    logs b | grep -q "peer: depois da troca" && { t_got=$k; break; }
+    sleep 1
+  done
+  echo "  MEDIDO[$mode]: 'depois da troca' chegou ao b em ${t_got:-nunca (120 s)}s depois do envio (conversa refeita no a em ${t_ready}s)"
+  check "o b recebe a mensagem mandada depois da troca em 30 s" test "${t_got:-999}" -le 30
 }
 scenario_stale_connection_rst() {
   echo "== P36 (medição): conexão antiga meio-aberta, o b novo responde RST"
