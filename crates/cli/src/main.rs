@@ -89,8 +89,6 @@ struct Args {
     require_approval: bool,
     /// `--history-limit N` (P26a a, ADR 0010): `None` = flag ausente (vale o padrão do motor, 10 000);
     /// `Some(None)` = `0`, sem teto; `Some(Some(n))` = teto de `n` linhas por contato.
-    #[allow(dead_code)]
-    // esqueleto da etapa 1: só os testes leem; a ligação ao Chat vem na etapa 2
     history_limit: Option<Option<std::num::NonZeroUsize>>,
 }
 
@@ -101,6 +99,17 @@ fn parse_history_limit(text: &str) -> Result<Option<std::num::NonZeroUsize>, Str
         .map_err(|_| {
             format!("--history-limit precisa de um número inteiro (0 = sem teto), recebi {text:?}")
         })
+}
+
+/// Aviso de partida do teto escolhido por `--history-limit`: a poda é destrutiva e sem volta (ADR 0010), e
+/// só quem passou o flag a vê (sem o flag vale o padrão do motor e a partida não diz nada).
+fn history_limit_notice(limit: Option<std::num::NonZeroUsize>) -> String {
+    match limit {
+        Some(n) => format!(
+            "histórico: teto de {n} linhas por contato (as mais antigas são apagadas ao passar, sem volta)"
+        ),
+        None => "histórico: sem teto (o banco cresce sem limite)".to_string(),
+    }
 }
 
 /// O aviso de conversa refeita (P16, auditoria do PR #254, médio 3). O sinal "o outro lado perdeu o estado"
@@ -554,6 +563,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     chat.set_require_invite(!args.open_admission);
     chat.set_require_approval(args.require_approval);
+    if let Some(limit) = args.history_limit {
+        chat.set_history_limit(limit);
+        eprintln!("{}", history_limit_notice(limit));
+    }
     keys::ensure_current_issuer(&identity, chat.certificate())?;
     if let Some(notice) = keys::notice_for(&identity) {
         eprintln!("{notice}");
@@ -1395,6 +1408,21 @@ mod tests {
             panic!("aceitou o flag sem valor");
         };
         assert!(error.contains("--history-limit"), "{error}");
+    }
+
+    /// O aviso diz o teto, que a poda é sem volta, e `0` diz que não há teto (cada texto só aparece no seu caso).
+    #[test]
+    fn history_limit_notice_states_the_cap_and_that_it_cannot_be_undone() {
+        let capped = history_limit_notice(std::num::NonZeroUsize::new(3));
+        assert!(
+            capped.contains("teto de 3 linhas") && capped.contains("sem volta"),
+            "{capped}"
+        );
+        let uncapped = history_limit_notice(None);
+        assert!(
+            uncapped.contains("sem teto") && !uncapped.contains("sem volta"),
+            "{uncapped}"
+        );
     }
 
     // ---- aprovação do convidante na CLI (P18 d PR 2, ADR 0039) ----
