@@ -834,6 +834,7 @@ scenario_history_limit() {
   check "a: apagou h1 e h2" bash -c '! grep -qE "(você|peer): h[12]" <<<"$1"' _ "$(logs a | tail -n +$((na + 1)))"
   nb=$(logs b | wc -l); say b "/history $yb 10"
   check "c (sem o flag): /history lista as 5 linhas (controle)" wait_log_after b "$nb" "histórico com $yb: 5 linhas" 15
+  check "c (sem o flag) não imprime aviso de teto" bash -c '! grep -qE "histórico: (teto|sem teto)" <<<"$1"' _ "$(logs b)"
 }
 
 # Quantas vezes `padrão` aparece no log do container, e espera até `n` vezes (o log de um container
