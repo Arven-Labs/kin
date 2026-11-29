@@ -9821,10 +9821,10 @@ mod tests {
     /// P26a (caracterização): `history_limit()` devolve o que está em vigor. Um `Chat` novo tem o
     /// padrão (10 000, afirmado também como literal para não depender só da constante); depois de
     /// `set_history_limit(None)` devolve `None`; depois de `set_history_limit(Some(3))`, `Some(3)`.
-    /// Falharia se o construtor do `Outbox` (`outbox.rs:166`) iniciasse `history_limit` com outro
-    /// valor (ex.: `None`, ou `NonZeroUsize::new(5_000)`), se a constante `DEFAULT_HISTORY_LIMIT`
-    /// deixasse de ser 10 000 (o literal pega), ou se `Chat::set_history_limit` não repassasse o
-    /// valor ao `Outbox`.
+    /// Falharia se `Outbox::init` (`outbox.rs:166`, que `Chat::new` usa via `Outbox::memory`)
+    /// iniciasse `history_limit` com outro valor (ex.: `None`, ou `NonZeroUsize::new(5_000)`), se a
+    /// constante `DEFAULT_HISTORY_LIMIT` deixasse de ser 10 000 (o literal pega), ou se
+    /// `Chat::set_history_limit` não repassasse o valor ao `Outbox`.
     #[tokio::test]
     async fn chat_history_limit_getter_reports_the_default_and_the_configured_value() {
         let Household { mut bia, .. } = household();
