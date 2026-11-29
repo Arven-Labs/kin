@@ -115,6 +115,7 @@ fn history_limit_notice(limit: Option<std::num::NonZeroUsize>) -> String {
 /// Liga `--history-limit` ao motor na partida (P26a a): só com o flag (`Some`) troca o teto e avisa;
 /// sem ele (`None`) não toca no motor, e vale o padrão dele (10 000 linhas por contato).
 fn apply_history_limit(chat: &mut Chat, flag: Option<Option<std::num::NonZeroUsize>>) {
+    chat.set_history_limit(None);
     if let Some(limit) = flag {
         chat.set_history_limit(limit);
         eprintln!("{}", history_limit_notice(limit));
