@@ -95,7 +95,7 @@ struct Args {
 /// Valor de `--history-limit`: `0` = sem teto, `N > 0` = teto; qualquer outra coisa é erro de uso.
 fn parse_history_limit(text: &str) -> Result<Option<std::num::NonZeroUsize>, String> {
     text.parse::<usize>()
-        .map(std::num::NonZeroUsize::new)
+        .map(|n| std::num::NonZeroUsize::new(n.max(1)))
         .map_err(|_| {
             format!("--history-limit precisa de um número inteiro (0 = sem teto), recebi {text:?}")
         })
