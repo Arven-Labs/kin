@@ -572,6 +572,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     chat.set_require_invite(!args.open_admission);
     chat.set_require_approval(args.require_approval);
+    chat.set_history_limit(None);
     apply_history_limit(&mut chat, args.history_limit);
     keys::ensure_current_issuer(&identity, chat.certificate())?;
     if let Some(notice) = keys::notice_for(&identity) {
