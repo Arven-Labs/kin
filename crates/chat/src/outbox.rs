@@ -802,6 +802,12 @@ impl Outbox {
         self.history_limit = limit;
     }
 
+    /// Teto de linhas do histórico por contato em vigor (P26a): o padrão (`DEFAULT_HISTORY_LIMIT`)
+    /// até alguém chamar [`Outbox::set_history_limit`]; `None` = sem teto.
+    pub(crate) fn history_limit(&self) -> Option<NonZeroUsize> {
+        self.history_limit
+    }
+
     /// Grava `message` no histórico da conversa com `contact` (P10a); `outgoing` = enviei, em vez de
     /// recebi. `false` se esse `(contact, id)` já estava: a primeira gravação vence, então o mesmo
     /// `MessageId` chegando por dois caminhos (direto e espelho) vale uma linha.

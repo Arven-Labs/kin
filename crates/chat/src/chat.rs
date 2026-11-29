@@ -1411,6 +1411,13 @@ impl Chat {
         self.outbox.set_history_limit(limit);
     }
 
+    /// Teto de linhas do histórico **por contato** em vigor: o que [`Chat::set_history_limit`]
+    /// configurou ou, se ninguém chamou, o padrão (`DEFAULT_HISTORY_LIMIT`, em `outbox.rs`);
+    /// `None` = sem teto.
+    pub fn history_limit(&self) -> Option<std::num::NonZeroUsize> {
+        self.outbox.history_limit()
+    }
+
     /// Devices da `identity` com conversa pronta, em ordem de Peer ID. Sai dos certificados das
     /// conversas (a identidade do outro membro), então não há lista separada para ficar velha.
     pub fn devices_of(&self, identity: &IdentityId) -> Vec<PeerId> {
@@ -9810,6 +9817,32 @@ mod tests {
                 (true, "msg 5".to_string())
             ]
         );
+    }
+
+    /// P26a (caracterização): `history_limit()` devolve o que está em vigor. Um `Chat` novo tem o
+    /// padrão; depois de `set_history_limit(None)` devolve `None`; depois de
+    /// `set_history_limit(Some(3))`, `Some(3)`. Duas asserções cobrem o padrão: a 1ª (contra
+    /// `DEFAULT_HISTORY_LIMIT`) protege contra um getter errado (que devolva outra coisa que não o
+    /// campo); a 2ª (o literal 10_000) protege contra o valor da constante mudar sem querer.
+    /// Falharia se `Outbox::init` (que `Chat::new` usa via `Outbox::memory`) iniciasse
+    /// `history_limit` com outro valor que não `DEFAULT_HISTORY_LIMIT` (ex.: `None`), se a
+    /// constante mudasse de valor (a 2ª asserção pega), ou se `Chat::set_history_limit` não
+    /// repassasse o valor ao `Outbox`.
+    #[tokio::test]
+    async fn chat_history_limit_getter_reports_the_default_and_the_configured_value() {
+        let Household { mut bia, .. } = household();
+
+        assert_eq!(
+            bia.history_limit(),
+            std::num::NonZeroUsize::new(crate::outbox::DEFAULT_HISTORY_LIMIT)
+        );
+        assert_eq!(bia.history_limit(), std::num::NonZeroUsize::new(10_000));
+
+        bia.set_history_limit(None);
+        assert_eq!(bia.history_limit(), None);
+
+        bia.set_history_limit(std::num::NonZeroUsize::new(3));
+        assert_eq!(bia.history_limit(), std::num::NonZeroUsize::new(3));
     }
 
     /// P26a: um irmão que importa mais linhas que o teto fica com as últimas, e o cursor salvo é o
