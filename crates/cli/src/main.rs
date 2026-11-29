@@ -108,7 +108,7 @@ fn history_limit_notice(limit: Option<std::num::NonZeroUsize>) -> String {
         Some(n) => format!(
             "histórico: teto de {n} linhas por contato (as mais antigas são apagadas ao passar, sem volta)"
         ),
-        None => "histórico: sem teto (o banco cresce sem limite)".to_string(),
+        None => "histórico: sem teto (o banco cresce sem limite, sem volta)".to_string(),
     }
 }
 
