@@ -1066,9 +1066,15 @@ scenario_protect_migration() {
   local t; t=$(mktemp -d)
   compose cp a:/data/db.key "$t/db.key" >/dev/null 2>&1 || { fail "copiar o db.key de a"; rm -rf "$t"; return; }
   compose exec -T a sh -c "echo '--data-dir /data --no-mdns --relay $RELAY_ADDR --open-admission' > /tmp/kin-args; rm /data/db.key"
+  local na; na=$(logs a | wc -l)
   compose stop a >/dev/null
   compose start a >/dev/null
-  check "sem o db.key o a recusa subir" wait_log a "não está neste --data-dir" 20
+  # P39: uma falha dessa checagem não se reproduziu em 40 execuções; se voltar, o log do `a` desde o `stop`
+  # (o `docker compose logs --tail 300` do CI mistura todos os serviços) mostra se a recusa veio tarde, com
+  # outro texto ou não veio.
+  check "sem o db.key o a recusa subir" wait_log a "não está neste --data-dir" 20 \
+    || { echo "  DIAG P39 $(date -u +%T): estado do a:"; compose ps -a a; \
+         echo "  DIAG P39: log do a desde o stop:"; logs a | tail -n +$((na + 1)) | cut -c1-220; }
   compose cp a:/data/mls.sqlite "$t/mls.sqlite" >/dev/null 2>&1
   check "o mls.sqlite continua cifrado (não foi trocado por um novo)" \
     test -s "$t/mls.sqlite" -a "$(head -c15 "$t/mls.sqlite")" != "SQLite format 3"
