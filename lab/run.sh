@@ -1072,7 +1072,7 @@ scenario_protect_migration() {
   # P39: uma falha dessa checagem não se reproduziu em 40 execuções; se voltar, o log do `a` desde o `stop`
   # (o `docker compose logs --tail 300` do CI mistura todos os serviços) mostra se a recusa veio tarde, com
   # outro texto ou não veio.
-  check "sem o db.key o a recusa subir" wait_log a "não está neste --data-dir" 20 \
+  check "sem o db.key o a recusa subir" wait_log a "não está neste --data-dirX" 20 \
     || { echo "  DIAG P39 $(date -u +%T): estado do a:"; compose ps -a a; \
          echo "  DIAG P39: log do a desde o stop:"; logs a | tail -n +$((na + 1)) | cut -c1-220; }
   compose cp a:/data/mls.sqlite "$t/mls.sqlite" >/dev/null 2>&1
