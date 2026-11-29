@@ -1411,8 +1411,9 @@ impl Chat {
         self.outbox.set_history_limit(limit);
     }
 
-    /// Teto de linhas do histórico **por contato** em vigor (padrão 10 000; `None` = sem teto), o
-    /// que [`Chat::set_history_limit`] configurou.
+    /// Teto de linhas do histórico **por contato** em vigor: o que [`Chat::set_history_limit`]
+    /// configurou ou, se ninguém chamou, o padrão (`DEFAULT_HISTORY_LIMIT`, em `outbox.rs`);
+    /// `None` = sem teto.
     pub fn history_limit(&self) -> Option<std::num::NonZeroUsize> {
         self.outbox.history_limit()
     }
@@ -9819,12 +9820,14 @@ mod tests {
     }
 
     /// P26a (caracterização): `history_limit()` devolve o que está em vigor. Um `Chat` novo tem o
-    /// padrão (10 000, afirmado também como literal para não depender só da constante); depois de
-    /// `set_history_limit(None)` devolve `None`; depois de `set_history_limit(Some(3))`, `Some(3)`.
-    /// Falharia se `Outbox::init` (`outbox.rs:166`, que `Chat::new` usa via `Outbox::memory`)
-    /// iniciasse `history_limit` com outro valor (ex.: `None`, ou `NonZeroUsize::new(5_000)`), se a
-    /// constante `DEFAULT_HISTORY_LIMIT` deixasse de ser 10 000 (o literal pega), ou se
-    /// `Chat::set_history_limit` não repassasse o valor ao `Outbox`.
+    /// padrão; depois de `set_history_limit(None)` devolve `None`; depois de
+    /// `set_history_limit(Some(3))`, `Some(3)`. Duas asserções cobrem o padrão: a 1ª (contra
+    /// `DEFAULT_HISTORY_LIMIT`) protege contra um getter errado (que devolva outra coisa que não o
+    /// campo); a 2ª (o literal 10_000) protege contra o valor da constante mudar sem querer.
+    /// Falharia se `Outbox::init` (que `Chat::new` usa via `Outbox::memory`) iniciasse
+    /// `history_limit` com outro valor que não `DEFAULT_HISTORY_LIMIT` (ex.: `None`), se a
+    /// constante mudasse de valor (a 2ª asserção pega), ou se `Chat::set_history_limit` não
+    /// repassasse o valor ao `Outbox`.
     #[tokio::test]
     async fn chat_history_limit_getter_reports_the_default_and_the_configured_value() {
         let Household { mut bia, .. } = household();
