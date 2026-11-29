@@ -1497,6 +1497,35 @@ mod tests {
         }
     }
 
+    /// P26a: o relay (`--serve-relay`) retorna em `main` antes de ligar o teto do histórico e não guarda
+    /// histórico nenhum, então `--history-limit` seria aceito e ignorado em silêncio. Vira erro de uso,
+    /// em qualquer ordem e também com `0` (que é um uso do flag, "sem teto"). Todos os casos são
+    /// coletados, para que um não esconda a falha do outro.
+    #[test]
+    fn history_limit_with_serve_relay_is_a_usage_error() {
+        let mut wrong = Vec::new();
+        for argv in [
+            ["--serve-relay", "--history-limit", "3"],
+            ["--history-limit", "3", "--serve-relay"],
+            ["--serve-relay", "--history-limit", "0"],
+        ] {
+            match parse(&argv, None) {
+                Ok(_) => wrong.push(format!("{argv:?}: aceitou")),
+                Err(error)
+                    if error.contains("--history-limit") && error.contains("--serve-relay") => {}
+                Err(error) => wrong.push(format!("{argv:?}: erro sem os dois flags: {error}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// Controle do teste acima: cada flag sozinho segue valendo (a recusa é só da combinação).
+    #[test]
+    fn serve_relay_alone_and_history_limit_alone_still_parse() {
+        assert!(parse(&["--serve-relay"], None).is_ok());
+        assert!(parse(&["--history-limit", "3"], None).is_ok());
+    }
+
     fn request() -> (PeerId, IdentityId) {
         (PeerId::random(), StandaloneIdentity::generate().id())
     }
