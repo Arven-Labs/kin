@@ -585,6 +585,19 @@ wait_log_after() { # container, desde, padrão, segundos
   done
   return 1
 }
+# Repete `/devices` até uma listagem NOVA do primário (`a`) trazer o device `$1` como revogado, ou até `$2`
+# segundos (P38: depois de um `/revoke` a listagem chegou até ~10 s tarde; com `sleep` fixo, o `device_line`
+# lia a listagem ANTIGA, que ficou no log). Só conta linha depois de `from`, nunca o log inteiro.
+wait_device_revogado() { # id, segundos
+  local id=$1 t=${2:-20} from
+  for _ in $(seq $((t / 2))); do
+    from=$(logs a | wc -l)
+    say a "/devices"
+    wait_log_after a "$from" "^$id  emitido em" 2 || continue
+    logs a | tail -n +$((from + 1)) | grep -qE "^$id  emitido em .*revogado" && return 0
+  done
+  return 1
+}
 note() { echo "  NOTE  $1"; }   # observação que não reprova o cenário (decisão do dono: a fase 4 só observa)
 
 # P30 fatia 7 (ADR 0011, decisão 6.7): revogação de irmãos pareados atrás de NAT. a = primário, a2 e a3 =
@@ -699,9 +712,8 @@ scenario_revoke_device() {
       *ativo*) note "fase 4: o banco restaurado devolveu o a3 a ativo (S4 do ADR 0023 confirmado)" ;;
       *) note "fase 4: /devices não listou o a3 depois do restauro" ;;
     esac
-    [ -z "${SKEL:-}" ] && say a "/revoke $A3_ID confirmo" && sleep 3
-    say a "/devices"; sleep 2
-    check "repetir o /revoke deixa o a3 revogado" bash -c 'grep -q "revogado" <<<"$1"' _ "$(device_line "$A3_ID")"
+    [ -z "${SKEL:-}" ] && say a "/revoke $A3_ID confirmo"
+    check "repetir o /revoke deixa o a3 revogado" wait_device_revogado "$A3_ID" 20
   else
     note "fase 4: o primário não subiu com o banco restaurado (P16)"; logs a | tail -5
   fi
