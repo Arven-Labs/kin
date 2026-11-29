@@ -112,6 +112,15 @@ fn history_limit_notice(limit: Option<std::num::NonZeroUsize>) -> String {
     }
 }
 
+/// Liga `--history-limit` ao motor na partida (P26a a): só com o flag (`Some`) troca o teto e avisa;
+/// sem ele (`None`) não toca no motor, e vale o padrão dele (10 000 linhas por contato).
+fn apply_history_limit(chat: &mut Chat, flag: Option<Option<std::num::NonZeroUsize>>) {
+    if let Some(limit) = flag {
+        chat.set_history_limit(limit);
+        eprintln!("{}", history_limit_notice(limit));
+    }
+}
+
 /// O aviso de conversa refeita (P16, auditoria do PR #254, médio 3). O sinal "o outro lado perdeu o estado"
 /// não é verificável (quem tem as chaves de identidade o produz igual), então o aviso diz **quem** e pede
 /// a confirmação por outro canal.
@@ -563,10 +572,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     chat.set_require_invite(!args.open_admission);
     chat.set_require_approval(args.require_approval);
-    if let Some(limit) = args.history_limit {
-        chat.set_history_limit(limit);
-        eprintln!("{}", history_limit_notice(limit));
-    }
+    apply_history_limit(&mut chat, args.history_limit);
     keys::ensure_current_issuer(&identity, chat.certificate())?;
     if let Some(notice) = keys::notice_for(&identity) {
         eprintln!("{notice}");
@@ -1423,6 +1429,45 @@ mod tests {
             uncapped.contains("sem teto") && !uncapped.contains("sem volta"),
             "{uncapped}"
         );
+    }
+
+    /// A ligação do flag ao motor, com um `Chat` real em memória e o teto lido pelo getter: sem o flag o
+    /// padrão do motor segue valendo (10 000, o `DEFAULT_HISTORY_LIMIT` de `crates/chat/src/outbox.rs`, que
+    /// é `pub(crate)`; por isso o literal aqui); `0` tira o teto; `N` o troca. Cada caso usa um `Chat` novo,
+    /// para que o estado de um não esconda a falha do outro. Falha se `apply_history_limit` chamar
+    /// `set_history_limit(None)` sem o flag (1º caso: `None` no lugar de `Some(10_000)`), se ignorar o flag
+    /// (2º e 3º casos: ficam em `Some(10_000)`) ou se aplicar sempre o mesmo valor (o 3º diverge do 2º e do padrão).
+    #[test]
+    fn history_limit_flag_absent_keeps_the_engine_default_and_present_overrides_it() {
+        let nz = std::num::NonZeroUsize::new;
+        let fresh_chat = || {
+            Chat::new(
+                &StandaloneIdentity::generate(),
+                &DeviceKey::generate(),
+                NodeConfig {
+                    mdns: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+
+        let mut without_flag = fresh_chat();
+        assert_eq!(
+            without_flag.history_limit(),
+            nz(10_000),
+            "premissa: padrão do motor"
+        );
+        apply_history_limit(&mut without_flag, None);
+        assert_eq!(without_flag.history_limit(), nz(10_000));
+
+        let mut zero = fresh_chat();
+        apply_history_limit(&mut zero, Some(None));
+        assert_eq!(zero.history_limit(), None);
+
+        let mut capped = fresh_chat();
+        apply_history_limit(&mut capped, Some(nz(3)));
+        assert_eq!(capped.history_limit(), nz(3));
     }
 
     // ---- aprovação do convidante na CLI (P18 d PR 2, ADR 0039) ----
