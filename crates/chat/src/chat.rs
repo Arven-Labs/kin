@@ -1411,6 +1411,12 @@ impl Chat {
         self.outbox.set_history_limit(limit);
     }
 
+    /// Teto de linhas do histórico **por contato** em vigor (padrão 10 000; `None` = sem teto), o
+    /// que [`Chat::set_history_limit`] configurou.
+    pub fn history_limit(&self) -> Option<std::num::NonZeroUsize> {
+        self.outbox.history_limit()
+    }
+
     /// Devices da `identity` com conversa pronta, em ordem de Peer ID. Sai dos certificados das
     /// conversas (a identidade do outro membro), então não há lista separada para ficar velha.
     pub fn devices_of(&self, identity: &IdentityId) -> Vec<PeerId> {
@@ -9810,6 +9816,30 @@ mod tests {
                 (true, "msg 5".to_string())
             ]
         );
+    }
+
+    /// P26a (caracterização): `history_limit()` devolve o que está em vigor. Um `Chat` novo tem o
+    /// padrão (10 000, afirmado também como literal para não depender só da constante); depois de
+    /// `set_history_limit(None)` devolve `None`; depois de `set_history_limit(Some(3))`, `Some(3)`.
+    /// Falharia se o construtor do `Outbox` (`outbox.rs:166`) iniciasse `history_limit` com outro
+    /// valor (ex.: `None`, ou `NonZeroUsize::new(5_000)`), se a constante `DEFAULT_HISTORY_LIMIT`
+    /// deixasse de ser 10 000 (o literal pega), ou se `Chat::set_history_limit` não repassasse o
+    /// valor ao `Outbox`.
+    #[tokio::test]
+    async fn chat_history_limit_getter_reports_the_default_and_the_configured_value() {
+        let Household { mut bia, .. } = household();
+
+        assert_eq!(
+            bia.history_limit(),
+            std::num::NonZeroUsize::new(crate::outbox::DEFAULT_HISTORY_LIMIT)
+        );
+        assert_eq!(bia.history_limit(), std::num::NonZeroUsize::new(10_000));
+
+        bia.set_history_limit(None);
+        assert_eq!(bia.history_limit(), None);
+
+        bia.set_history_limit(std::num::NonZeroUsize::new(3));
+        assert_eq!(bia.history_limit(), std::num::NonZeroUsize::new(3));
     }
 
     /// P26a: um irmão que importa mais linhas que o teto fica com as últimas, e o cursor salvo é o
