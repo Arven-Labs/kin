@@ -2442,3 +2442,14 @@ Escopo do dono: só descoberta; sem relay real; espelho de fora (a CLI usa `send
 - **Correção**: `wait_device_revogado` em `lab/run.sh` (repete `/devices`, só conta linhas novas, até 20 s). x16: **0 falhas em 16**. `SKEL=1`: o check falha. Mutação `xativo`: só o check "repetir o /revoke deixa o a3 revogado" falha.
 - **Desvio do plano**: 1 dispatch com 16 repetições (matriz `rep`) em vez de 8 branches; reduzi a matriz do `lab.yml` só nas branches de medição, com a sua autorização. O `lab.yml` do PR não muda.
 - **Não verificado**: a taxa real (2/16 contra 0/16 não é forte); a fase 1 do mesmo cenário, com o mesmo padrão de `sleep`, não foi tocada.
+
+### 2026-11-29 — Sessão 48
+
+#### P13: roteiro manual do Secret Service real, no PC do dono (sem código)
+
+- **Ambiente**: KWallet 6 (`ksecretd`, `org.freedesktop.secrets`) em Plasma/Wayland; `a325397` compilado em `debug` (build de 1 min 43 s, sem erro); diretório e senha descartáveis em `/tmp/kin-roteiro`; limpeza feita no fim.
+- **Resultado**: `save` (15 s, quase só Argon2id) saiu com 0; o `secret-tool` listou `label = keyring:/tmp/kin-roteiro@kin`, `service = kin`, `username = /tmp/kin-roteiro`; `--keyring` subiu com o mesmo peer id; `forget` idempotente (0 e 0); depois do `forget` a partida recusou (saída 1) com a dica de `kin keyring save`.
+- **Carteira bloqueada**: `busctl ... Locked` deu `true` antes do teste; `save` (21 s) e a partida funcionaram. O dono preencheu uma senha num diálogo (não sei em que passo) e depois a carteira estava `Locked = false`. **O caso sem agente de prompt não foi exercitado**; o gatilho do timeout (ADR 0047) não disparou, e nada foi implementado.
+- **Falsos alarmes**: (1) a partida saiu com 101 só porque eu pus `| head -5` (sem o `head`: saída 0, sem `panic`); (2) a "espera longa" do primeiro bloco não se repetiu (hipótese, não medida: Argon2id em `debug` mais um diálogo na primeira vez).
+- **Erros meus no roteiro**: pedi `kin --version` (não existe); copiei prosa junto dos blocos duas vezes; o checkout do PC tinha um `Cargo.lock` local de build antigo (a `main` já trazia o completo; descartado depois de conferir a diferença).
+- **Não verificado**: keyring bloqueado sem agente de prompt; persistência depois de logout/login; macOS e Windows.
