@@ -81,6 +81,7 @@ jobs:
           - multi-device
           - multi-device-plain
           - history-sync
+          - history-limit
           - paired-device
           - revoke-device
           - reconnect

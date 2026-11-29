@@ -40,4 +40,8 @@ antes de distribuir.
   não corrupção).
 - **Ordem por `seq`, não por `sent_at_ms`**: um device que importa 500 linhas do irmão com teto 100 guarda as últimas 100 **na
   ordem do irmão**.
-- **Fora do escopo**: flag ou comando na CLI para o teto; apagar mensagem (P26e); cifra em repouso (P26b); poda de `kin_seen*`.
+- **Fora do escopo**: flag ou comando na CLI para o teto (**feito depois, ver o addendum abaixo**); apagar mensagem (P26e); cifra em repouso (P26b); poda de `kin_seen*`.
+
+## Addendum (2026-11-29, Sessão 49): `--history-limit N` na CLI
+
+A CLI ganhou `--history-limit N` (P26a a): `N > 0` = teto de `N` linhas por contato, `0` = sem teto (`None` no motor); sem o flag a CLI não chama `set_history_limit` e vale o padrão de 10 000. Só vale na sessão em que é passado (não é gravado no banco). Quem passa o flag recebe um aviso na partida, em stderr, dizendo o teto e que a poda é sem volta. **Continua sem aviso a cada poda** (isso exigiria um evento do `outbox` até a CLI) e sem getter do teto no `Chat`: por isso a CLI chamar `set_history_limit(None)` sem o flag, o que removeria o teto padrão, **não é detectado por nenhum teste** (mutação M8 sobreviveu, ver `PENDING.md`).

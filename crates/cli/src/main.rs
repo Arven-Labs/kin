@@ -87,6 +87,29 @@ struct Args {
     /// `--require-approval` (P18 d, ADR 0039): quem chega com um token vivo vira pedido pendente até `/allow`.
     /// Só vale com o portão fechado: com `--open-admission` é erro de uso.
     require_approval: bool,
+    /// `--history-limit N` (P26a a, ADR 0010): `None` = flag ausente (vale o padrão do motor, 10 000);
+    /// `Some(None)` = `0`, sem teto; `Some(Some(n))` = teto de `n` linhas por contato.
+    history_limit: Option<Option<std::num::NonZeroUsize>>,
+}
+
+/// Valor de `--history-limit`: `0` = sem teto, `N > 0` = teto; qualquer outra coisa é erro de uso.
+fn parse_history_limit(text: &str) -> Result<Option<std::num::NonZeroUsize>, String> {
+    text.parse::<usize>()
+        .map(std::num::NonZeroUsize::new)
+        .map_err(|_| {
+            format!("--history-limit precisa de um número inteiro (0 = sem teto), recebi {text:?}")
+        })
+}
+
+/// Aviso de partida do teto escolhido por `--history-limit`: a poda é destrutiva e sem volta (ADR 0010), e
+/// só quem passou o flag a vê (sem o flag vale o padrão do motor e a partida não diz nada).
+fn history_limit_notice(limit: Option<std::num::NonZeroUsize>) -> String {
+    match limit {
+        Some(n) => format!(
+            "histórico: teto de {n} linhas por contato (as mais antigas são apagadas ao passar, sem volta)"
+        ),
+        None => "histórico: sem teto (o banco cresce sem limite)".to_string(),
+    }
 }
 
 /// O aviso de conversa refeita (P16, auditoria do PR #254, médio 3). O sinal "o outro lado perdeu o estado"
@@ -219,6 +242,7 @@ fn parse_from(
         mdns: true,
         open_admission: false,
         require_approval: false,
+        history_limit: None,
     };
     let mut it = argv.into_iter();
     while let Some(flag) = it.next() {
@@ -254,6 +278,7 @@ fn parse_from(
             "--no-mdns" => args.mdns = false,
             "--open-admission" => args.open_admission = true,
             "--require-approval" => args.require_approval = true,
+            "--history-limit" => args.history_limit = Some(parse_history_limit(&value()?)?),
             other => return Err(format!("argumento desconhecido: {other}")),
         }
     }
@@ -538,6 +563,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     chat.set_require_invite(!args.open_admission);
     chat.set_require_approval(args.require_approval);
+    if let Some(limit) = args.history_limit {
+        chat.set_history_limit(limit);
+        eprintln!("{}", history_limit_notice(limit));
+    }
     keys::ensure_current_issuer(&identity, chat.certificate())?;
     if let Some(notice) = keys::notice_for(&identity) {
         eprintln!("{notice}");
@@ -1330,6 +1359,70 @@ mod tests {
         // convive com as outras flags, em qualquer ordem
         let args = parse(&["--no-mdns", "--open-admission", "--no-nostr"], None).unwrap();
         assert!(args.open_admission && !args.mdns && args.no_nostr);
+    }
+
+    // ---- teto do histórico na CLI (P26a a, ADR 0010) ----
+
+    /// Sem o flag, a CLI não mexe no teto: vale o padrão do motor. `None` aqui é "não chame o setter".
+    #[test]
+    fn history_limit_is_untouched_without_the_flag() {
+        assert_eq!(parse(&[], None).unwrap().history_limit, None);
+    }
+
+    /// `N > 0` vira o teto, e convive com as outras flags em qualquer ordem. 3 e 50 (não só um valor).
+    #[test]
+    fn history_limit_flag_sets_the_cap() {
+        let nz = std::num::NonZeroUsize::new;
+        assert_eq!(
+            parse(&["--history-limit", "50"], None)
+                .unwrap()
+                .history_limit,
+            Some(nz(50))
+        );
+        let args = parse(&["--no-mdns", "--history-limit", "3", "--no-nostr"], None).unwrap();
+        assert_eq!(args.history_limit, Some(nz(3)));
+        assert!(!args.mdns && args.no_nostr);
+    }
+
+    /// `0` na linha de comando é "sem teto" (o `None` do motor), nunca "teto de zero linhas".
+    #[test]
+    fn history_limit_zero_means_no_cap() {
+        assert_eq!(
+            parse(&["--history-limit", "0"], None)
+                .unwrap()
+                .history_limit,
+            Some(None)
+        );
+    }
+
+    /// Lixo é erro de uso, não teto silencioso: negativo, decimal, texto, vazio, espaço e estouro.
+    #[test]
+    fn history_limit_rejects_garbage_and_a_missing_value() {
+        for bad in ["abc", "-1", "1.5", "", " 5", "99999999999999999999999"] {
+            assert!(
+                parse(&["--history-limit", bad], None).is_err(),
+                "aceitou {bad:?}"
+            );
+        }
+        let Err(error) = parse(&["--history-limit"], None) else {
+            panic!("aceitou o flag sem valor");
+        };
+        assert!(error.contains("--history-limit"), "{error}");
+    }
+
+    /// O aviso diz o teto, que a poda é sem volta, e `0` diz que não há teto (cada texto só aparece no seu caso).
+    #[test]
+    fn history_limit_notice_states_the_cap_and_that_it_cannot_be_undone() {
+        let capped = history_limit_notice(std::num::NonZeroUsize::new(3));
+        assert!(
+            capped.contains("teto de 3 linhas") && capped.contains("sem volta"),
+            "{capped}"
+        );
+        let uncapped = history_limit_notice(None);
+        assert!(
+            uncapped.contains("sem teto") && !uncapped.contains("sem volta"),
+            "{uncapped}"
+        );
     }
 
     // ---- aprovação do convidante na CLI (P18 d PR 2, ADR 0039) ----

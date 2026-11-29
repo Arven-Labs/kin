@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Laboratório de NAT (Fase 2): sobe relay + dois roteadores com NAT + dois peers e confere o que a
-# escada de fallback faz. Uso: `cargo build -p kin-cli && lab/run.sh [cone|symmetric|cone-quic|symmetric-quic|lossy|relay-down|invite|invite-single-use|invite-revoked|invite-approved|invite-denied|relay-failover|multi-device|multi-device-plain|history-sync|paired-device|revoke-device|reconnect|reconnect-restart|stale-connection-rst|stale-connection-silent]...`
+# escada de fallback faz. Uso: `cargo build -p kin-cli && lab/run.sh [cone|symmetric|cone-quic|symmetric-quic|lossy|relay-down|invite|invite-single-use|invite-revoked|invite-approved|invite-denied|relay-failover|multi-device|multi-device-plain|history-sync|history-limit|paired-device|revoke-device|reconnect|reconnect-restart|stale-connection-rst|stale-connection-silent]...`
 # (sem argumentos roda todos). Limpa containers e redes ao final.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -790,6 +790,53 @@ scenario_history_sync() {
     test "$(logs a2 | grep -cE "\[$ID4\] peer: h4")" -eq 2 -a "$(logs a | grep -cE "\[$ID4\] peer: h4")" -eq 1
 }
 
+# P26a (a), ADR 0010: `--history-limit N` na CLI. `a` sobe com `--history-limit 3`; `a` e `c` (`b`, sem o flag:
+# controle, mesmo tráfego) trocam 5 mensagens. O `/history` do `a` guarda só as 3 últimas (h3, h4, h5) e o de
+# `c` guarda as 5. Só conta o que sai DEPOIS do `/history` (o log do container também tem o eco de cada envio).
+scenario_history_limit() {
+  echo "== Teto do histórico na CLI (a com --history-limit 3; c sem o flag)"
+  infra cone || { fail "montar o laboratório"; return; }
+  export A_ARGS="--data-dir /data --no-mdns --relay $RELAY_ADDR --listen /ip4/0.0.0.0/tcp/4002 --history-limit 3"
+  compose up -d a >/dev/null
+  wait_log a "reserva aceita no relay" 30 || { fail "a sem reserva no relay (o --history-limit foi recusado?)"; logs a; return; }
+  check "a avisa o teto na partida" wait_log a "histórico: teto de 3 linhas por contato" 5
+  A1_ID=$(peer_id a)
+  export B_ARGS="--data-dir /data --no-mdns --relay $RELAY_ADDR"
+  compose up -d b >/dev/null
+  wait_log b "reserva aceita no relay" 30 || { fail "c sem reserva no relay"; logs b; return; }
+  C_ID=$(peer_id b)
+  say b "/invite"
+  wait_log b "convite[^:]*: kin://invite/" 15 || { fail "c não gerou o convite"; logs b; return; }
+  LINK=$(logs b | grep -oE 'kin://invite/[A-Za-z0-9_-]+' | tail -1)
+  say a "/accept $LINK"
+  if wait_log a "conversa cifrada pronta com $C_ID" 45 && wait_log b "conversa cifrada pronta com $A1_ID" 45; then
+    pass "a aceita o convite de c (conversa pronta)"
+  else
+    fail "a e c não ficaram com conversa pronta"; logs a | tail -15; logs b | tail -15; return
+  fi
+  local ya yb
+  ya=$(first a "conversa cifrada pronta com $C_ID \(identidade [A-Za-z0-9]+" | awk '{print $NF}')
+  yb=$(first b "conversa cifrada pronta com $A1_ID \(identidade [A-Za-z0-9]+" | awk '{print $NF}')
+  [ -n "$ya" ] && [ -n "$yb" ] || { fail "não achei as identidades no log"; return; }
+
+  say a "h1"; wait_log b "peer: h1" 20 || { fail "h1 não chegou a c"; return; }
+  say b "h2"; wait_log a "peer: h2" 20 || { fail "h2 não chegou a a"; return; }
+  say a "h3"; wait_log b "peer: h3" 20 || { fail "h3 não chegou a c"; return; }
+  say b "h4"; wait_log a "peer: h4" 20 || { fail "h4 não chegou a a"; return; }
+  say a "h5"; wait_log b "peer: h5" 20 || { fail "h5 não chegou a c"; return; }
+  pass "a e c trocaram 5 mensagens"
+
+  local na nb
+  na=$(logs a | wc -l); say a "/history $ya 10"
+  check "a: /history lista 3 linhas (teto 3 de 5)" wait_log_after a "$na" "histórico com $ya: 3 linhas" 15
+  check "a: guardou h3, h4 e h5" bash -c 'for t in h3 h4 h5; do grep -qE "(você|peer): $t" <<<"$1" || exit 1; done' \
+    _ "$(logs a | tail -n +$((na + 1)))"
+  check "a: apagou h1 e h2" bash -c '! grep -qE "(você|peer): h[12]" <<<"$1"' _ "$(logs a | tail -n +$((na + 1)))"
+  nb=$(logs b | wc -l); say b "/history $yb 10"
+  check "c (sem o flag): /history lista as 5 linhas (controle)" wait_log_after b "$nb" "histórico com $yb: 5 linhas" 15
+  check "c (sem o flag) não imprime aviso de teto" bash -c '! grep -qE "histórico: (teto|sem teto)" <<<"$1"' _ "$(logs b)"
+}
+
 # Quantas vezes `padrão` aparece no log do container, e espera até `n` vezes (o log de um container
 # parado e religado com `stop`/`start` é cumulativo, então "apareceu" não basta: precisa ser de novo).
 count_log() { logs "$1" | grep -cE "$2"; }
@@ -1074,6 +1121,7 @@ run_scenario() {
     multi-device) scenario_multi_device ;;
     multi-device-plain) scenario_multi_device_plain ;;
     history-sync) scenario_history_sync ;;
+    history-limit) scenario_history_limit ;;
     paired-device) scenario_paired_device ;;
     revoke-device) scenario_revoke_device ;;
     reconnect) scenario_reconnect ;;
@@ -1087,7 +1135,7 @@ run_scenario() {
 }
 
 SCENARIOS=("$@")
-[ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(cone symmetric cone-quic symmetric-quic lossy relay-down invite invite-single-use invite-revoked invite-approved invite-denied relay-failover multi-device multi-device-plain history-sync paired-device revoke-device reconnect reconnect-restart encrypted-db protect-migration passwd)
+[ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(cone symmetric cone-quic symmetric-quic lossy relay-down invite invite-single-use invite-revoked invite-approved invite-denied relay-failover multi-device multi-device-plain history-sync history-limit paired-device revoke-device reconnect reconnect-restart encrypted-db protect-migration passwd)
 
 # REPEAT=N roda cada cenário N vezes e resume x/N (o hole punching varia de rodada para rodada).
 REPEAT=${REPEAT:-1}

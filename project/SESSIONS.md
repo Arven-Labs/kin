@@ -2453,3 +2453,15 @@ Escopo do dono: só descoberta; sem relay real; espelho de fora (a CLI usa `send
 - **Falsos alarmes**: (1) a partida saiu com 101 só porque eu pus `| head -5` (sem o `head`: saída 0, sem `panic`); (2) a "espera longa" do primeiro bloco não se repetiu (hipótese, não medida: Argon2id em `debug` mais um diálogo na primeira vez).
 - **Erros meus no roteiro**: pedi `kin --version` (não existe); copiei prosa junto dos blocos duas vezes; o checkout do PC tinha um `Cargo.lock` local de build antigo (a `main` já trazia o completo; descartado depois de conferir a diferença).
 - **Não verificado**: keyring bloqueado sem agente de prompt; persistência depois de logout/login; macOS e Windows.
+
+### 2026-11-29 — Sessão 49
+
+#### P26a (a): `--history-limit N` na CLI (PR #348, ADR 0010 addendum), sessão individual (plan mode)
+
+- **Decisões do dono**: flag e aviso só na partida (sem aviso por poda); `0` = sem teto; entrada `history-limit` na matriz do `lab.yml`; addendum ao ADR 0010.
+- **O que mudou**: `crates/cli/src/main.rs` (`history_limit`, `parse_history_limit`, `history_limit_notice`, ligação ao `Chat` depois de `set_require_approval`, 5 testes), `lab/run.sh` (cenário `history-limit`, 8 checagens), `lab/README.md`, `.github/workflows/lab.yml` (uma entrada), ADR 0010, `PENDING.md`.
+- **Provas (lidas no CI)**: testes primeiro em duas rodadas. Rodada 1 (`ad33ad5`, parser esqueleto): 2 testes do parser falharam por asserção e 2 passaram (previstos); o Lab não rodou (`a` recusou o flag). Rodada 2 (`0cb9640`, parser real, sem ligação): CI verde e o Lab falhou por asserção (aviso, "lista 3 linhas", "apagou h1 e h2"). Etapa 2 (`fc654a1`): tudo verde. Reforço do controle `c` (`b4cbdb3`).
+- **Mutações (8 PRs rascunho, #349 a #356, fechados)**: M1 (0 vira 1) → `history_limit_zero_means_no_cap`; M2 (aceita espaço) → `history_limit_rejects_garbage_and_a_missing_value`; M3 (sem ligação) → Lab "lista 3 linhas" e "apagou h1 e h2"; M4 (aviso calado) → Lab "a avisa o teto na partida"; M5 (aviso do 0 diz "sem volta") → `history_limit_notice_states_the_cap_and_that_it_cannot_be_undone`; M6 (N+1) → Lab "lista 3 linhas" e "apagou h1 e h2"; M7 (aviso sem o flag) → Lab "c (sem o flag) não imprime aviso de teto". **M8 (set_history_limit(None) sempre) sobreviveu**, como previsto: sem getter no `Chat`, nada observa o teto padrão. Todas compilaram e passaram o clippy.
+- **Achado com controle**: `invite` (SHA `b4cbdb3`) e `protect-migration` (SHA `1148db6`) falharam na tentativa 1 e passaram na 2; registrados no P39, sem investigar.
+- **Não verificado**: a M8 (teto padrão removido pela CLI sem o flag); o aviso a cada poda (não existe); a tela do aviso no PC do dono; `--history-limit` junto de `--serve-relay`: **lido no código, não testado** (`main.rs:545` retorna antes da ligação da linha 566; o parser aceita o flag e o relay o ignora, sem aviso nem erro).
+- **Aprendizado**: o teste "o controle passa" não prova que o padrão continuou valendo; só um getter ou uma contagem acima do padrão provaria.
