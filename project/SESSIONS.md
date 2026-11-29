@@ -2432,3 +2432,13 @@ Escopo do dono: só descoberta; sem relay real; espelho de fora (a CLI usa `send
 - **Depende do dono**: (1) gerar e commitar o `Cargo.lock` (`cargo metadata --format-version 1 > /dev/null` na branch, depois `git diff --stat Cargo.lock`); (2) roteiro manual no `archlinux`: `kin keyring save`, partir com `--keyring`, `secret-tool search service kin`, `kin keyring forget`, partir de novo e ver a recusa; testar também com o keyring bloqueado.
 - **Próximo passo**: o dono confere o lock e o roteiro e mescla o #337. Sobra do P13: Secure Enclave/Keystore no mobile e `pair --protect` (não recomendado).
 - **Atualização (2026-11-24)**: #337 mesclado (`b6a074d`) **sem** o `Cargo.lock` (a VM não roda `cargo`); o lock entrou no PR #343 (`1e7f6f1`, gerado com `cargo metadata --format-version 1`, que só resolve: 49 pacotes novos, nenhum existente mudou de versão, sem `openssl`/`libdbus`). O Lab `revoke-device` falhou nesse PR e passou na tentativa 2 do mesmo SHA: **intermitência confirmada**, registrada no P38. **Segue pendente**: o roteiro manual do Secret Service real no `archlinux`, com o keyring também bloqueado.
+
+### 2026-11-29 — Sessão 47
+
+#### P38: Lab `revoke-device` intermitente, sessão individual (plan mode)
+
+- **Diagnóstico**: o log da falha de 2026-11-24 (run 45440881326) mostrava 5,4 s entre o `NOTE` da fase 4 e o `FAIL` (= `sleep 3` + `sleep 2`), e nenhuma listagem final do a3 no log do `a`. Hipótese: o check lia a listagem antiga.
+- **Medição-base** (branch descartável `p38-diag`, `lab.yml` reduzido a `revoke-device` x16, com `DIAG` na falha): 2 falhas em 16; nas duas, `ativo, conectado` na hora e `revogado` 10 s depois. Atraso do `/devices`, não bug do produto.
+- **Correção**: `wait_device_revogado` em `lab/run.sh` (repete `/devices`, só conta linhas novas, até 20 s). x16: **0 falhas em 16**. `SKEL=1`: o check falha. Mutação `xativo`: só o check "repetir o /revoke deixa o a3 revogado" falha.
+- **Desvio do plano**: 1 dispatch com 16 repetições (matriz `rep`) em vez de 8 branches; reduzi a matriz do `lab.yml` só nas branches de medição, com a sua autorização. O `lab.yml` do PR não muda.
+- **Não verificado**: a taxa real (2/16 contra 0/16 não é forte); a fase 1 do mesmo cenário, com o mesmo padrão de `sleep`, não foi tocada.
