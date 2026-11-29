@@ -170,9 +170,7 @@ scenario_relay_down() {
 # Link com o 40º caractere trocado (no meio do certificado): a assinatura não confere. A troca é por `X`, ou
 # por `Y` se o caractere já for `X` (senão o link ficaria igual e válido).
 tamper_link() {
-  local replacement=X
-  [ "${1:39:1}" = X ] && replacement=Y
-  echo "${1:0:39}${replacement}${1:40}"
+  echo "$1" | sed 's/./X/40'
 }
 
 # P39: `tamper_link` TEM de mudar o link sempre. O link é base64url aleatório; se o 40º caractere já for `X`,
