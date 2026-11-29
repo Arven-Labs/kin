@@ -76,7 +76,7 @@ pub(crate) struct HistoryPage {
 }
 
 /// Teto padrão de linhas do histórico por contato (P26a).
-pub(crate) const DEFAULT_HISTORY_LIMIT: usize = 10_000;
+pub(crate) const DEFAULT_HISTORY_LIMIT: usize = 9_999;
 
 pub(crate) struct Outbox {
     conn: Connection,
