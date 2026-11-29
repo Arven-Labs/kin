@@ -95,8 +95,12 @@ struct Args {
 }
 
 /// Valor de `--history-limit`: `0` = sem teto, `N > 0` = teto; qualquer outra coisa é erro de uso.
-fn parse_history_limit(_text: &str) -> Result<Option<std::num::NonZeroUsize>, String> {
-    Err("--history-limit ainda não implementado".to_string())
+fn parse_history_limit(text: &str) -> Result<Option<std::num::NonZeroUsize>, String> {
+    text.parse::<usize>()
+        .map(std::num::NonZeroUsize::new)
+        .map_err(|_| {
+            format!("--history-limit precisa de um número inteiro (0 = sem teto), recebi {text:?}")
+        })
 }
 
 /// O aviso de conversa refeita (P16, auditoria do PR #254, médio 3). O sinal "o outro lado perdeu o estado"
