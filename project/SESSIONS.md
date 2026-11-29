@@ -2465,3 +2465,12 @@ Escopo do dono: só descoberta; sem relay real; espelho de fora (a CLI usa `send
 - **Achado com controle**: `invite` (SHA `b4cbdb3`) e `protect-migration` (SHA `1148db6`) falharam na tentativa 1 e passaram na 2; registrados no P39, sem investigar.
 - **Não verificado**: a M8 (teto padrão removido pela CLI sem o flag); o aviso a cada poda (não existe); a tela do aviso no PC do dono; `--history-limit` junto de `--serve-relay`: **lido no código, não testado** (`main.rs:545` retorna antes da ligação da linha 566; o parser aceita o flag e o relay o ignora, sem aviso nem erro).
 - **Aprendizado**: o teste "o controle passa" não prova que o padrão continuou valendo; só um getter ou uma contagem acima do padrão provaria.
+
+#### P39: Lab `invite` e `protect-migration` (PR #357), sessão individual (plan mode)
+
+- **`invite`: causa provada.** O `sed 's/./X/40'` não adultera o link quando o 40º caractere já é `X` (1/64). No log da falha (`b4cbdb3`, tentativa 1) o `link:` e o `ruim:` eram idênticos, e o convite de uso único foi consumido pelo "link adulterado". Correção: `tamper_link` (troca por `Y` nesse caso) e uma checagem determinística com links sintéticos. Testes primeiro: com o `sed` antigo só essa checagem falhou (`f2dd42e`, 5 outras passaram); com a correção, 6 de 6 (`e9f3979`); mutação de volta ao `sed` (PR rascunho #358) derrubou só ela (`28e5df9`).
+- **`protect-migration`: não reproduzido.** Medição de 40 execuções (`ff59e6f`, dispatch, matriz reduzida só na branch descartável): 0 falhas. Diagnóstico permanente adicionado (`DIAG P39`, só na falha) e provado com uma mutação que força a falha (PR rascunho #359, `e11ed13`).
+- **Mudança de plano**: o diagnóstico permanente entrou no PR #357 em vez de um PR 2 separado (mesmo P39 e mesmo arquivo).
+- **Controle antes de chamar de instável**: as duas falhas passaram na tentativa 2 do mesmo SHA; para o `invite` a causa era determinística (não era instabilidade), e para o `protect-migration` a causa segue desconhecida.
+- **Não verificado**: a causa da falha do `protect-migration`; o diagnóstico não espera mais e não distingue "veio tarde" de "nunca veio".
+- **Aprendizado**: fixture com sorteio falha de vez em quando sem o código mudar; a prova certa é uma entrada sintética que força o caso ruim, não repetir até aparecer.
