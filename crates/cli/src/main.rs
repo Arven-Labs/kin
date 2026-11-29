@@ -565,8 +565,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     chat.set_require_approval(args.require_approval);
     if let Some(limit) = args.history_limit {
         chat.set_history_limit(limit);
-        eprintln!("{}", history_limit_notice(limit));
     }
+    eprintln!("{}", history_limit_notice(args.history_limit.flatten()));
     keys::ensure_current_issuer(&identity, chat.certificate())?;
     if let Some(notice) = keys::notice_for(&identity) {
         eprintln!("{notice}");
