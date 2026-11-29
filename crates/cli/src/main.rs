@@ -298,6 +298,13 @@ fn parse_from(
                 .to_string(),
         );
     }
+    // O relay retorna em `main` antes de ligar o teto e não guarda histórico: o flag seria ignorado.
+    if args.serve_relay && args.history_limit.is_some() {
+        return Err(
+            "--history-limit não vale com --serve-relay (o relay não guarda histórico, o flag seria ignorado)"
+                .to_string(),
+        );
+    }
     if args.keys.passphrase_file.is_none() && !args.keys.no_passphrase && !args.keys.keyring {
         args.keys.passphrase_file = env_passphrase_file
             .filter(|path| !path.is_empty())
