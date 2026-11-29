@@ -299,7 +299,7 @@ fn parse_from(
         );
     }
     // O relay retorna em `main` antes de ligar o teto e não guarda histórico: o flag seria ignorado.
-    if args.serve_relay && args.history_limit.is_some() {
+    if !args.serve_relay && args.history_limit.is_some() {
         return Err(
             "--history-limit não vale com --serve-relay (o relay não guarda histórico, o flag seria ignorado)"
                 .to_string(),
