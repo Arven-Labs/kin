@@ -167,8 +167,23 @@ scenario_relay_down() {
   check "mensagem chega sem o relay" delivered a b "sem relay"
 }
 
+# Link com o 40º caractere trocado (no meio do certificado): a assinatura não confere.
+tamper_link() { echo "$1" | sed 's/./X/40'; }
+
+# P39: `tamper_link` TEM de mudar o link sempre. O link é base64url aleatório; se o 40º caractere já for `X`,
+# trocar por `X` não muda nada (1 em 64 execuções) e o "link adulterado" vira um link válido. Prova
+# determinística, sem sorteio: um link sintético com `X` na posição 40 e outro com `B`.
+tamper_changes_the_link() {
+  local base l
+  base="kin://invite/$(printf 'A%.0s' $(seq 26))"
+  for l in "${base}XAAAA" "${base}BAAAA"; do
+    [ "$(tamper_link "$l")" != "$l" ] || return 1
+  done
+}
+
 scenario_invite() {
   echo "== Convite por link atrás de NAT: identidade fixada, link adulterado recusado, hole punching"
+  check "adulterar o link sempre o muda (40º caractere já X ou não)" tamper_changes_the_link
   infra cone || { fail "montar o laboratório"; return; }
   export A_ARGS="--data-dir /data --no-mdns --relay $RELAY_ADDR"
   compose up -d a >/dev/null
@@ -177,8 +192,7 @@ scenario_invite() {
   wait_log a "convite[^:]*: kin://invite/" 15 || { fail "a não gerou o convite"; logs a; return; }
   LINK=$(logs a | grep -oE 'kin://invite/[A-Za-z0-9_-]+' | tail -1)
 
-  # Um caractere trocado no meio do certificado: a assinatura não confere.
-  BAD=$(echo "$LINK" | sed 's/./X/40')
+  BAD=$(tamper_link "$LINK")
   export B_ARGS="--data-dir /data --no-mdns --relay $RELAY_ADDR --accept $BAD"
   compose up -d b >/dev/null
   check "link adulterado é recusado" wait_log b "convite não aceito" 40 \
