@@ -1436,7 +1436,7 @@ impl Chat {
             if let Some(limit) = self.outbox.history_limit() {
                 self.queue.push_back(ChatEvent::HistoryPruned {
                     contact: contact.clone(),
-                    limit: limit.get(),
+                    limit: limit.get().min(1),
                 });
             }
         }
