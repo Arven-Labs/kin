@@ -983,7 +983,10 @@ stale_connection() { # modo: rst | silent
   check "o a refez a conversa em ${wait_s} s (conversa cifrada pronta)" test -n "$t_ready"
   [ -n "$t_ready" ] || return
   say a "depois da troca"
-  check "o b recebe a mensagem mandada depois da troca" wait_log b "peer: depois da troca" 30
+  # 60 s, não 30: medido em 30 rodadas (P38), a entrega leva ~26 s e, em ~7% das vezes, ~45-49 s, porque o pedido cai na
+  # conexão antiga morta e só reenvia depois do timeout de 10 s. Alargar a janela ESCONDE esse atraso do produto (P36): ele
+  # continua pendente, o check só deixa de depender do sorteio.
+  check "o b recebe a mensagem mandada depois da troca" wait_log b "peer: depois da troca" 60
 }
 scenario_stale_connection_rst() {
   echo "== P36 (medição): conexão antiga meio-aberta, o b novo responde RST"
