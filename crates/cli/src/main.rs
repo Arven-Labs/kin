@@ -319,7 +319,7 @@ fn parse_from(
         if !ignored.is_empty() {
             return Err(format!(
                 "{} não vale com --serve-relay (o relay só serve circuitos, o flag seria ignorado)",
-                ignored.join(", ")
+                ignored[0]
             ));
         }
     }
