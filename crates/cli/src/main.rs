@@ -301,21 +301,10 @@ fn parse_from(
     // O relay retorna em `main` antes de tudo que é do chat (rede, descoberta, portão, histórico): esses
     // flags seriam aceitos e ignorados em silêncio. O erro nomeia todos, para tirar de uma vez.
     if args.serve_relay {
-        let ignored: Vec<&str> = [
-            (args.dial.is_some(), "--dial"),
-            (args.accept.is_some(), "--accept"),
-            (!args.relays.is_empty(), "--relay"),
-            (args.relay_count.is_some(), "--relay-count"),
-            (!args.nostr_relays.is_empty(), "--nostr-relay"),
-            (args.no_nostr, "--no-nostr"),
-            (!args.mdns, "--no-mdns"),
-            (args.open_admission, "--open-admission"),
-            (args.require_approval, "--require-approval"),
-            (args.history_limit.is_some(), "--history-limit"),
-        ]
-        .into_iter()
-        .filter_map(|(given, name)| given.then_some(name))
-        .collect();
+        let ignored: Vec<&str> = [(args.history_limit.is_some(), "--history-limit")]
+            .into_iter()
+            .filter_map(|(given, name)| given.then_some(name))
+            .collect();
         if !ignored.is_empty() {
             return Err(format!(
                 "{} não vale com --serve-relay (o relay só serve circuitos, o flag seria ignorado)",
