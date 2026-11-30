@@ -2542,3 +2542,18 @@ Mesma sessão, outro PR (#389): a ligação do teto do histórico no `main` ganh
 - **Mutação** (2 PRs de rascunho sobre `45683e0`, #390 e #391, ambas no passo `Tests`): M8b-A, `set_history_limit(None)` antes do `apply` (`d1c0da4`, `46435126093`): só o teste novo; M8b-B, `apply_history_limit(chat, None)` (`88ee207`, `46435141425`): só o teste novo, e o Lab (`46435141152`) também falhou no cenário `history-limit` (`a: apagou h1 e h2`, `a avisa o teto na partida`, `a: /history lista 3 linhas`). A 3ª do plano (o `main` não chamar `configure_chat`) **não conta**: deixa a função sem uso e cai no clippy.
 - **Não verificado**: o `main` chamar `configure_chat` (só o Lab com flag pega o caso com flag; sem flag nada); `limit.min(10_000)` (só N = 3); as ligações `--open-admission` e `--require-approval` só mudaram de lugar e seguem sem teste unitário (tarefa à parte, mesma classe de risco).
 - **Aprendizado**: para provar uma linha do `main`, extraia a sequência de configuração para uma função e teste a função; a chamada final do `main` continua sem prova, e o clippy (função sem uso) é quem impede esquecê-la.
+
+### 2026-11-30 — Sessão 53 (3ª tarefa): admissão do `configure_chat` coberta pelo Lab
+
+Correção do que a tarefa anterior deixou escrito: "as ligações `--open-admission` e `--require-approval` seguem sem teste unitário (tarefa à parte)" fazia parecer lacuna, e **não é**: o Lab as prova. Em vez de abrir a tarefa (que pediria dois getters públicos no `Chat`, um crate de autorização, só para duplicar o Lab), medi com 3 mutações em PRs de rascunho sobre a `main` (`6a2fe72`, #392 a #394, fechados).
+
+| Mutação | SHA / Lab | Cenários do Lab que falharam | Passo Tests do CI |
+|---|---|---|---|
+| N1: `set_require_invite(args.open_admission)` (sem o `!`) | `28a6f55`, `46439581463` | 17: `cone`, `cone-quic`, `relay-down`, `symmetric`, `lossy`, `invite-single-use`, `invite-approved`, `symmetric-quic`, `reconnect-restart`, `reconnect`, `stale-connection-rst`, `stale-connection-silent`, `invite-denied`, `protect-migration`, `encrypted-db`, `invite-revoked`, `passwd` | passou (CI `46439581495`) |
+| N2: `set_require_approval(!args.require_approval)` | `23387bd`, `46439596539` | 10: `invite`, `invite-single-use`, `invite-denied`, `relay-failover`, `paired-device`, `history-sync`, `history-limit`, `multi-device-plain`, `multi-device`, `invite-approved` | passou (CI `46439596301`) |
+| N3: `set_require_approval(false)` | `57d5669`, `46439610411` | só `invite-approved` e `invite-denied` | passou (CI `46439610312`) |
+
+- **Lido**: os nomes vêm de `gh run view <id> --json jobs` (jobs com `conclusion=failure`), não do texto do log. Bate com a previsão (N3 caiu exatamente nos 2 esperados; N1 e N2 caíram em mais cenários do que o previsto, e o `invite-revoked` que eu esperava em N2 **não** caiu).
+- **Conclusão**: a ligação das duas flags tem prova, só que no Lab, e **nenhum teste unitário** a pega (o passo Tests passou nas três). Isso é aceito: o custo de um teste unitário seria dois getters públicos num crate de autorização. Reabrir se o Lab deixar de rodar em PR.
+- **Não verificado**: cada mutação rodou uma vez (sem repetição para descartar cenário instável do Lab; a lista de N1 é longa o bastante para não ser acaso, a de N3 tem só 2 e é a esperada).
+- **Aprendizado**: antes de recomendar "falta teste unitário de X", leia onde X já é provado (`lab/run.sh`, matriz do `lab.yml`): eu tinha chamado de lacuna uma ligação que o Lab cobria, e só vi depois de abrir o plano.
