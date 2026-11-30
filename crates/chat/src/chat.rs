@@ -1431,6 +1431,8 @@ impl Chat {
         message: &Message,
     ) -> Result<bool, Error> {
         let recorded = self.outbox.record_history(contact, outgoing, message)?;
+        // Esqueleto: lê os campos (clippy) mas ainda não emite o evento.
+        let _ = (recorded.pruned, self.history_pruned_notified.len());
         Ok(recorded.inserted)
     }
 
