@@ -84,3 +84,9 @@ Só `crates/chat/src/chat.rs`; nada de fio, `Node` nem `crypto`.
 - Fecha a janela do P36 sem tocar o fio nem o transporte; mantém a C como caminho para quando houver mais perdas.
 - Custa um buffer em memória por peer, mais uma regra no `ready` e uma decisão de produto sobre o `Delivered` duplicado.
 - Reverter depois de implementado é fácil (só `chat.rs`); **agora** é grátis (só este ADR).
+
+## Addendum 2026-11-30 (P38): atraso de entrega aceito
+Depois do reset, a mensagem mandada **depois da troca** leva ~26 s (às vezes ~50 s) quando a conexão antiga morta segue de pé: o pedido cai nela, falha no timeout de 10 s (`request_response::Config::default()`, `node.rs:152`) e o reenvio espera `RETRY_BASE` = 2 s dobrando (`chat.rs`, `retry_delay`). Medido no Lab (x30, run `46511396460`): 29 de 30 entre 25,6 e 26,2 s, 1 em 51,6 s (não explicado); a mensagem sempre chegou.
+- **Decisão (dono, 2026-11-30): aceitar o atraso, sem mudar o produto.** O check do Lab fica em 60 s.
+- **Alternativas não adotadas**: reduzir o timeout do pedido (afeta todo envio, §4; em relay ou rede lenta um falso timeout gasta uma geração de chave MLS) e encurtar o backoff inicial (ganho de 2 a 4 s, o timeout de 10 s continua). Fechar a conexão antiga, `ping` e discriminador no `Hello` seguem descartados pelo ADR 0043.
+- **Reabrir** se o P33 (rede real) medir o atraso fora do simulacro, ou se o Lab falhar de novo com a janela de 60 s.
