@@ -124,7 +124,7 @@ fn apply_history_limit(chat: &mut Chat, flag: Option<Option<std::num::NonZeroUsi
 /// Liga os flags de partida ao `Chat` já aberto (admissão e teto do histórico). Fica fora do `main`
 /// para os testes enxergarem a ligação (P26a, M8b).
 fn configure_chat(chat: &mut Chat, args: &Args) {
-    chat.set_require_invite(!args.open_admission);
+    chat.set_require_invite(args.open_admission);
     chat.set_require_approval(args.require_approval);
     apply_history_limit(chat, args.history_limit);
 }
