@@ -304,7 +304,6 @@ fn parse_from(
         let ignored: Vec<&str> = [
             (args.dial.is_some(), "--dial"),
             (args.accept.is_some(), "--accept"),
-            (!args.relays.is_empty(), "--relay"),
             (args.relay_count.is_some(), "--relay-count"),
             (!args.nostr_relays.is_empty(), "--nostr-relay"),
             (args.no_nostr, "--no-nostr"),
