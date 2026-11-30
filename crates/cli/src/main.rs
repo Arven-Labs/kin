@@ -311,7 +311,6 @@ fn parse_from(
             (!args.mdns, "--no-mdns"),
             (args.open_admission, "--open-admission"),
             (args.require_approval, "--require-approval"),
-            (args.history_limit.is_some(), "--history-limit"),
         ]
         .into_iter()
         .filter_map(|(given, name)| given.then_some(name))
