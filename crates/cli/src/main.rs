@@ -298,12 +298,30 @@ fn parse_from(
                 .to_string(),
         );
     }
-    // O relay retorna em `main` antes de ligar o teto e não guarda histórico: o flag seria ignorado.
-    if args.serve_relay && args.history_limit.is_some() {
-        return Err(
-            "--history-limit não vale com --serve-relay (o relay não guarda histórico, o flag seria ignorado)"
-                .to_string(),
-        );
+    // O relay retorna em `main` antes de tudo que é do chat (rede, descoberta, portão, histórico): esses
+    // flags seriam aceitos e ignorados em silêncio. O erro nomeia todos, para tirar de uma vez.
+    if args.serve_relay {
+        let ignored: Vec<&str> = [
+            (args.dial.is_some(), "--dial"),
+            (args.accept.is_some(), "--accept"),
+            (!args.relays.is_empty(), "--relay"),
+            (args.relay_count.is_some(), "--relay-count"),
+            (!args.nostr_relays.is_empty(), "--nostr-relay"),
+            (args.no_nostr, "--no-nostr"),
+            (!args.mdns, "--no-mdns"),
+            (args.open_admission, "--open-admission"),
+            (args.require_approval, "--require-approval"),
+            (args.history_limit.is_some(), "--history-limit"),
+        ]
+        .into_iter()
+        .filter_map(|(given, name)| given.then_some(name))
+        .collect();
+        if !ignored.is_empty() {
+            return Err(format!(
+                "{} não vale com --serve-relay (o relay só serve circuitos, o flag seria ignorado)",
+                ignored.join(", ")
+            ));
+        }
     }
     if args.keys.passphrase_file.is_none() && !args.keys.no_passphrase && !args.keys.keyring {
         args.keys.passphrase_file = env_passphrase_file
@@ -1531,6 +1549,98 @@ mod tests {
     fn serve_relay_alone_and_history_limit_alone_still_parse() {
         assert!(parse(&["--serve-relay"], None).is_ok());
         assert!(parse(&["--history-limit", "3"], None).is_ok());
+    }
+
+    /// P26a (extensão): o relay retorna em `main` antes de tudo que é do chat (rede, descoberta, portão de
+    /// admissão), então esses flags seriam aceitos e ignorados em silêncio. Cada um vira erro de uso que
+    /// nomeia o flag e `--serve-relay`, em qualquer ordem. Os casos são coletados, para que um não esconda
+    /// a falha do outro.
+    #[test]
+    fn serve_relay_with_a_chat_only_flag_is_a_usage_error() {
+        let chat_only: [&[&str]; 9] = [
+            &["--dial", "/ip4/127.0.0.1/tcp/4001"],
+            &["--accept", "kin://invite/x"],
+            &["--relay", "/ip4/127.0.0.1/tcp/4001"],
+            &["--relay-count", "2"],
+            &["--nostr-relay", "wss://relay.example"],
+            &["--no-nostr"],
+            &["--no-mdns"],
+            &["--open-admission"],
+            &["--require-approval"],
+        ];
+        let mut wrong = Vec::new();
+        for flag in chat_only {
+            let name = flag[0];
+            let mut before = vec!["--serve-relay"];
+            before.extend_from_slice(flag);
+            let mut after = flag.to_vec();
+            after.push("--serve-relay");
+            for argv in [before, after] {
+                match parse(&argv, None) {
+                    Ok(_) => wrong.push(format!("{argv:?}: aceitou")),
+                    Err(error) if error.contains(name) && error.contains("--serve-relay") => {}
+                    Err(error) => {
+                        wrong.push(format!("{argv:?}: erro sem o flag nem o relay: {error}"))
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// Dois flags do chat com `--serve-relay`: o erro nomeia os dois, para o usuário tirar tudo de uma vez.
+    #[test]
+    fn serve_relay_error_names_every_chat_only_flag() {
+        let error = parse(&["--serve-relay", "--no-nostr", "--no-mdns"], None)
+            .err()
+            .expect("devia recusar");
+        assert!(
+            error.contains("--no-nostr") && error.contains("--no-mdns"),
+            "{error}"
+        );
+    }
+
+    /// Controle: o que o relay usa continua valendo com `--serve-relay` (a recusa é só do que ele ignora),
+    /// e os flags do chat seguem valendo sem ele.
+    #[test]
+    fn serve_relay_still_accepts_what_the_relay_uses_and_chat_flags_still_parse_alone() {
+        let relay = parse(
+            &[
+                "--serve-relay",
+                "--data-dir",
+                "/tmp/kin-r",
+                "--listen",
+                "/ip4/0.0.0.0/tcp/4001",
+                "--external-addr",
+                "/ip4/203.0.113.7/tcp/4001",
+                "--relay-max-bytes",
+                "1000",
+                "--relay-max-circuits",
+                "5",
+                "--protect",
+                "--no-passphrase",
+            ],
+            None,
+        );
+        assert!(relay.is_ok(), "{:?}", relay.err());
+        let chat = parse(
+            &[
+                "--dial",
+                "/ip4/127.0.0.1/tcp/4001",
+                "--relay",
+                "/ip4/127.0.0.1/tcp/4002",
+                "--relay-count",
+                "2",
+                "--nostr-relay",
+                "wss://relay.example",
+                "--no-nostr",
+                "--no-mdns",
+                "--open-admission",
+            ],
+            None,
+        );
+        assert!(chat.is_ok(), "{:?}", chat.err());
+        assert!(parse(&["--accept", "kin://invite/x", "--require-approval"], None).is_ok());
     }
 
     fn request() -> (PeerId, IdentityId) {

@@ -17,5 +17,10 @@ fi
 # /tmp/kin-args antes do `stop`/`start`: o /tmp e o /data do container sobrevivem ao reinício.
 [ -r /tmp/kin-args ] && KIN_ARGS=$(cat /tmp/kin-args)
 # O laboratório mede só a rede P2P: sem a caixa postal Nostr (que, por padrão, falaria com relays públicos).
+# O relay (`--serve-relay`) não tem caixa postal e recusa `--no-nostr` (P26a): o flag só vai aos peers.
+case " $KIN_ARGS " in
+  *" --serve-relay "*) NO_NOSTR="" ;;
+  *) NO_NOSTR="--no-nostr" ;;
+esac
 # shellcheck disable=SC2086
-exec kin --no-nostr $KIN_ARGS <> /tmp/in
+exec kin $NO_NOSTR $KIN_ARGS <> /tmp/in
