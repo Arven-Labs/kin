@@ -126,6 +126,7 @@ fn apply_history_limit(chat: &mut Chat, flag: Option<Option<std::num::NonZeroUsi
 fn configure_chat(chat: &mut Chat, args: &Args) {
     chat.set_require_invite(!args.open_admission);
     chat.set_require_approval(args.require_approval);
+    apply_history_limit(chat, args.history_limit);
 }
 
 /// O aviso de conversa refeita (P16, auditoria do PR #254, médio 3). O sinal "o outro lado perdeu o estado"
@@ -610,7 +611,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => Chat::open_paired(&identity.id(), &device, config, &db, db_key.as_ref())?,
     };
     configure_chat(&mut chat, &args);
-    apply_history_limit(&mut chat, args.history_limit);
     keys::ensure_current_issuer(&identity, chat.certificate())?;
     if let Some(notice) = keys::notice_for(&identity) {
         eprintln!("{notice}");
