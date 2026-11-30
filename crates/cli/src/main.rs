@@ -522,6 +522,12 @@ fn queued_notice(message: &str, peer: &str) -> String {
     format!("(na fila, sai quando o peer conectar: {message} para {peer})")
 }
 
+/// P26a: o teto do histórico começou a apagar linhas antigas da conversa com `contact`.
+fn history_pruned_notice(contact: &str, limit: usize) -> String {
+    let _ = (contact, limit);
+    String::new()
+}
+
 /// P35: o envio de `message` (ou do handshake) a `peer` falhou.
 fn send_failed_notice(message: &str, peer: &str, reason: &str) -> String {
     format!("(falha no envio {message} a {peer}: {reason})")
@@ -1310,6 +1316,9 @@ fn on_event(
                 );
             }
         }
+        ChatEvent::HistoryPruned { contact, limit } => {
+            println!("{}", history_pruned_notice(&contact.to_base58(), limit));
+        }
         ChatEvent::PeerRelays { peer, relays } => {
             println!("(relays de {peer}: {})", relays.join(", "));
         }
@@ -1782,6 +1791,20 @@ mod tests {
         assert!(failed.starts_with("(falha no envio 4a327655"), "{failed}");
         assert!(failed.contains("12D3KooWPeer"), "{failed}");
         assert!(failed.contains("timeout"), "{failed}");
+    }
+
+    /// P26a: o aviso da poda do histórico diz com quem, o teto, que as mais antigas somem sem volta
+    /// e que o aviso não se repete (a poda seguinte é calada).
+    #[test]
+    fn the_history_pruned_notice_names_the_contact_the_limit_and_that_it_is_final() {
+        let notice = history_pruned_notice("Contato58", 10_000);
+        assert!(notice.contains("Contato58"), "{notice}");
+        assert!(
+            notice.contains("10000") || notice.contains("10 000"),
+            "{notice}"
+        );
+        assert!(notice.contains("sem volta"), "{notice}");
+        assert!(notice.contains("não se repete"), "{notice}");
     }
 
     /// P34: o aviso de peer não admitido diz quem e os caminhos para admitir.
