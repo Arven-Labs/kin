@@ -44,6 +44,13 @@ Com a conversa pronta (cenário 1):
 2. Suba A de novo com o **mesmo** `--data-dir` e os mesmos argumentos: esperado `peer: teste-1`. Meça o tempo entre A voltar e a mensagem chegar, **sem** nenhum comando em B (é a rediscagem automática, P32).
 3. Repita reiniciando **B** (com A fora) para exercitar a rediscagem pelos endereços gravados em disco (`reconnect-restart`).
 
+4. **Atraso depois de o par perder o estado (P38, ADR 0044 addendum, 2026-11-30).** No Lab, com a conexão antiga morta de pé, a mensagem mandada **depois da troca** leva ~26 s (29 de 30 entre 25,6 e 26,2 s; 1 de 30 em 51,6 s, sem explicação): o pedido cai na conexão morta, falha no timeout de 10 s e o reenvio espera 2 s, depois 4 s. O dono **aceitou** o atraso; esta etapa mede se ele aparece em rede real, que é o gatilho para reabrir.
+   - **Preparação (B perde o banco):** em B, `cp` do `--data-dir` para um diretório novo **sem** `mls.sqlite*` (como o `lab/run.sh` faz com `/data2`); mesmo Peer ID, sem o estado MLS.
+   - **Corte silencioso, sem FIN nem RST:** com A e B conversando, **desligue a rede de B** (Wi-Fi ou modo avião no aparelho dela) **antes** de matar o processo; matar o `kin` com a rede viva faz o sistema mandar FIN numa conexão TCP e a conexão antiga cai, que é o caso que o P38 **não** mede (QUIC não tem FIN: não medi se ele se comporta como o corte silencioso; hipótese). Não use `iptables` nem derrube a interface por SSH na máquina em que você está conectado: você se tranca fora.
+   - **Volta:** religue a rede de B e suba o `kin` com o diretório novo e os mesmos argumentos de antes. Em A, mande `no limbo` e, **depois** de A imprimir `conversa cifrada pronta` de novo, mande `depois da troca`.
+   - **Medir:** o instante em que A mandou `depois da troca` e o instante em que B imprimiu `peer: depois da troca`, com `date -u +%FT%T.%N` no momento do envio e os horários dos logs do `kin` (use `ts` ou `... | while read l; do echo "$(date -u +%T.%N) $l"; done`, já que a CLI não imprime horário). Anote também as linhas `(na fila ...)` e `(falha no envio handshake ...: Timeout while waiting for a response)` com o horário. Esperado, se o simulacro vale: ~26 s. Repita pelo menos 10 vezes por combinação de rede.
+   - **Não medido até agora:** conexão por relay, QUIC como transporte da conexão antiga e NAT doméstico. Se passar de ~60 s, ou se a mensagem não chegar, reabra o P38 com os horários.
+
 A caixa postal Nostr **publica eventos kind 1059 em relays públicos que não dá para apagar**: use só mensagens de teste e siga o aviso do `lab/README.md` (seção "Roteiro manual: caixa postal Nostr"). Para testar sem publicar, suba com `--no-nostr`; nesse caso só a outbox local e a rediscagem entram.
 
 ## Cenário 3: 3 devices em redes distintas (multi-device)
@@ -59,12 +66,13 @@ Depende de o `paired-device`/`multi-device` já passar no lab; replique o passo 
 | 1 (QUIC/UDP) | | | | | |
 | 1 (relay cai) | | | | | |
 | 2 (fila e reconexão) | | | | | |
+| 2.4 (atraso depois do reset, P38; n ≥ 10) | | | | | |
 | 3 (3 devices) | | | | | |
 
 ## Critério de pronto do P33
 
 - Cenário 1 rodado em **pelo menos duas combinações reais de rede**, com taxa de furo medida (N ≥ 10 por combinação) e a conversa **seguindo por relay** quando o furo falha.
-- Cenário 2 rodado: fila + reconexão sem comando, nas duas direções.
+- Cenário 2 rodado: fila + reconexão sem comando, nas duas direções, e a etapa 4 (atraso depois do reset, P38) medida com horário.
 - Resultado e os números reais em `SESSIONS.md`, e o P17 (e) atualizado com a taxa medida.
 - Se algo reprovar, vira pendência nova (com o tipo de NAT) **antes** de a Fase 4 começar; se tudo passar, o ADR 0038 ganha a linha "validado em rede real em <data>".
 

@@ -2575,3 +2575,12 @@ Plano aprovado em plan mode (Etapa 0 = medição; depois decisão do dono). Li o
 - **Não medido**: a paridade `request_id % n` (o log não tem id de pedido), relay, QUIC, NAT doméstico (P33). 1 em 30 contra 2 em 30 da Sessão 51 não se distingue.
 - **Decisão do dono: opção A, aceitar o atraso.** Registrado como addendum no ADR 0044 e no P38; o check do Lab fica em 60 s. As opções B (reduzir o timeout do pedido) e C (backoff inicial) ficam sem ADR; reabrir se o P33 ou o Lab mostrarem o atraso de novo.
 - **Aprendizado**: horário por linha do `docker compose logs -t` mais um `date -u` no instante do envio troca "iterações de 1 s" por milissegundos e acaba com o resíduo de medição; para qualquer atraso medido, grave os dois relógios no mesmo formato.
+
+### 2026-11-30 — Sessão 53 (5ª tarefa): P13 (o que falta) e roteiro do P33 com o atraso do P38
+
+Pedido: ler o P13 e o P33 e dizer o que falta; depois "manda bala nos dois": conferir o `pair` no código e atualizar o roteiro. Só docs, nenhum build nem teste.
+
+- **P13, `pair` sem `--protect` (lido no código, nada rodado)**: `pair::parse` não tem `--protect`; `pair::request` e `accept` chamam `open_db_key(dir, passphrase, false, ...)` com senha sempre presente (`secret(...)`), então um diretório de `pair` novo nasce com `mls.sqlite` e `db.key` cifrados. Só um diretório de um build anterior ao #316 (2026-11-23) cai na recusa "rode uma vez com --protect", flag que o subcomando não tem. Não há teste dessa recusa em `pair.rs`. Impacto baixo; fica registrado no P13, sem código.
+- **P33**: o `PENDING.md` mandava "acrescentar ao roteiro a medição do P36", mas o P36 foi resolvido (ADRs 0043 e 0044). Novo: etapa 4 do cenário 2 do `roteiro-rede-real.md` mede o atraso residual do P38 em rede real (corte silencioso, B sem `mls.sqlite`, `date -u` no envio, n ≥ 10), com linha na tabela de resultados e no critério de pronto.
+- **Não verificado**: os comandos novos do roteiro não foram rodados (o roteiro inteiro segue "não executado"); a afirmação de que QUIC se comporta como o corte silencioso é hipótese; o `ts` (moreutils) pode não existir no PC do dono, por isso o roteiro dá a alternativa com `while read`.
+- **Aprendizado**: o "falta" de um item do PENDING pode ser só uma mensagem de erro que aponta para uma flag que o subcomando não tem: antes de propor código, leia quem cria o estado (`secret(...)` garante senha, então o caso é de legado), não só quem o recusa.
