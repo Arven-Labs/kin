@@ -126,6 +126,7 @@ fn apply_history_limit(chat: &mut Chat, flag: Option<Option<std::num::NonZeroUsi
 fn configure_chat(chat: &mut Chat, args: &Args) {
     chat.set_require_invite(!args.open_admission);
     chat.set_require_approval(args.require_approval);
+    chat.set_history_limit(None);
     apply_history_limit(chat, args.history_limit);
 }
 
