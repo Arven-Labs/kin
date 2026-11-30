@@ -298,12 +298,30 @@ fn parse_from(
                 .to_string(),
         );
     }
-    // O relay retorna em `main` antes de ligar o teto e não guarda histórico: o flag seria ignorado.
-    if args.serve_relay && args.history_limit.is_some() {
-        return Err(
-            "--history-limit não vale com --serve-relay (o relay não guarda histórico, o flag seria ignorado)"
-                .to_string(),
-        );
+    // O relay retorna em `main` antes de tudo que é do chat (rede, descoberta, portão, histórico): esses
+    // flags seriam aceitos e ignorados em silêncio. O erro nomeia todos, para tirar de uma vez.
+    if args.serve_relay {
+        let ignored: Vec<&str> = [
+            (args.dial.is_some(), "--dial"),
+            (args.accept.is_some(), "--accept"),
+            (!args.relays.is_empty(), "--relay"),
+            (args.relay_count.is_some(), "--relay-count"),
+            (!args.nostr_relays.is_empty(), "--nostr-relay"),
+            (args.no_nostr, "--no-nostr"),
+            (!args.mdns, "--no-mdns"),
+            (args.open_admission, "--open-admission"),
+            (args.require_approval, "--require-approval"),
+            (args.history_limit.is_some(), "--history-limit"),
+        ]
+        .into_iter()
+        .filter_map(|(given, name)| given.then_some(name))
+        .collect();
+        if !ignored.is_empty() {
+            return Err(format!(
+                "{} não vale com --serve-relay (o relay só serve circuitos, o flag seria ignorado)",
+                ignored.join(", ")
+            ));
+        }
     }
     if args.keys.passphrase_file.is_none() && !args.keys.no_passphrase && !args.keys.keyring {
         args.keys.passphrase_file = env_passphrase_file
