@@ -126,7 +126,7 @@ fn apply_history_limit(chat: &mut Chat, flag: Option<Option<std::num::NonZeroUsi
 fn configure_chat(chat: &mut Chat, args: &Args) {
     chat.set_require_invite(!args.open_admission);
     chat.set_require_approval(args.require_approval);
-    apply_history_limit(chat, args.history_limit);
+    apply_history_limit(chat, None);
 }
 
 /// O aviso de conversa refeita (P16, auditoria do PR #254, médio 3). O sinal "o outro lado perdeu o estado"
