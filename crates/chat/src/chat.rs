@@ -1431,8 +1431,15 @@ impl Chat {
         message: &Message,
     ) -> Result<bool, Error> {
         let recorded = self.outbox.record_history(contact, outgoing, message)?;
-        // Esqueleto: lê os campos (clippy) mas ainda não emite o evento.
-        let _ = (recorded.pruned, self.history_pruned_notified.len());
+        if recorded.pruned > 0 && !self.history_pruned_notified.contains(contact) {
+            self.history_pruned_notified.push(contact.clone());
+            if let Some(limit) = self.outbox.history_limit() {
+                self.queue.push_back(ChatEvent::HistoryPruned {
+                    contact: contact.clone(),
+                    limit: limit.get(),
+                });
+            }
+        }
         Ok(recorded.inserted)
     }
 

@@ -524,8 +524,9 @@ fn queued_notice(message: &str, peer: &str) -> String {
 
 /// P26a: o teto do histórico começou a apagar linhas antigas da conversa com `contact`.
 fn history_pruned_notice(contact: &str, limit: usize) -> String {
-    let _ = (contact, limit);
-    String::new()
+    format!(
+        "(histórico com {contact}: passou do teto de {limit} linhas e as mais antigas foram apagadas, sem volta; este aviso não se repete para este contato nesta execução)"
+    )
 }
 
 /// P35: o envio de `message` (ou do handshake) a `peer` falhou.
