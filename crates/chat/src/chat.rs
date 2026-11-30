@@ -3822,7 +3822,11 @@ impl Chat {
         let count = items.len();
         let mut imported = 0;
         for item in &items {
-            if self.record_history(&item.contact, item.outgoing, &item.message)? {
+            if self
+                .outbox
+                .record_history(&item.contact, item.outgoing, &item.message)?
+                .inserted
+            {
                 imported += 1;
             }
         }
