@@ -121,6 +121,14 @@ fn apply_history_limit(chat: &mut Chat, flag: Option<Option<std::num::NonZeroUsi
     }
 }
 
+/// Liga os flags de partida ao `Chat` já aberto (admissão e teto do histórico). Fica fora do `main`
+/// para os testes enxergarem a ligação (P26a, M8b).
+fn configure_chat(chat: &mut Chat, args: &Args) {
+    chat.set_require_invite(!args.open_admission);
+    chat.set_require_approval(args.require_approval);
+    apply_history_limit(chat, args.history_limit);
+}
+
 /// O aviso de conversa refeita (P16, auditoria do PR #254, médio 3). O sinal "o outro lado perdeu o estado"
 /// não é verificável (quem tem as chaves de identidade o produz igual), então o aviso diz **quem** e pede
 /// a confirmação por outro canal.
@@ -602,9 +610,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // contra a identidade de `primary.id` a cada abertura.
         None => Chat::open_paired(&identity.id(), &device, config, &db, db_key.as_ref())?,
     };
-    chat.set_require_invite(!args.open_admission);
-    chat.set_require_approval(args.require_approval);
-    apply_history_limit(&mut chat, args.history_limit);
+    configure_chat(&mut chat, &args);
     keys::ensure_current_issuer(&identity, chat.certificate())?;
     if let Some(notice) = keys::notice_for(&identity) {
         eprintln!("{notice}");
@@ -1792,6 +1798,33 @@ mod tests {
         assert!(failed.starts_with("(falha no envio 4a327655"), "{failed}");
         assert!(failed.contains("12D3KooWPeer"), "{failed}");
         assert!(failed.contains("timeout"), "{failed}");
+    }
+
+    /// P26a, M8b: a configuração que o `main` aplica ao `Chat` (`configure_chat`) deixa o teto do
+    /// histórico como o flag manda: sem `--history-limit` o padrão do motor (10 000, `pub(crate)` em
+    /// `outbox.rs`, por isso o literal) segue valendo; `3` troca; `0` tira. Um `Chat` novo por caso.
+    /// O 1º caso é o que pega um `set_history_limit(None)` colocado antes do `apply_history_limit`.
+    #[test]
+    fn configuring_the_chat_keeps_the_default_history_limit_without_the_flag() {
+        let nz = std::num::NonZeroUsize::new;
+        let configured = |argv: &[&str]| {
+            let mut chat = Chat::new(
+                &StandaloneIdentity::generate(),
+                &DeviceKey::generate(),
+                NodeConfig {
+                    mdns: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let args = parse(argv, None).unwrap();
+            configure_chat(&mut chat, &args);
+            chat.history_limit()
+        };
+
+        assert_eq!(configured(&[]), nz(10_000), "sem o flag, o padrão do motor");
+        assert_eq!(configured(&["--history-limit", "3"]), nz(3));
+        assert_eq!(configured(&["--history-limit", "0"]), None);
     }
 
     /// P26a: o aviso da poda do histórico diz com quem, o teto, que as mais antigas somem sem volta
