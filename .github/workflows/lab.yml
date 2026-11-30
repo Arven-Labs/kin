@@ -57,7 +57,7 @@ jobs:
           retention-days: 1
 
   scenario:
-    name: ${{ matrix.scenario }}
+    name: ${{ matrix.scenario }} ${{ matrix.rep }}
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -66,31 +66,8 @@ jobs:
       fail-fast: false
       matrix:
         scenario:
-          - cone
-          - symmetric
-          - cone-quic
-          - symmetric-quic
-          - lossy
-          - relay-down
-          - invite
-          - invite-single-use
-          - invite-revoked
-          - invite-approved
-          - invite-denied
-          - relay-failover
-          - multi-device
-          - multi-device-plain
-          - history-sync
-          - history-limit
-          - paired-device
-          - revoke-device
-          - reconnect
-          - reconnect-restart
-          - encrypted-db
-          - protect-migration
-          - passwd
-          - stale-connection-rst
           - stale-connection-silent
+        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -111,7 +88,8 @@ jobs:
           KEEP: "1"
         run: lab/run.sh ${{ matrix.scenario }}
 
+      # MEDIÇÃO (branch descartável, P38): log completo COM horário por linha, em toda repetição (passando ou não).
       - name: Container logs
-        if: failure()
+        if: always()
         working-directory: lab
-        run: docker compose logs --no-color --tail 300
+        run: docker compose logs --no-color -t

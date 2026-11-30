@@ -982,6 +982,9 @@ stale_connection() { # modo: rst | silent
   # (mandado antes de o `a` saber da perda) pode se perder: o ack de transporte é de antes da troca; só é medido, não exigido.
   check "o a refez a conversa em ${wait_s} s (conversa cifrada pronta)" test -n "$t_ready"
   [ -n "$t_ready" ] || return
+  # MEDIÇÃO (branch descartável, P38): horário do envio (UTC, mesmo relógio do `docker compose logs -t`) e quando a
+  # mensagem chegou ao b, em ms; o check de 60 s segue como está.
+  echo "  MEDIDO[$mode]: envio de 'depois da troca' em $(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
   say a "depois da troca"
   # 60 s, não 30: medido em 30 rodadas (P38), a entrega leva ~26 s e, em ~7% das vezes, ~45-49 s, porque o pedido cai na
   # conexão antiga morta e só reenvia depois do timeout de 10 s. Alargar a janela ESCONDE esse atraso do produto (P36): ele
