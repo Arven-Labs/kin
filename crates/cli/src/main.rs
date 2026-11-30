@@ -308,7 +308,7 @@ fn parse_from(
             (args.relay_count.is_some(), "--relay-count"),
             (!args.nostr_relays.is_empty(), "--nostr-relay"),
             (args.no_nostr, "--no-nostr"),
-            (!args.mdns, "--no-mdns"),
+            (args.mdns, "--no-mdns"),
             (args.open_admission, "--open-admission"),
             (args.require_approval, "--require-approval"),
             (args.history_limit.is_some(), "--history-limit"),
