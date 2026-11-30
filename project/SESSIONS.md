@@ -2557,3 +2557,21 @@ Correção do que a tarefa anterior deixou escrito: "as ligações `--open-admis
 - **Conclusão**: a ligação das duas flags tem prova, só que no Lab, e **nenhum teste unitário** a pega (o passo Tests passou nas três). Isso é aceito: o custo de um teste unitário seria dois getters públicos num crate de autorização. Reabrir se o Lab deixar de rodar em PR.
 - **Não verificado**: cada mutação rodou uma vez (sem repetição para descartar cenário instável do Lab; a lista de N1 é longa o bastante para não ser acaso, a de N3 tem só 2 e é a esperada).
 - **Aprendizado**: antes de recomendar "falta teste unitário de X", leia onde X já é provado (`lab/run.sh`, matriz do `lab.yml`): eu tinha chamado de lacuna uma ligação que o Lab cobria, e só vi depois de abrir o plano.
+
+### 2026-11-30 — Sessão 53 (4ª tarefa): P38, atraso de entrega depois do reset aceito
+
+Plano aprovado em plan mode (Etapa 0 = medição; depois decisão do dono). Li o código antes: `node.rs:152` usa `request_response::Config::default()` (timeout de 10 s), `chat.rs:257` `RETRY_BASE` = 2 s dobrando, e o ADR 0043 (item 4) explica o `request_id % nº de conexões`.
+
+**Medição 2** (PR rascunho #396, fechado e branch apagada; só `lab.yml` e `lab/run.sh`, nada de produto): `stale-connection-silent` x30 no mesmo SHA `8df7520`, run `46511396460`, log completo com `docker compose logs -t` em toda repetição. Os 30 passaram (31 jobs `success`, com o build).
+
+| Medida | Resultado |
+|---|---|
+| Latência do envio até o `b` receber | 29 de 30 entre 25,6 e 26,2 s (mediana 26,1); 1 de 30 (rep 10) em 51,6 s |
+| Rep 1 | `na fila` em +10,0 s, entregue em +26,0 s: 10 + 2 + 10 + 4 |
+| Rep 10 | 2 `falha no envio handshake ... Timeout while waiting for a response` (+9,3 s, +19,3 s), entrega em +51,5 s |
+
+- **Lido**: horários do `-t` por repetição (script de análise no scratchpad, não versionado). Os 26 s batem com timeout de 10 s + backoff 2/4 s dentro de 0,2 s; os "4 s sem explicação" da Sessão 51 eram erro da medição (iterações de 1 s mais o tempo do `docker compose logs`).
+- **Não explicado**: os 51,6 s. 3 falhas dariam 44 s; o log mostra só 2 falhas de handshake e a entrega. Hipótese não testada: os reenvios do handshake e os da mensagem correm em paralelo pela mesma conexão morta.
+- **Não medido**: a paridade `request_id % n` (o log não tem id de pedido), relay, QUIC, NAT doméstico (P33). 1 em 30 contra 2 em 30 da Sessão 51 não se distingue.
+- **Decisão do dono: opção A, aceitar o atraso.** Registrado como addendum no ADR 0044 e no P38; o check do Lab fica em 60 s. As opções B (reduzir o timeout do pedido) e C (backoff inicial) ficam sem ADR; reabrir se o P33 ou o Lab mostrarem o atraso de novo.
+- **Aprendizado**: horário por linha do `docker compose logs -t` mais um `date -u` no instante do envio troca "iterações de 1 s" por milissegundos e acaba com o resíduo de medição; para qualquer atraso medido, grave os dois relógios no mesmo formato.
