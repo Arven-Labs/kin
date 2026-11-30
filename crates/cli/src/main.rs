@@ -125,7 +125,7 @@ fn apply_history_limit(chat: &mut Chat, flag: Option<Option<std::num::NonZeroUsi
 /// para os testes enxergarem a ligação (P26a, M8b).
 fn configure_chat(chat: &mut Chat, args: &Args) {
     chat.set_require_invite(!args.open_admission);
-    chat.set_require_approval(args.require_approval);
+    chat.set_require_approval(false);
     apply_history_limit(chat, args.history_limit);
 }
 
