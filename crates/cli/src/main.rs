@@ -300,7 +300,7 @@ fn parse_from(
     }
     // O relay retorna em `main` antes de tudo que é do chat (rede, descoberta, portão, histórico): esses
     // flags seriam aceitos e ignorados em silêncio. O erro nomeia todos, para tirar de uma vez.
-    if args.serve_relay {
+    if !args.serve_relay {
         let ignored: Vec<&str> = [
             (args.dial.is_some(), "--dial"),
             (args.accept.is_some(), "--accept"),
