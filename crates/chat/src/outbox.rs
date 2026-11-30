@@ -75,6 +75,13 @@ pub(crate) struct HistoryPage {
     pub(crate) done: bool,
 }
 
+/// Resultado de gravar uma linha no histórico (P10a): se entrou, e quantas linhas a poda do teto
+/// apagou na mesma gravação (P26a).
+pub(crate) struct Recorded {
+    pub(crate) inserted: bool,
+    pub(crate) pruned: usize,
+}
+
 /// Teto padrão de linhas do histórico por contato (P26a).
 pub(crate) const DEFAULT_HISTORY_LIMIT: usize = 10_000;
 
@@ -809,14 +816,15 @@ impl Outbox {
     }
 
     /// Grava `message` no histórico da conversa com `contact` (P10a); `outgoing` = enviei, em vez de
-    /// recebi. `false` se esse `(contact, id)` já estava: a primeira gravação vence, então o mesmo
-    /// `MessageId` chegando por dois caminhos (direto e espelho) vale uma linha.
+    /// recebi. `inserted` é `false` se esse `(contact, id)` já estava: a primeira gravação vence, então
+    /// o mesmo `MessageId` chegando por dois caminhos (direto e espelho) vale uma linha. `pruned` diz
+    /// quantas linhas o teto apagou nesta gravação.
     pub(crate) fn record_history(
         &self,
         contact: &IdentityId,
         outgoing: bool,
         message: &Message,
-    ) -> Result<bool, Error> {
+    ) -> Result<Recorded, Error> {
         let inserted = self
             .conn
             .execute(
@@ -832,18 +840,23 @@ impl Outbox {
                 ],
             )
             .map_err(Error::storage)?;
-        if inserted > 0 {
-            self.prune_history(contact)?;
-        }
-        Ok(inserted > 0)
+        let pruned = if inserted > 0 {
+            self.prune_history(contact)?
+        } else {
+            0
+        };
+        Ok(Recorded {
+            inserted: inserted > 0,
+            pruned,
+        })
     }
 
-    /// Apaga o que passa do teto na conversa com `contact`: as linhas mais antigas por `seq`. Com
-    /// menos de `limite + 1` linhas a subconsulta dá `NULL` e nada sai. O `seq` é `AUTOINCREMENT`, então
-    /// não é reaproveitado e os cursores dos irmãos continuam valendo.
-    fn prune_history(&self, contact: &IdentityId) -> Result<(), Error> {
+    /// Apaga o que passa do teto na conversa com `contact`: as linhas mais antigas por `seq`, e diz
+    /// quantas. Com menos de `limite + 1` linhas a subconsulta dá `NULL` e nada sai. O `seq` é
+    /// `AUTOINCREMENT`, então não é reaproveitado e os cursores dos irmãos continuam valendo.
+    fn prune_history(&self, contact: &IdentityId) -> Result<usize, Error> {
         let Some(limit) = self.history_limit else {
-            return Ok(());
+            return Ok(0);
         };
         let contact = contact.public_key().encode_protobuf();
         self.conn
@@ -853,8 +866,7 @@ impl Outbox {
                      ORDER BY seq DESC LIMIT 1 OFFSET ?2)",
                 params![contact, i64::try_from(limit.get()).unwrap_or(i64::MAX)],
             )
-            .map_err(Error::storage)?;
-        Ok(())
+            .map_err(Error::storage)
     }
 
     /// Até `limit` linhas do histórico com `contact`, do mais antigo ao mais novo, depois do cursor
@@ -1669,9 +1681,17 @@ mod tests {
         let (outbox, ana) = (Outbox::memory().unwrap(), identity());
         let message = Message::new("oi".into(), None);
 
-        assert!(outbox.record_history(&ana, false, &message).unwrap());
         assert!(
-            !outbox.record_history(&ana, false, &message).unwrap(),
+            outbox
+                .record_history(&ana, false, &message)
+                .unwrap()
+                .inserted
+        );
+        assert!(
+            !outbox
+                .record_history(&ana, false, &message)
+                .unwrap()
+                .inserted,
             "o mesmo id não grava de novo"
         );
 
@@ -1686,8 +1706,18 @@ mod tests {
         let (outbox, ana) = (Outbox::memory().unwrap(), identity());
         let message = Message::new("enviei".into(), None);
 
-        assert!(outbox.record_history(&ana, true, &message).unwrap());
-        assert!(!outbox.record_history(&ana, false, &message).unwrap());
+        assert!(
+            outbox
+                .record_history(&ana, true, &message)
+                .unwrap()
+                .inserted
+        );
+        assert!(
+            !outbox
+                .record_history(&ana, false, &message)
+                .unwrap()
+                .inserted
+        );
 
         let history = outbox.history(&ana, None, 10).unwrap();
         assert_eq!(history.len(), 1);
@@ -1751,7 +1781,7 @@ mod tests {
 
         outbox.set_history_limit(NonZeroUsize::new(2));
         assert_eq!(history_texts(&outbox, &ana).len(), 5, "baixar não apaga");
-        assert!(!outbox.record_history(&ana, true, &first).unwrap());
+        assert!(!outbox.record_history(&ana, true, &first).unwrap().inserted);
         assert_eq!(
             history_texts(&outbox, &ana).len(),
             5,
@@ -1760,6 +1790,35 @@ mod tests {
 
         record(&outbox, &ana, "ana 6");
         assert_eq!(history_texts(&outbox, &ana), ["ana 5", "ana 6"]);
+    }
+
+    /// P26a: a gravação diz quantas linhas o teto apagou. Teto 3: as 3 primeiras não podam nada e a
+    /// 4ª poda 1. Baixar o teto para 1 e gravar mais uma: 3 linhas + 1 nova - teto 1 = poda 3 (mais
+    /// de 1, para distinguir a contagem real de um "1" fixo). Linha repetida (ignorada) poda 0; sem
+    /// teto, 0.
+    #[test]
+    fn recording_reports_how_many_lines_the_limit_pruned() {
+        let (mut outbox, ana) = (Outbox::memory().unwrap(), identity());
+        outbox.set_history_limit(NonZeroUsize::new(3));
+        let pruned = |outbox: &Outbox, text: &str| {
+            let message = Message::new(text.into(), None);
+            outbox.record_history(&ana, true, &message).unwrap().pruned
+        };
+
+        assert_eq!(pruned(&outbox, "1"), 0);
+        assert_eq!(pruned(&outbox, "2"), 0);
+        assert_eq!(pruned(&outbox, "3"), 0, "no teto, ainda não poda");
+        assert_eq!(pruned(&outbox, "4"), 1);
+
+        outbox.set_history_limit(NonZeroUsize::new(1));
+        let last = Message::new("5".into(), None);
+        assert_eq!(outbox.record_history(&ana, true, &last).unwrap().pruned, 3);
+        let repeated = outbox.record_history(&ana, true, &last).unwrap();
+        assert!(!repeated.inserted);
+        assert_eq!(repeated.pruned, 0, "linha repetida não poda");
+
+        outbox.set_history_limit(None);
+        assert_eq!(pruned(&outbox, "6"), 0, "sem teto nada sai");
     }
 
     /// P26a: sem teto (`None`) nada é apagado, mesmo depois de ter havido um.
@@ -1847,8 +1906,18 @@ mod tests {
         let (outbox, ana, cleo) = (Outbox::memory().unwrap(), identity(), identity());
         let message = Message::new("para as duas".into(), None);
 
-        assert!(outbox.record_history(&ana, true, &message).unwrap());
-        assert!(outbox.record_history(&cleo, true, &message).unwrap());
+        assert!(
+            outbox
+                .record_history(&ana, true, &message)
+                .unwrap()
+                .inserted
+        );
+        assert!(
+            outbox
+                .record_history(&cleo, true, &message)
+                .unwrap()
+                .inserted
+        );
     }
 
     #[test]
@@ -1887,7 +1956,12 @@ mod tests {
 
         let outbox = Outbox::open(&path, None).unwrap();
         let message = Message::new("depois da migração".into(), None);
-        assert!(outbox.record_history(&ana, false, &message).unwrap());
+        assert!(
+            outbox
+                .record_history(&ana, false, &message)
+                .unwrap()
+                .inserted
+        );
 
         assert_eq!(outbox.trusted_identities().unwrap(), vec![bia]);
         assert_eq!(outbox.history(&ana, None, 10).unwrap().len(), 1);

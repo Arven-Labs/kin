@@ -62,6 +62,14 @@ pub enum ChatEvent {
         imported: usize,
         done: bool,
     },
+    /// O teto do histórico começou a apagar linhas antigas da conversa com `contact` (P26a). Sai uma
+    /// vez por contato desde que este `Chat` subiu: com o teto cheio, cada mensagem nova poda 1 linha, e
+    /// um aviso por poda seria um por mensagem. Não diz quantas: depois deste aviso a poda segue
+    /// calada. `limit` é o teto em vigor.
+    HistoryPruned {
+        contact: IdentityId,
+        limit: usize,
+    },
     /// Conversa E2EE pronta: já dá para enviar mensagens a este peer.
     ConversationReady {
         peer: PeerId,
@@ -682,6 +690,8 @@ pub struct Chat {
     history_requested: std::collections::HashSet<PeerId>,
     /// Sessões de sincronização em curso (um pedido em voo por irmão): quantas linhas já recebi nela.
     history_sessions: HashMap<PeerId, usize>,
+    /// Contatos cuja poda do histórico já foi avisada nesta execução (`IdentityId` não tem `Hash`).
+    history_pruned_notified: Vec<IdentityId>,
     /// Envios de `HistoryRequest` em voo (id → peer); falhar um deles libera o pedido (P27a).
     history_requests: HashMap<SendId, PeerId>,
     /// Endereços que este device anuncia; vazio = os do nó (`Node::shareable_addresses`).
@@ -904,6 +914,7 @@ impl Chat {
             history_requested: Default::default(),
             history_requests: HashMap::new(),
             history_sessions: HashMap::new(),
+            history_pruned_notified: Vec::new(),
             advertised: Vec::new(),
             in_flight: HashMap::new(),
             mailbox: None,
@@ -1377,7 +1388,7 @@ impl Chat {
         // Histórico (P10a), antes de enfileirar: uma queda no meio não perde a linha. Só se a conversa
         // tem exatamente uma identidade do outro lado (a mesma regra de `device_list_for`).
         if let Some(contact) = self.sole_identity(&peer) {
-            self.outbox.record_history(&contact, true, &message)?;
+            self.record_history(&contact, true, &message)?;
         }
         self.queue_and_flush(&[(peer, None)], &message)?;
         Ok(message.id)
@@ -1409,6 +1420,27 @@ impl Chat {
     /// baixar o teto não apaga na hora.
     pub fn set_history_limit(&mut self, limit: Option<std::num::NonZeroUsize>) {
         self.outbox.set_history_limit(limit);
+    }
+
+    /// Grava no histórico pelo `Outbox` e avisa a 1ª poda de cada contato nesta execução (P26a).
+    /// Devolve se a linha entrou (a 1ª gravação de um id vence).
+    fn record_history(
+        &mut self,
+        contact: &IdentityId,
+        outgoing: bool,
+        message: &Message,
+    ) -> Result<bool, Error> {
+        let recorded = self.outbox.record_history(contact, outgoing, message)?;
+        if recorded.pruned > 0 && !self.history_pruned_notified.contains(contact) {
+            self.history_pruned_notified.push(contact.clone());
+            if let Some(limit) = self.outbox.history_limit() {
+                self.queue.push_back(ChatEvent::HistoryPruned {
+                    contact: contact.clone(),
+                    limit: limit.get(),
+                });
+            }
+        }
+        Ok(recorded.inserted)
     }
 
     /// Teto de linhas do histórico **por contato** em vigor: o que [`Chat::set_history_limit`]
@@ -1455,7 +1487,7 @@ impl Chat {
         }
         let message = Message::new(text.into(), parent);
         // Histórico (P10a): a mensagem lógica, uma vez; as cópias por device são detalhe de entrega.
-        self.outbox.record_history(identity, true, &message)?;
+        self.record_history(identity, true, &message)?;
         let mut targets: Vec<(PeerId, Option<IdentityId>)> =
             devices.into_iter().map(|peer| (peer, None)).collect();
         // Espelho: meus outros devices recebem "enviei isto a `identity`" para mostrar na conversa.
@@ -3256,7 +3288,7 @@ impl Chat {
                             return Ok(());
                         }
                         // Histórico (P10a): sob a identidade de quem enviou (a minha, se for um irmão).
-                        self.outbox.record_history(&sender, false, &message)?;
+                        self.record_history(&sender, false, &message)?;
                         self.queue.push_back(ChatEvent::Received {
                             peer,
                             sender,
@@ -3680,7 +3712,7 @@ impl Chat {
             return Ok(());
         }
         // Histórico (P10a): um irmão enviou a `to`; fica como enviada na conversa com `to`.
-        self.outbox.record_history(&to, true, &message)?;
+        self.record_history(&to, true, &message)?;
         self.queue
             .push_back(ChatEvent::SentElsewhere { peer, to, message });
         Ok(())
@@ -3790,10 +3822,7 @@ impl Chat {
         let count = items.len();
         let mut imported = 0;
         for item in &items {
-            if self
-                .outbox
-                .record_history(&item.contact, item.outgoing, &item.message)?
-            {
+            if self.record_history(&item.contact, item.outgoing, &item.message)? {
                 imported += 1;
             }
         }
@@ -9817,6 +9846,99 @@ mod tests {
                 (true, "msg 5".to_string())
             ]
         );
+    }
+
+    /// Os avisos `HistoryPruned` entre `events`, como `(contato, teto)`.
+    fn pruned_notices(events: &[ChatEvent]) -> Vec<(IdentityId, usize)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::HistoryPruned { contact, limit } => Some((contact.clone(), *limit)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// P26a: com teto 3, as 3 primeiras mensagens não avisam nada; a 4ª, a primeira que apaga, avisa
+    /// uma vez (contato Ana, teto 3); a 5ª e a 6ª, que também apagam, não repetem o aviso.
+    #[tokio::test]
+    async fn the_first_prune_of_a_contact_is_announced_once() {
+        let Household { mut bia, ana, .. } = household();
+        bia.set_history_limit(std::num::NonZeroUsize::new(3));
+        events(&mut bia);
+
+        for n in 1..=3 {
+            bia.send_to(&ana, format!("msg {n}"), None).unwrap();
+        }
+        assert!(
+            pruned_notices(&events(&mut bia)).is_empty(),
+            "no teto não apaga"
+        );
+
+        bia.send_to(&ana, "msg 4", None).unwrap();
+        assert_eq!(pruned_notices(&events(&mut bia)), [(ana.clone(), 3)]);
+
+        bia.send_to(&ana, "msg 5", None).unwrap();
+        bia.send_to(&ana, "msg 6", None).unwrap();
+        assert!(
+            pruned_notices(&events(&mut bia)).is_empty(),
+            "já avisado nesta execução"
+        );
+    }
+
+    /// P26a: o aviso é por contato: depois de avisar Ana, a primeira poda da conversa com Cleo avisa
+    /// de novo, com o contato certo.
+    #[tokio::test]
+    async fn each_contact_gets_its_own_prune_notice() {
+        let (mut bia, ana, [_, _], (c1, _)) = bia_with_two_ana_devices_and_one_cleo();
+        let cleo = bia.sole_identity(&c1).unwrap();
+        bia.set_history_limit(std::num::NonZeroUsize::new(1));
+        events(&mut bia);
+
+        bia.send_to(&ana, "a1", None).unwrap();
+        bia.send_to(&ana, "a2", None).unwrap();
+        assert_eq!(pruned_notices(&events(&mut bia)), [(ana.clone(), 1)]);
+
+        bia.send_to(&cleo, "c1", None).unwrap();
+        bia.send_to(&cleo, "c2", None).unwrap();
+        assert_eq!(pruned_notices(&events(&mut bia)), [(cleo.clone(), 1)]);
+    }
+
+    /// P26a: sem teto nunca avisa, mesmo com muitas linhas.
+    #[tokio::test]
+    async fn without_a_limit_no_prune_is_announced() {
+        let Household { mut bia, ana, .. } = household();
+        bia.set_history_limit(None);
+        events(&mut bia);
+
+        for n in 1..=5 {
+            bia.send_to(&ana, format!("msg {n}"), None).unwrap();
+        }
+
+        assert!(pruned_notices(&events(&mut bia)).is_empty());
+    }
+
+    /// P26a: a poda por importação do histórico de um irmão (a de perda em massa) também avisa, uma
+    /// vez, mesmo apagando várias linhas de uma página (teto 2, 5 linhas importadas).
+    #[tokio::test]
+    async fn importing_from_a_sibling_past_the_limit_announces_the_prune_once() {
+        let Household {
+            mut bia,
+            ana,
+            sibling: (sibling, mut raw),
+            ..
+        } = household();
+        bia.set_history_limit(std::num::NonZeroUsize::new(2));
+        asking(&mut bia, sibling);
+        events(&mut bia);
+        let items = (1..=5)
+            .map(|n| history_item(&ana, true, &format!("h{n}")))
+            .collect();
+
+        let wire = chunk_wire(&mut raw, items, 5, true);
+        bia.on_mls(sibling, &wire).unwrap();
+
+        assert_eq!(pruned_notices(&events(&mut bia)), [(ana.clone(), 2)]);
     }
 
     /// P26a (caracterização): `history_limit()` devolve o que está em vigor. Um `Chat` novo tem o
