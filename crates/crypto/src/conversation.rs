@@ -264,7 +264,10 @@ impl Conversation {
             key_package.leaf_node().credential(),
             key_package.leaf_node().signature_key().as_slice(),
             expected,
-            &Own::of(inner),
+            &Own {
+                identity: &inner.identity,
+                authority: false,
+            },
             &inner.provider,
         )?;
         // O par é aceito a partir daqui (o `expected` já conferiu): marca o regime v4 antes de gravar o
