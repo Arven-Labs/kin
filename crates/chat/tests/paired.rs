@@ -83,7 +83,13 @@ fn another_expected_identity_is_refused() {
     let paired = Paired::new(dir.path(), "s");
     let other: IdentityId = StandaloneIdentity::generate().id();
 
-    let error = open_error(Chat::open_paired(&other, &paired.key, config(), &paired.db, None));
+    let error = open_error(Chat::open_paired(
+        &other,
+        &paired.key,
+        config(),
+        &paired.db,
+        None,
+    ));
 
     assert!(matches!(
         error,
@@ -96,7 +102,10 @@ fn a_device_still_waiting_for_its_certificate_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("s.db");
     let key = DeviceKey::generate();
-    PendingDevice::open(&db, None).unwrap().request(&key).unwrap();
+    PendingDevice::open(&db, None)
+        .unwrap()
+        .request(&key)
+        .unwrap();
     let expected = StandaloneIdentity::generate().id();
 
     let error = open_error(Chat::open_paired(&expected, &key, config(), &db, None));

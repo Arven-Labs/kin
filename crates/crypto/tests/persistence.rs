@@ -142,7 +142,11 @@ fn the_state_id_is_stable_and_survives_a_restart() {
     };
     assert_ne!(first, [0; 16], "o id é aleatório, não um valor fixo");
     let device = CryptoDevice::open(&identity, &net, &nostr, &db, 2, None).unwrap();
-    assert_eq!(device.state_id().unwrap(), first, "o mesmo banco, o mesmo id");
+    assert_eq!(
+        device.state_id().unwrap(),
+        first,
+        "o mesmo banco, o mesmo id"
+    );
 }
 
 /// P36 (ADR 0043): se o banco some (o `b` perdeu o `mls.sqlite`), o id some junto: o device novo, mesmo com a

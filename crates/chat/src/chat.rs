@@ -4,7 +4,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kin_crypto::{Conversation, CryptoDevice, Decrypted, Error as CryptoError, Expected};
 use kin_identity::{
-    DbKey, DeviceCertificate, DeviceKey, DeviceRevocation, IdentityId, IdentityProvider, InviteSigner,
+    DbKey, DeviceCertificate, DeviceKey, DeviceRevocation, IdentityId, IdentityProvider,
+    InviteSigner,
 };
 use kin_transport::{Multiaddr, NatStatus, Node, NodeConfig, NodeEvent, PeerId, SendId};
 
@@ -2211,7 +2212,8 @@ impl Chat {
     /// de uma identidade confiável. Guarda a identidade para o portão (`admits`). Não confere revogação:
     /// isso é do `Conversation::invite`/`join`, que vêm depois do portão.
     fn note_hello_identity(&mut self, peer: PeerId, certificate: &[u8]) -> Result<(), Error> {
-        let certificate = DeviceCertificate::from_bytes(certificate).map_err(|_| Error::Malformed)?;
+        let certificate =
+            DeviceCertificate::from_bytes(certificate).map_err(|_| Error::Malformed)?;
         if certificate.verify().is_err() || certificate.network_peer_id() != peer {
             return Err(Error::Malformed);
         }
@@ -2220,7 +2222,9 @@ impl Chat {
         if self.pending_approval.contains_key(&peer) || self.approved.contains(&peer) {
             return Ok(());
         }
-        if self.hello_identity.contains_key(&peer) || self.hello_identity.len() < MAX_HELD_KEY_PACKAGES {
+        if self.hello_identity.contains_key(&peer)
+            || self.hello_identity.len() < MAX_HELD_KEY_PACKAGES
+        {
             self.hello_identity
                 .insert(peer, certificate.identity().clone());
         }
@@ -4317,13 +4321,15 @@ mod tests {
     #[tokio::test]
     async fn redeposited_copies_in_random_order_never_lose_a_message() {
         const RUNS: usize = 30;
-        let mut table = String::from("copias  eventos  runs  runs_com_perda  perdidas_media  perdidas_max\n");
+        let mut table =
+            String::from("copias  eventos  runs  runs_com_perda  perdidas_media  perdidas_max\n");
         for copies in [2usize, 5, 8] {
             let (mut runs_lost, mut lost_sum, mut lost_max) = (0, 0, 0);
             for _ in 0..RUNS {
                 let (mut bia, mut ana, ana_peer) = bia_and_raw_ana();
-                let messages: Vec<Message> =
-                    (0..MAILBOX_WINDOW).map(|i| Message::new(i.to_string(), None)).collect();
+                let messages: Vec<Message> = (0..MAILBOX_WINDOW)
+                    .map(|i| Message::new(i.to_string(), None))
+                    .collect();
                 let mut blobs = Vec::new();
                 for _ in 0..copies {
                     for m in &messages {
@@ -4333,7 +4339,10 @@ mod tests {
                 rand::seq::SliceRandom::shuffle(blobs.as_mut_slice(), &mut rand::rng());
                 let mut seen: Vec<MessageId> = Vec::new();
                 for blob in blobs {
-                    bia.handle_mailbox(MailboxEvent::Retrieved { from: ana_peer, blob });
+                    bia.handle_mailbox(MailboxEvent::Retrieved {
+                        from: ana_peer,
+                        blob,
+                    });
                     for e in events(&mut bia) {
                         if let ChatEvent::Received { message, .. } = e {
                             seen.push(message.id);
@@ -5476,7 +5485,7 @@ mod tests {
             Some(device_of(&id_t).certificate().to_bytes()),
             None,
         )
-            .unwrap();
+        .unwrap();
         let err = ana
             .on_key_package(dev_b.peer_id(), &device_of(&id_x).key_package().unwrap())
             .unwrap_err();
@@ -5516,11 +5525,18 @@ mod tests {
 
         // Com conversa (a Ana do `household`), discado por mim ou esperado por convite: leva.
         let own = Some(bia.device.certificate().to_bytes());
-        assert_eq!(hello_certificate_sent_to(&mut bia, ana_peer), Some(own.clone()));
+        assert_eq!(
+            hello_certificate_sent_to(&mut bia, ana_peer),
+            Some(own.clone())
+        );
         let (dialed, expected) = (PeerId::random(), PeerId::random());
         bia.dialed.insert(dialed);
-        bia.expected.insert(expected, StandaloneIdentity::generate().id());
-        assert_eq!(hello_certificate_sent_to(&mut bia, dialed), Some(own.clone()));
+        bia.expected
+            .insert(expected, StandaloneIdentity::generate().id());
+        assert_eq!(
+            hello_certificate_sent_to(&mut bia, dialed),
+            Some(own.clone())
+        );
         assert_eq!(hello_certificate_sent_to(&mut bia, expected), Some(own));
     }
 
@@ -5549,9 +5565,14 @@ mod tests {
         let (relay, target) = (PeerId::random(), PeerId::random());
         let parse = |s: String| pinned_peer(&s.parse::<Multiaddr>().unwrap());
 
-        assert_eq!(parse(format!("/ip4/10.0.0.1/tcp/1/p2p/{target}")), Some(target));
         assert_eq!(
-            parse(format!("/ip4/10.0.0.1/tcp/1/p2p/{relay}/p2p-circuit/p2p/{target}")),
+            parse(format!("/ip4/10.0.0.1/tcp/1/p2p/{target}")),
+            Some(target)
+        );
+        assert_eq!(
+            parse(format!(
+                "/ip4/10.0.0.1/tcp/1/p2p/{relay}/p2p-circuit/p2p/{target}"
+            )),
             Some(target)
         );
         assert_eq!(parse("/ip4/10.0.0.1/tcp/1".into()), None);
@@ -7456,7 +7477,10 @@ mod tests {
         ana.on_key_package(b, &key_package_of(&id_t)).unwrap();
         assert!(ana.conversations.get(&b).unwrap().id() != old);
         let seen = events(&mut ana);
-        let reset = seen.iter().position(is_reset).expect("sem ConversationReset");
+        let reset = seen
+            .iter()
+            .position(is_reset)
+            .expect("sem ConversationReset");
         let ready = seen
             .iter()
             .position(|e| matches!(e, ChatEvent::ConversationReady { .. }))
@@ -7470,7 +7494,10 @@ mod tests {
     /// invite, remember, delete, eventos) sem parar.
     #[tokio::test]
     async fn a_second_reset_in_the_same_connection_is_not_started() {
-        let (id_a, id_t) = (StandaloneIdentity::generate(), StandaloneIdentity::generate());
+        let (id_a, id_t) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
         let (dev_a, dev_b) = loop {
             let keys = (DeviceKey::generate(), DeviceKey::generate());
             if keys.0.peer_id() < keys.1.peer_id() {
@@ -7488,7 +7515,10 @@ mod tests {
         ana.on_key_package(b, &key_package()).unwrap();
         ana.lost_state.insert(b);
         ana.on_key_package(b, &key_package()).unwrap();
-        assert!(events(&mut ana).iter().any(is_reset), "o 1º reset aconteceu");
+        assert!(
+            events(&mut ana).iter().any(is_reset),
+            "o 1º reset aconteceu"
+        );
 
         // `hello_pending` de volta (P35: sem ele o `Hello` nem seria candidato): só o `reset_done` barra.
         ana.hello_pending.insert(b);
@@ -7573,7 +7603,10 @@ mod tests {
     /// 2ª conexão). Se `first` é `Some`, o `Hello` de `b` com esse `state_id` chegou **antes** da conversa
     /// (é assim que o `a` descobre a referência: o `b` ainda não tinha conversa quando o `Hello` saiu).
     fn ana_with_conversation(first: Option<[u8; 16]>) -> (Chat, PeerId) {
-        let (id_a, id_t) = (StandaloneIdentity::generate(), StandaloneIdentity::generate());
+        let (id_a, id_t) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
         let (dev_a, dev_b) = loop {
             let keys = (DeviceKey::generate(), DeviceKey::generate());
             if keys.0.peer_id() < keys.1.peer_id() {
@@ -7922,7 +7955,10 @@ mod tests {
             .unwrap();
         assert!(!ana.lost_state.contains(&b), "tem conversa: não perdeu");
         ana.on_hello(b, None, None, hello_of(false, None)).unwrap();
-        assert!(!ana.lost_state.contains(&b), "formato antigo, sem hello_pending");
+        assert!(
+            !ana.lost_state.contains(&b),
+            "formato antigo, sem hello_pending"
+        );
         ana.on_hello(b, None, None, None).unwrap();
         assert!(!ana.lost_state.contains(&b), "tags 0 e 4 nunca disparam");
     }

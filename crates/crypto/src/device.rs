@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use kin_identity::{
-    DbKey, DeviceCertificate, DeviceRevocation, IdentityId, IdentityProvider, Issuer, NostrPublicKey,
-    PublicKey, public_key_from_ed25519,
+    DbKey, DeviceCertificate, DeviceRevocation, IdentityId, IdentityProvider, Issuer,
+    NostrPublicKey, PublicKey, public_key_from_ed25519,
 };
 use openmls::prelude::tls_codec::Serialize as _;
 use openmls::prelude::{
