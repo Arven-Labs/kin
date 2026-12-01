@@ -158,7 +158,6 @@ impl Provider {
         if now == 0 {
             return Err(kin_identity::Error::InvalidFreshness.into());
         }
-        proof.verify_at(now)?;
         let identity = proof.identity();
         let rank = (proof.issuer.created_at, proof.issued_at);
         // Ler e gravar sem transação: o banco é aberto por um só processo e a conexão é de uma thread.
