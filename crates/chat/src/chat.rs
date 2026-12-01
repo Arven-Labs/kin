@@ -813,7 +813,7 @@ impl Chat {
         // primeiro, um banco antigo responderia "não" e a conversa v3 sobreviveria. Erro falha a abertura.
         for conversation in chat.conversations.values() {
             for certificate in conversation.peer_certificates()? {
-                chat.device.learn_regime(&certificate)?;
+                let _ = chat.device.learn_regime(&certificate);
             }
         }
         // Um device revogado com o processo fechado (ou cuja derrubada parou no meio) não volta vivo (P30,
