@@ -8,6 +8,7 @@ use openmls::prelude::{
 
 use openmls_traits::OpenMlsProvider as _;
 
+use crate::credential::Own;
 use crate::device::CIPHERSUITE;
 use crate::{CryptoDevice, Error, credential};
 
@@ -131,7 +132,7 @@ impl Conversation {
                 &member.credential,
                 &member.signature_key,
                 &Expected::default(),
-                &inner.identity,
+                &Own::of(inner),
                 &inner.provider,
             )?;
             if member.index == own {
@@ -150,7 +151,7 @@ impl Conversation {
         // Só agora o par foi aceito (ADR 0031): marca o regime v4 antes de gravar o grupo, para uma falha de
         // leitura/escrita abortar a entrada em vez de deixar a conversa sem o trinco.
         for who in &verified {
-            credential::mark_regime(who, &inner.identity, &inner.provider)?;
+            credential::mark_regime(who, &Own::of(inner), &inner.provider)?;
         }
         let group = staged.into_group(&inner.provider).map_err(Error::mls)?;
         Ok(Self {
@@ -238,7 +239,7 @@ impl Conversation {
                 identity: Some(&identity),
                 peer: Some(&peer),
             },
-            &self.device.0.identity,
+            &Own::of(&self.device.0),
             &self.device.0.provider,
         )?;
         // Identidade e Peer ID (a chave de rede) já conferem; faltam a chave de assinatura e a Nostr (as
@@ -263,12 +264,12 @@ impl Conversation {
             key_package.leaf_node().credential(),
             key_package.leaf_node().signature_key().as_slice(),
             expected,
-            &inner.identity,
+            &Own::of(inner),
             &inner.provider,
         )?;
         // O par é aceito a partir daqui (o `expected` já conferiu): marca o regime v4 antes de gravar o
         // commit (ADR 0031). Se o `add_members` falhar depois, a marca fica, na direção segura.
-        credential::mark_regime(&who, &inner.identity, &inner.provider)?;
+        credential::mark_regime(&who, &Own::of(inner), &inner.provider)?;
 
         let (commit, welcome, _) = self
             .group
@@ -391,7 +392,7 @@ impl Conversation {
                         leaf.credential(),
                         leaf.signature_key().as_slice(),
                         &Expected::default(),
-                        &inner.identity,
+                        &Own::of(inner),
                         &inner.provider,
                     )?;
                 }

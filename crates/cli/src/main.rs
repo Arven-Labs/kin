@@ -1336,10 +1336,7 @@ fn on_event(
             );
         }
         ChatEvent::PeerDowngraded { peer, identity } => {
-            println!(
-                "(device {peer} da identidade {} usa certificado antigo (v3) e a identidade já está no regime novo: conversa e fila apagadas)",
-                identity.to_base58()
-            );
+            println!("{}", downgraded_line(&peer, &identity, own));
         }
         ChatEvent::Dropped { peer, reason } => println!("(descartado de {peer}: {reason})"),
         ChatEvent::HistorySynced {
@@ -1353,10 +1350,43 @@ fn on_event(
     }
 }
 
+/// O texto do `PeerDowngraded` (P30 3e-ii-b e bb). Se a identidade é a **minha**, o v3 é outro device meu com a
+/// mestra: este device (v4) o recusa e o texto diz o que fazer, porque nada mais o faz sumir.
+fn downgraded_line(peer: &PeerId, identity: &IdentityId, own: &IdentityId) -> String {
+    if identity == own {
+        return format!(
+            "(device {peer} é da sua própria identidade, mas usa certificado antigo (v3, com a mestra) e este device já é v4: conversa e fila apagadas; para voltar a conversar, tire a mestra daquele device e pareie-o de novo, ver ADR 0035)"
+        );
+    }
+    format!(
+        "(device {peer} da identidade {} usa certificado antigo (v3) e a identidade já está no regime novo: conversa e fila apagadas)",
+        identity.to_base58()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use kin_identity::{IdentityProvider, StandaloneIdentity};
+
+    // ---- PeerDowngraded de um irmão (P30 bb) ----
+
+    #[test]
+    fn a_downgraded_sibling_line_says_what_to_do_and_another_identitys_line_does_not() {
+        let (mine, other) = (
+            StandaloneIdentity::generate().id(),
+            StandaloneIdentity::generate().id(),
+        );
+        let peer = kin_identity::DeviceKey::generate().peer_id();
+
+        let sibling = downgraded_line(&peer, &mine, &mine);
+        let stranger = downgraded_line(&peer, &other, &mine);
+
+        assert!(sibling.contains("própria identidade") && sibling.contains("ADR 0035"));
+        assert!(sibling.contains(&peer.to_string()));
+        assert!(!stranger.contains("própria identidade") && !stranger.contains("ADR 0035"));
+        assert!(stranger.contains(&other.to_base58()));
+    }
 
     fn parse(argv: &[&str], env: Option<&str>) -> Result<Args, String> {
         parse_from(argv.iter().map(|s| s.to_string()), env.map(str::to_string))

@@ -217,10 +217,15 @@ impl CryptoDevice {
 
     /// Este certificado é um v3 (da mestra) de uma identidade que já foi aceita em regime v4? É o trinco
     /// por identidade (P30 3e-ii-a, ADR 0031): o `chat` o usa para achar conversas v3 que ficaram para
-    /// trás. A identidade **própria** nunca conta. (**Pré-condição:** certificado já verificado.) Erro de
-    /// leitura é erro, não "não".
+    /// trás. A identidade **própria** só conta se este device é v4: um v3 da própria identidade é downgrade
+    /// para um device v4 e não para um device v3 (P30 bb). (**Pré-condição:** certificado já verificado.) Erro
+    /// de leitura é erro, não "não".
     pub fn is_downgraded(&self, certificate: &DeviceCertificate) -> Result<bool, Error> {
-        crate::credential::is_downgrade(certificate, &self.0.identity, &self.0.provider)
+        crate::credential::is_downgrade(
+            certificate,
+            &crate::credential::Own::of(&self.0),
+            &self.0.provider,
+        )
     }
 
     /// Marca a identidade do certificado de um peer como em regime v4 se ele é v4 e não é a identidade própria
@@ -232,7 +237,7 @@ impl CryptoDevice {
             peer: certificate.network_peer_id(),
             authority: matches!(certificate.issuer, Issuer::Authority(_)),
         };
-        crate::credential::mark_regime(&who, &self.0.identity, &self.0.provider)
+        crate::credential::mark_regime(&who, &crate::credential::Own::of(&self.0), &self.0.provider)
     }
 
     /// Certificado deste device (identidade + chave MLS + chave de rede): é o que um convite carrega
