@@ -81,11 +81,11 @@ pub(crate) fn verify(
         identity: cert.identity().clone(),
         authority: matches!(cert.issuer, Issuer::Authority(_)),
     };
-    if expected.identity.is_some_and(|id| id != &who.identity) {
-        return Err(Error::UnexpectedIdentity);
-    }
     if expected.peer.is_some_and(|peer| peer != &who.peer) {
         return Err(Error::UnexpectedPeer);
+    }
+    if expected.identity.is_some_and(|id| id != &who.identity) {
+        return Err(Error::UnexpectedIdentity);
     }
     Ok(who)
 }
