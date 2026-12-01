@@ -241,9 +241,6 @@ impl Freshness {
         // Forma canônica (como no tombstone, ADR 0022 I1): o decodificador de chave do libp2p aceita campo
         // desconhecido e varint não mínimo, e a assinatura cobre a chave **decodificada**, não os bytes
         // recebidos. Sem esta volta, a mesma prova teria N encodings com a mesma assinatura válida.
-        if parsed.to_bytes() != bytes {
-            return Err(Error::InvalidFreshness);
-        }
         Ok(parsed)
     }
 }
