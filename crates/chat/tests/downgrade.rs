@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{
-    Person, WAIT, connect, connect_until_ready_within, listen, settle, until_disconnected, wait_for,
+    Person, WAIT, connect, connect_until_ready_within, listen, receive_while_driving, settle,
+    until_disconnected, wait_for,
 };
 use kin_chat::{Chat, ChatEvent, MessageId};
 use kin_crypto::{Conversation, CryptoDevice, Expected, PendingDevice};
@@ -483,4 +484,128 @@ async fn a_dropped_v3_device_that_invites_again_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_v3_device_that_is_invited_again_is_refused() {
     a_dropped_v3_device_does_not_come_back(false).await;
+}
+
+// ---- P30 (be): o peer é revalidado a cada mensagem MLS recebida ----
+//
+// Estado montado: a conversa v3 está de pé e a marca (ou o tombstone) é gravada **por fora, com o `Chat`
+// aberto**, numa 2ª conexão ao mesmo banco. É o que uma falha depois do `mark_regime` deixa (marca gravada,
+// `ready()` que varreria não rodou) e o que uma derrubada que falhou deixa (tombstone gravado, conversa viva).
+
+/// Grava a marca v4 de `identity` no banco `db`, sem passar pelo `Chat` que o tem aberto.
+fn latch_from_outside(db: &Path, identity: &IdentityId) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute(
+            "INSERT OR IGNORE INTO kin_regime (identity) VALUES (?1)",
+            [identity.to_base58()],
+        )
+        .unwrap();
+}
+
+/// `C` e `M` (v3 de X) conversam e `M` já entregou uma mensagem a `C` (a premissa: sem a marca, chega).
+async fn c_and_m_talking(dir: &Path) -> (Person, Person, Chat, Chat) {
+    let (m, c) = (Person::new(dir, "m"), Person::new(dir, "c"));
+    let (mut chat_c, mut chat_m) = (c.open(), m.open());
+    connect(&mut chat_c, &mut chat_m).await;
+    chat_m.send(c.peer_id(), "antes", None).unwrap();
+    let (sender, _) = receive_while_driving(&mut chat_c, &mut chat_m).await;
+    assert_eq!(sender, m.identity.id());
+    (m, c, chat_c, chat_m)
+}
+
+fn received(events: &[ChatEvent]) -> Vec<&ChatEvent> {
+    events
+        .iter()
+        .filter(|e| matches!(e, ChatEvent::Received { .. }))
+        .collect()
+}
+
+/// T1: a identidade de `M` entra na tabela do trinco com a conversa v3 de pé; a próxima mensagem de `M` derruba a
+/// conversa (`PeerDowngraded`) e não é entregue.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_from_a_latched_v3_peer_drops_the_conversation_instead_of_delivering() {
+    let dir = tempfile::tempdir().unwrap();
+    let (m, c, mut chat_c, mut chat_m) = c_and_m_talking(dir.path()).await;
+    latch_from_outside(&c.db, &m.identity.id());
+
+    chat_m.send(c.peer_id(), "depois", None).unwrap();
+    let (seen_c, _) = settle(&mut chat_c, &mut chat_m, Duration::from_secs(2)).await;
+
+    assert_eq!(
+        downgraded(&seen_c),
+        [&ChatEvent::PeerDowngraded {
+            peer: m.peer_id(),
+            identity: m.identity.id()
+        }],
+        "{seen_c:#?}"
+    );
+    assert!(received(&seen_c).is_empty(), "{seen_c:#?}");
+    assert!(!chat_c.is_ready(&m.peer_id()));
+}
+
+/// T2: o tombstone do device de `M` é gravado com a conversa de pé (sem a derrubada ter rodado); a próxima
+/// mensagem de `M` derruba a conversa (`PeerRevoked`) e não é entregue.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_from_a_revoked_peer_drops_the_conversation_instead_of_delivering() {
+    let dir = tempfile::tempdir().unwrap();
+    let (m, c, mut chat_c, mut chat_m) = c_and_m_talking(dir.path()).await;
+    // Apesar do nome, serve com o `Chat` aberto: é só a 2ª conexão que grava o tombstone.
+    store_tombstone_while_closed(&c, &m, chat_m.certificate());
+
+    chat_m.send(c.peer_id(), "depois", None).unwrap();
+    let (seen_c, _) = settle(&mut chat_c, &mut chat_m, Duration::from_secs(2)).await;
+
+    assert!(
+        seen_c.contains(&ChatEvent::PeerRevoked {
+            peer: m.peer_id(),
+            identity: m.identity.id()
+        }),
+        "sem PeerRevoked: {seen_c:#?}"
+    );
+    assert!(received(&seen_c).is_empty(), "{seen_c:#?}");
+    assert!(!chat_c.is_ready(&m.peer_id()));
+}
+
+/// T3: com a tabela do trinco ilegível, `C` não sabe se `M` é v3 de identidade travada: falha fechada, a mensagem
+/// não é entregue e vira `Dropped`, mas a conversa não é apagada (não houve motivo para derrubar).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_is_refused_when_the_latch_store_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (m, c, mut chat_c, mut chat_m) = c_and_m_talking(dir.path()).await;
+    rusqlite::Connection::open(&c.db)
+        .unwrap()
+        .execute_batch("DROP TABLE kin_regime; CREATE TABLE kin_regime (other TEXT);")
+        .unwrap();
+
+    chat_m.send(c.peer_id(), "depois", None).unwrap();
+    let (seen_c, _) = settle(&mut chat_c, &mut chat_m, Duration::from_secs(2)).await;
+
+    assert!(received(&seen_c).is_empty(), "{seen_c:#?}");
+    assert!(
+        seen_c
+            .iter()
+            .any(|e| matches!(e, ChatEvent::Dropped { peer, .. } if *peer == m.peer_id())),
+        "sem Dropped: {seen_c:#?}"
+    );
+    assert!(downgraded(&seen_c).is_empty(), "{seen_c:#?}");
+    assert!(chat_c.is_ready(&m.peer_id()));
+}
+
+/// T4 (controle): a identidade **própria** nunca é derrubada pelo caminho da mensagem, mesmo com ela na tabela:
+/// `P` (v4 de X) recebe de `M` (v3 de X) e a conversa continua.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_from_a_sibling_never_drops_the_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = Person::new(dir.path(), "m");
+    let p = V4::new(dir.path(), "p", &m.identity);
+    let (mut chat_m, mut chat_p) = (m.open(), p.open());
+    connect(&mut chat_m, &mut chat_p).await;
+    latch_from_outside(&p.db, &m.identity.id());
+
+    chat_m.send(p.key.peer_id(), "oi", None).unwrap();
+    let (_, seen_p) = settle(&mut chat_m, &mut chat_p, Duration::from_secs(2)).await;
+
+    assert!(downgraded(&seen_p).is_empty(), "{seen_p:#?}");
+    assert!(chat_p.is_ready(&m.peer_id()));
 }
