@@ -6076,6 +6076,68 @@ mod tests {
         );
     }
 
+    /// P40 (medido no crypto no P19 a: 2000 puladas passam e 2001 não). No `Chat` o limite vale igual. Os 3 testes
+    /// a seguir fixam o estado atual; uma correção do P40 (ligar o erro ao `Stale`/reset, ADR 0041) inverte o 2 e o 3.
+    #[tokio::test]
+    async fn a_message_2000_generations_ahead_is_received() {
+        let (mut bia, mut ana, ana_peer) = bia_and_raw_ana();
+        for _ in 0..2000 {
+            wire(&mut ana, "perdida");
+        }
+        let far = wire(&mut ana, "chegou");
+
+        bia.on_envelope(ana_peer, Envelope::Mls(far));
+
+        let seen = events(&mut bia);
+        assert_eq!(received_texts(&seen), ["chegou"], "{seen:?}");
+    }
+
+    /// P40: além do limite o `Chat` descarta a mensagem com um `Dropped` (um por mensagem), sem `Stale` e sem
+    /// abandonar a conversa. O teste confere a variante do evento, não o texto do motivo (vem do openmls).
+    #[tokio::test]
+    async fn a_message_2001_generations_ahead_is_dropped_and_the_conversation_stays() {
+        let (mut bia, mut ana, ana_peer) = bia_and_raw_ana();
+        for _ in 0..2001 {
+            wire(&mut ana, "perdida");
+        }
+        let far = wire(&mut ana, "longe demais");
+
+        bia.on_envelope(ana_peer, Envelope::Mls(far));
+
+        let seen = events(&mut bia);
+        assert!(
+            matches!(seen.as_slice(), [ChatEvent::Dropped { peer, .. }] if *peer == ana_peer),
+            "esperava só um Dropped, veio {seen:?}"
+        );
+        assert!(bia.conversations.contains_key(&ana_peer));
+    }
+
+    /// P40: o receptor só avança aceitando mensagens, e o remetente só produz gerações mais altas: depois da
+    /// recusa a seguinte (ainda mais longe) também cai, até que chegue uma de gap pequeno; aí as mais adiante
+    /// voltam a passar (o gap conta a partir do que o receptor já aceitou).
+    #[tokio::test]
+    async fn a_stuck_receiver_drops_every_later_message_until_a_nearer_one_arrives() {
+        let (mut bia, mut ana, ana_peer) = bia_and_raw_ana();
+        let wires: Vec<Vec<u8>> = (0..2003)
+            .map(|i| wire(&mut ana, &format!("m{i}")))
+            .collect();
+        let mut deliver = |index: usize| {
+            bia.on_envelope(ana_peer, Envelope::Mls(wires[index].clone()));
+            events(&mut bia)
+        };
+
+        let first = deliver(2001);
+        let second = deliver(2002);
+        let nearer = deliver(1);
+        let again = deliver(2002);
+
+        let dropped = |seen: &[ChatEvent]| matches!(seen, [ChatEvent::Dropped { peer, .. }] if *peer == ana_peer);
+        assert!(dropped(&first), "2001 devia cair: {first:?}");
+        assert!(dropped(&second), "2002 devia cair: {second:?}");
+        assert_eq!(received_texts(&nearer), ["m1"], "{nearer:?}");
+        assert_eq!(received_texts(&again), ["m2002"], "{again:?}");
+    }
+
     /// P21, I1: conectar zera as rodadas da varredura.
     #[tokio::test]
     async fn connecting_resets_the_sweep_rounds() {
