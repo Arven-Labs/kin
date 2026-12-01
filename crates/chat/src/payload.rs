@@ -17,8 +17,12 @@
 //! `Revocation` (tag 7), o tombstone de device (P30, 3c): `7 | DeviceRevocation (formato KRV)`. O codec só
 //! lê os bytes (forma canônica e teto de 2048 ficam no `DeviceRevocation::from_bytes`); a assinatura é
 //! conferida ao gravar e a admissão (identidade conhecida, limite por peer) é política do `chat`.
+//!
+//! `Freshness` (tag 8), a prova de frescor da identidade (P30, fatia 4c, ADR 0048): `8 | Freshness (formato
+//! KFR)`. O codec só lê os bytes (forma canônica e teto de 1024 ficam no `Freshness::from_bytes`); a
+//! assinatura, a validade e a admissão são conferidas ao gravar e no `chat`.
 
-use kin_identity::{DeviceRevocation, IdentityId, PublicKey};
+use kin_identity::{DeviceRevocation, Freshness, IdentityId, PublicKey};
 
 use crate::{Error, Invite, Message};
 
@@ -28,6 +32,7 @@ const TAG_DEVICE_LIST: u8 = 4;
 const TAG_HISTORY_REQUEST: u8 = 5;
 const TAG_HISTORY_CHUNK: u8 = 6;
 const TAG_REVOCATION: u8 = 7;
+const TAG_FRESHNESS: u8 = 8;
 
 /// Teto de itens por `HistoryChunk`, na leitura e na escrita: evita alocar com base num número hostil.
 pub(crate) const MAX_DECODED_HISTORY: usize = 256;
@@ -75,6 +80,9 @@ pub(crate) enum Payload {
     /// Tombstone de um device (P30, 3c): este device deixou de valer. Em `Box`: é bem maior que as
     /// outras variantes (carrega a cadeia da autoridade).
     Revocation(Box<DeviceRevocation>),
+    /// Prova de frescor da identidade (P30, 4c): a autoridade declara o resumo dos tombstones e a validade.
+    /// Em `Box` pelo mesmo motivo do tombstone (carrega a cadeia da autoridade).
+    Freshness(Box<Freshness>),
 }
 
 impl Payload {
@@ -138,6 +146,8 @@ impl Payload {
                 out.extend_from_slice(&revocation.to_bytes());
                 out
             }
+            // ESQUELETO (P30 4c): só a tag; a implementação vem depois dos testes.
+            Self::Freshness(_) => vec![TAG_FRESHNESS],
         }
     }
 
@@ -331,6 +341,51 @@ mod tests {
             ("lixo", [vec![TAG_REVOCATION], vec![0xAB; 64]].concat()),
             ("byte sobrando", trailing),
             ("acima de 2048", oversized),
+        ];
+        for (name, bytes) in cases {
+            assert!(
+                matches!(Payload::decode(&bytes), Err(Error::Malformed)),
+                "{name}"
+            );
+        }
+    }
+
+    /// Uma prova de frescor válida, emitida por uma autoridade nova (sem tombstones).
+    fn freshness() -> Freshness {
+        let master = StandaloneIdentity::generate();
+        let key = AuthorityKey::generate();
+        let cert = master.certify_authority(&key.public_key(), 1).unwrap();
+        AuthorityIdentity::new(key, cert)
+            .unwrap()
+            .issue_freshness(1_700_000_000, 3600, &[])
+            .unwrap()
+    }
+
+    // P30 4c: a prova de frescor vai e volta pelo codec, na tag 8.
+    #[test]
+    fn a_freshness_survives_encode_and_decode_under_tag_8() {
+        let payload = Payload::Freshness(Box::new(freshness()));
+
+        let bytes = payload.encode();
+
+        assert_eq!(bytes[0], 8);
+        assert_eq!(Payload::decode(&bytes).unwrap(), payload);
+    }
+
+    // P30 4c: bytes ruins na tag 8 são `Malformed`, sem pânico (parsing de entrada externa).
+    #[test]
+    fn a_freshness_payload_that_is_empty_truncated_garbage_or_non_canonical_is_malformed() {
+        let good = Payload::Freshness(Box::new(freshness())).encode();
+        let mut trailing = good.clone();
+        trailing.push(0);
+        let mut oversized = good.clone();
+        oversized.resize(1100, 0);
+        let cases = [
+            ("só a tag", vec![TAG_FRESHNESS]),
+            ("truncado", good[..good.len() - 1].to_vec()),
+            ("lixo", [vec![TAG_FRESHNESS], vec![0xAB; 64]].concat()),
+            ("byte sobrando", trailing),
+            ("acima de 1024", oversized),
         ];
         for (name, bytes) in cases {
             assert!(
