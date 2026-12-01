@@ -2641,3 +2641,14 @@ Sessão individual, plan mode. Objetivo: fechar a mutação "não verificada" `l
 - **Prova**: o teste passa antes e depois (o código já estava certo); as mutações são a prova. Mutações lidas por nome no log, todas no passo Tests: M1 `min(10_000)` (#413, run `46566982097`) falhou só `configuring_the_chat_keeps_the_default_history_limit_without_the_flag`, no caso `10001` (`main.rs:1829`); M2 `min(100_000)` (#414, `46567019403`) falhou só o mesmo teste, no caso `1000000` (`main.rs:1830`); M3 `min(10_000_000)` (#415, `46567047841`, controle) sobreviveu, como previsto. As três previsões da tabela bateram. Quem mais pega: nenhum outro teste usa valor acima de 10 000.
 - **Não verificado**: teto escondido acima de 1 000 000; a falha de formatação do `cargo fmt --check` do workspace inteiro em `crates/chat/src/chat.rs` (anterior ao PR, só o `-p kin-cli` passa).
 - **Aprendizado**: o `rustfmt` do kin aceita a linha única até 100+ colunas e muda a forma ao crescer o literal (`10_000` numa linha, `10_000_000` em três): `cargo fmt --check -p` antes do `mutacao.sh` poupa uma chamada, porque o lint que falha impede o commit.
+
+### 2026-12-01 — Sessão 55: `cargo fmt` do workspace e passo `Format` no CI
+
+Sessão individual. Cobre a dívida anotada na Sessão 54 (o `cargo fmt --check` do workspace falhava).
+
+- **#416 (mesclado)**: `cargo fmt` em 11 arquivos de `crates/chat` e `crates/crypto` (39 trechos, mais do que os 2 que a conferência `-p kin-chat` mostrou). Só formatação: em 10 dos 11 arquivos o texto sem espaços e sem vírgulas é idêntico ao anterior; `two_nodes.rs` só ganhou `{ }` e `;` ao quebrar uma closure. CI, Lab e CI Private Files verdes no SHA `945a58e`.
+- **Achado**: o `ci.yml` não rodava `cargo fmt` em lugar nenhum; por isso nada barrou a dívida.
+- **#417 (CI, confirmado pelo dono em 2026-12-01, §4)**: `components: clippy, rustfmt` e passo `Format` (`cargo fmt --all --check`) antes do Clippy, no job `Rust (clippy and tests)` (nome do job intocado, é o contexto do ruleset). CI verde no SHA `e7261ac`. O Lab não rodou nesse PR por não tocar os `paths` do `lab.yml`.
+- **Mutação (#418, rascunho, fechado)**: `let mut out   =   vec![...]` em `crates/chat/src/wire.rs:75`. O run `46661926948` falhou no passo **Format** (`Diff in .../wire.rs:75`); Clippy e Tests ficaram *skipped*. A prova é só "o passo barra formatação ruim", não que algum teste a pegaria.
+- **Não verificado**: se `Rust (clippy and tests)` é check obrigatório no ruleset da `main` (não li o ruleset); se o `rustfmt` 1.99.1 do CI e o da VM sempre concordam (concordaram neste PR).
+- **Aprendizado**: um `grep` de `fmt` no workflow antes de confiar que "o CI cuida disso" teria achado a lacuna na Sessão 54; e a primeira estimativa (2 trechos, `-p kin-chat`) subestimou a dívida em 20x porque olhou um crate só.
