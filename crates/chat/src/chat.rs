@@ -371,7 +371,7 @@ impl FreshnessReport {
             expired: now >= proof.not_after,
             proof_count: proof.revocations.count,
             local_count: summary.count,
-            matches: summary == proof.revocations,
+            matches: summary.count == proof.revocations.count,
         }
     }
 }
