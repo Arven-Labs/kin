@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use kin_crypto::{Conversation, CryptoDevice, Decrypted, Error as CryptoError, Expected};
 use kin_identity::{
     DbKey, DeviceCertificate, DeviceKey, DeviceRevocation, Freshness, IdentityId, IdentityProvider,
-    InviteSigner,
+    InviteSigner, RevocationSummary,
 };
 use kin_transport::{Multiaddr, NatStatus, Node, NodeConfig, NodeEvent, PeerId, SendId};
 
@@ -361,16 +361,17 @@ pub struct FreshnessReport {
 }
 
 impl FreshnessReport {
-    /// ESQUELETO (P30 4c): a implementação vem depois dos testes.
+    /// Compara `proof` com os tombstones `local` (**já verificados e da mesma identidade**, como no
+    /// `RevocationSummary::of`) e com o relógio `now` (segundos Unix).
     pub(crate) fn of(proof: &Freshness, local: &[DeviceRevocation], now: u64) -> Self {
-        let _ = (proof, local, now);
+        let summary = RevocationSummary::of(local);
         Self {
-            issued_at: 0,
-            not_after: 0,
-            expired: false,
-            proof_count: 0,
-            local_count: 0,
-            matches: false,
+            issued_at: proof.issued_at,
+            not_after: proof.not_after,
+            expired: now >= proof.not_after,
+            proof_count: proof.revocations.count,
+            local_count: summary.count,
+            matches: summary == proof.revocations,
         }
     }
 }
@@ -674,6 +675,9 @@ pub struct Chat {
     /// roda uma vez por conexão, não a cada mensagem. Zera ao desconectar. O que entrar no store depois sai
     /// pelo repasse de `on_revocation`.
     revocations_checked: std::collections::HashSet<PeerId>,
+    /// Provas de frescor recebidas de cada peer na janela (P30, 4c; teto `FRESHNESS_PER_WINDOW`): início e
+    /// contagem. A janela é `revocation_window`.
+    freshness_seen: HashMap<PeerId, (Instant, u32)>,
     /// Irmãos cujo re-anúncio caiu dentro do intervalo mínimo; saem no próximo evento depois do prazo.
     sibling_pending: std::collections::HashSet<PeerId>,
     /// Intervalo mínimo entre re-anúncios ao mesmo irmão (campo, para o teste não esperar 5 s).
@@ -926,6 +930,7 @@ impl Chat {
             revocations_sent: HashMap::new(),
             revocation_resend_gap: REVOCATION_RESEND_GAP,
             revocations_checked: Default::default(),
+            freshness_seen: HashMap::new(),
             sibling_pending: Default::default(),
             sibling_announce_gap: SIBLING_ANNOUNCE_MIN,
             retry: HashMap::new(),
@@ -3431,9 +3436,26 @@ impl Chat {
         }
     }
 
-    /// ESQUELETO (P30 4c): a implementação vem depois dos testes.
+    /// Uma prova de frescor chegou de `peer` (P30, 4c; ADR 0048). Ordem, como no tombstone: cota do peer
+    /// (conta toda tentativa, também a recusada: a verificação custa CPU), admissão pela identidade da
+    /// **cadeia assinada** (a minha ou uma que aceitei) e só então a gravação, que confere assinatura,
+    /// cadeia e validade. Só grava: **não repassa** (decisão do dono; a emissão é da 4d) e não avisa a
+    /// aplicação (4e).
     fn on_freshness(&mut self, peer: PeerId, proof: &Freshness) -> Result<(), Error> {
-        let _ = (peer, proof, FRESHNESS_PER_WINDOW);
+        let now = Instant::now();
+        let window = self.revocation_window;
+        // A cota só expira pela janela (reconectar não a devolve); as vencidas são podadas aqui.
+        self.freshness_seen
+            .retain(|_, (start, _)| now.duration_since(*start) < window);
+        let seen = self.freshness_seen.entry(peer).or_insert((now, 0));
+        if seen.1 >= FRESHNESS_PER_WINDOW {
+            return Err(Error::FreshnessRateLimited);
+        }
+        seen.1 += 1;
+        if !self.is_trusted(proof.identity()) {
+            return Err(Error::UnauthorizedFreshness);
+        }
+        self.device.store_freshness(proof, now_secs())?;
         Ok(())
     }
 
@@ -3756,10 +3778,18 @@ impl Chat {
         Ok(self.device.is_revoked(certificate)?)
     }
 
-    /// ESQUELETO (P30 4c): a implementação vem depois dos testes.
+    /// O que o store diz da prova de frescor de `identity`: `None` se nenhuma foi gravada; senão a validade
+    /// e se o resumo dela bate com os tombstones **desta** identidade que este device tem. Só lê: o aviso
+    /// ao usuário é da 4e. A prova vencida continua aqui (`expired`); relógio que falhou (`now_secs() == 0`)
+    /// diz "não vencida", e a 4e precisa tratar isso. Erro de leitura é erro, não "sem prova".
     pub fn freshness_of(&self, identity: &IdentityId) -> Result<Option<FreshnessReport>, Error> {
-        let _ = (identity, FreshnessReport::of);
-        Ok(None)
+        let Some(proof) = self.device.freshness(identity)? else {
+            return Ok(None);
+        };
+        let local = self
+            .device
+            .revocations(Some(std::slice::from_ref(identity)), usize::MAX)?;
+        Ok(Some(FreshnessReport::of(&proof, &local, now_secs())))
     }
 
     /// Um device irmão diz que enviou `message` a `to`. Só vale se quem **assinou esta mensagem**
