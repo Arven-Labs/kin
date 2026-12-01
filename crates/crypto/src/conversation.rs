@@ -132,7 +132,10 @@ impl Conversation {
                 &member.credential,
                 &member.signature_key,
                 &Expected::default(),
-                &Own::of(inner),
+                &Own {
+                    identity: &inner.identity,
+                    authority: false,
+                },
                 &inner.provider,
             )?;
             if member.index == own {
