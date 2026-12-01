@@ -1,0 +1,48 @@
+# ADR 0048 — Prova de frescor da identidade (P30 fatia 4, ADR 0011 decisão 5)
+
+- **Status**: **aceito em 2026-12-01 (Sessão 62)**; só a fatia 4b (o formato) está em implementação nesta sessão. Área de segurança (assinatura nova, §4 do AGENTS.md).
+- **Relacionados**: ADR 0011 (decisão 5, C2), ADR 0013 (autoridade), ADR 0014 (certificado v4), ADR 0022 a 0029 (tombstones), ADR 0031 (trinco), ADR 0033 (convite com expiração, que deixou esta prova "para depois"), P30.
+
+## Contexto
+
+O ADR 0011 tornou o frescor **obrigatório**: revogação só por push faz "não recebi" ficar indistinguível de "não revogado". O ADR 0033 entregou a metade barata (expiração do convite) e descartou `not_after` no certificado de device por mudar o formato e exigir renovação por device. Resta o buraco que o ADR 0011 já chamava de "janela ilimitada para contato offline": um contato que **nunca recebeu** o tombstone de um device roubado (offline, ou cujo único par é o próprio device roubado, que não repassa) segue aceitando-o para sempre. O tombstone chega por push (ADR 0024/0025), reenvio ao conectar (3c-ii-b) e repasse, mas nada obriga o contato a **saber** que está desatualizado.
+
+## Decisão (dono, 2026-12-01)
+
+1. **Prova por identidade, assinada pela autoridade.** O primário (que tem a chave de autoridade, ADR 0013) emite periodicamente uma declaração `Freshness`: "nesta data, o conjunto de tombstones desta identidade tem este resumo, e vale até tal data". Um device roubado não tem a chave de autoridade, então não consegue emitir prova nova; consegue repassar a última boa até ela vencer. **A janela de exposição de um contato offline passa a ser a validade da prova**, não ilimitada (isto só vale de fato com a fatia 4f, abaixo).
+2. **Validade de 7 dias, reemissão a cada 24 h** pelo primário quando está de pé. O teto de 7 dias é o mesmo do convite (ADR 0033) e é conferido na leitura.
+3. **Ao vencer, só avisar nesta versão.** A recusa (derrubar ou barrar a identidade sem prova fresca) liga a disponibilidade de todos os contatos à do primário; entra numa fatia própria, depois de medir com uso real quanto tempo os primários ficam fora do ar. **Enquanto só se avisa, a janela segue ilimitada**: o aviso diz ao contato que a prova venceu, não impede nada.
+4. **Formato** (mesmo desenho do tombstone, ADR 0022; não se inventa criptografia): `Freshness` = emissor (`AuthorityCertificate`, a cadeia mestra → autoridade viaja dentro), `issued_at` e `not_after` (segundos Unix, u64), `RevocationSummary { count: u32, digest: [u8; 32] }` e assinatura Ed25519 da **chave de autoridade**, com domínio próprio `kin/freshness/v1` (diferente dos de tombstone, certificado e convite). Fio `"KFR" | 1 | len16 emissor | issued_at | not_after | count | len16 digest | len16 assinatura`, com teto de tamanho antes do parse.
+5. **Resumo dos tombstones**: SHA-256 com domínio (`kin/freshness-revocations/v1`) sobre a lista **ordenada** das triplas de chaves (MLS, rede, Nostr) de cada tombstone que o emissor conhece da identidade, mais `count`. A tripla, e não o `cert_hash`, é a chave do store (`kin_revocations`, ADR 0023) e do `DeviceRevocation::revokes`: dois tombstones da mesma tripla contam uma vez. O contato compara com o que tem; divergência = faltam tombstones (a ação é da fatia 4c).
+6. **Leitura** (`verify_at(now)`): confere a assinatura e a cadeia inteira; recusa `issued_at` mais de 5 minutos no futuro (um emissor malicioso não trava o contato com `issued_at` enorme: a lição do `seq = u64::MAX` do ADR 0011); recusa `not_after <= issued_at` e validade acima de 7 dias; `now >= not_after` é "vencida" (erro distinto de inválida). Relógio que falha (`now_secs()` 0) falha fechado.
+7. **Só a autoridade assina.** Um device pareado não tem a mestra; o modo Master não tem autoridade e fica sem prova (sem frescor, como hoje).
+
+## O que o frescor NÃO fecha
+
+- **Mestra roubada (I3 do ADR 0031)**: quem tem a mestra certifica a **própria** autoridade e assina as próprias provas "frescas". Para identidade v4 a mestra é fria e o ADR 0011 trata mestra roubada como identidade perdida (migração para identidade nova). O ADR 0031 e o PENDING jogavam o I3 para "a fatia 4"; a leitura de 2026-12-01 não o sustenta, e **o I3 passa a ser registrado como fora do frescor**.
+- **Autoridade (primário) roubada (T4 do ADR 0011)**: o ladrão emite provas válidas. A resposta é a rotação da autoridade pela mestra fria (ADR 0013); a regra "a autoridade mais nova vence" é da fatia 4f.
+- **Contato que só alcança o device roubado**: enquanto só avisa, nada o impede de seguir conversando com o roubado.
+
+## Alternativas descartadas
+
+- **`not_after` no certificado de device** (v5): mais simples de verificar (sem store), mas muda o formato, exige que cada device renove com o primário e um device offline por mais que a validade perde a identidade (ADR 0033).
+- **Prova assinada pela mestra fria**: exigiria a mestra online todo dia, o que desfaz a mestra fria.
+- **Recusar ao vencer já na primeira versão**: ver decisão 3.
+- **Não fazer** (aceitar o limite): mantém a janela ilimitada; descartado pelo dono.
+- **Resumo por `cert_hash`**: o tombstone é por tripla de chaves, e o certificado reemitido muda o hash sem mudar a revogação.
+
+## Fatias (cada uma um PR, com plan mode, testes primeiro e mutações)
+
+- **4b — o formato** (Sessão 62): `Freshness` no `identity`: emitir, serializar, ler e verificar; sem canal, store nem política. É o único código desta sessão.
+- **4c — canal e store**: `Payload::Freshness` (tag 8, sempre processado, repassável como o tombstone), `kin_freshness` por identidade no `crypto` (guarda a de maior `issued_at` da autoridade corrente), comparação do resumo com os tombstones do store.
+- **4d — emissão**: o primário da CLI reemite a cada 24 h e entrega aos contatos (por MLS e pela caixa postal por identidade); um comando para reemitir à mão.
+- **4e — aviso**: `ChatEvent` e linha na CLI ("a prova de X venceu há N dias"), dizendo o que a faz sumir (o primário reemitir).
+- **4f — recusa ao vencer** (decisão do dono depois de medir) e a regra "autoridade mais nova vence" na rotação.
+
+## Consequências e limites
+
+- Relógios: leitor adiantado considera vencida uma prova válida; atrasado aceita a vencida por esse desvio. A tolerância de 5 minutos é só para o futuro.
+- O resumo é da identidade inteira (não por device): uma prova não diz **qual** tombstone falta, só que há divergência.
+- Uma prova repassada por um device roubado é válida até `not_after`: o desenho limita a exposição, não a elimina.
+- A privacidade não muda: a prova só circula entre quem já conversa com a identidade.
+- **Não validado por mim**: se o resumo por tripla ordenada cobre todo caso de tombstone reemitido (o previsto é colapsar na tripla) e o comportamento com relógios muito diferentes.
