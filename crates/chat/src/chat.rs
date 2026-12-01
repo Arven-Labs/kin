@@ -3795,9 +3795,6 @@ impl Chat {
         identity: &IdentityId,
         now: u64,
     ) -> Result<Option<FreshnessReport>, Error> {
-        if now == 0 {
-            return Err(CryptoError::from(kin_identity::Error::InvalidFreshness).into());
-        }
         let Some(proof) = self.device.freshness(identity)? else {
             return Ok(None);
         };
