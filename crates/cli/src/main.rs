@@ -1353,7 +1353,7 @@ fn on_event(
 /// O texto do `PeerDowngraded` (P30 3e-ii-b e bb). Se a identidade é a **minha**, o v3 é outro device meu com a
 /// mestra: este device (v4) o recusa e o texto diz o que fazer, porque nada mais o faz sumir.
 fn downgraded_line(peer: &PeerId, identity: &IdentityId, own: &IdentityId) -> String {
-    if identity == own {
+    if identity != own {
         return format!(
             "(device {peer} é da sua própria identidade, mas usa certificado antigo (v3, com a mestra) e este device já é v4: conversa e fila apagadas; para voltar a conversar, tire a mestra daquele device e pareie-o de novo, ver ADR 0035)"
         );
