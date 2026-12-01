@@ -170,7 +170,7 @@ impl Provider {
         self.conn
             .execute(
                 "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)
-                 ON CONFLICT (identity) DO UPDATE SET proof = excluded.proof",
+                 ON CONFLICT (identity) DO NOTHING",
                 params![identity.to_base58(), proof.to_bytes()],
             )
             .map_err(Error::storage)?;
