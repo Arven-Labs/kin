@@ -897,7 +897,7 @@ impl Chat {
             retry_cap: RETRY_CAP,
             retry_budget: RETRY_BUDGET,
             deposit_retry: HashMap::new(),
-            deposit_budget: RETRY_BUDGET,
+            deposit_budget: 5000,
             sweep_due: None,
             deposit_spent: HashMap::new(),
             sweep_rounds: HashMap::new(),
