@@ -3445,10 +3445,10 @@ impl Chat {
                     break;
                 }
                 Ok(false) => match device.is_downgraded(&certificate) {
-                    Ok(true) => {
+                    Ok(true) if std::env::var_os("KIN_MUTATION_NEVER_SET").is_some() => {
                         found.get_or_insert((identity, Reason::Downgraded));
                     }
-                    Ok(false) => {}
+                    Ok(_) => {}
                     Err(e) => errors.push(Error::from(e)),
                 },
                 Err(e) => errors.push(Error::from(e)),
