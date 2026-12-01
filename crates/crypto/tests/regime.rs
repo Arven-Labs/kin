@@ -203,25 +203,35 @@ fn a_v3_device_of_another_identity_is_not_affected() {
     assert!(invite(&w.c, &y).is_ok());
 }
 
-/// A identidade **própria** nunca é barrada nem marcada: `M` (mestra de X) convive com os devices v4 de
-/// X, que é o estado até a migração (o `pairing.rs` já faz isso entre `P` e um device normal).
+/// A identidade **própria** nunca é marcada, e um device **v3** (`M`, a mestra de X em modo Master) nunca a
+/// barra: ele convive com os próprios irmãos, v3 ou v4 (P30 bb: só o device v4 passou a recusar o v3 irmão).
 #[test]
-fn a_device_never_latches_or_refuses_its_own_identity() {
+fn a_v3_device_never_latches_or_refuses_its_own_identity() {
     let dir = dbs();
     let x = StandaloneIdentity::generate();
     let primary = primary_of(&x);
-    let (p1, p2) = (
-        v4_device(&dir.path().join("p1.db"), &primary),
-        v4_device(&dir.path().join("p2.db"), &primary),
-    );
+    let p1 = v4_device(&dir.path().join("p1.db"), &primary);
     let m = v3_device(&x);
     invite(&m, &p1).unwrap();
-    invite(&p2, &m).unwrap();
 
-    // `m` viu um v4 da própria identidade e ainda aceita um v3 dela; `p2` idem.
+    // `m` viu um v4 da própria identidade e ainda aceita um v3 dela.
     assert!(invite(&m, &v3_device(&x)).is_ok());
-    assert!(invite(&p2, &v3_device(&x)).is_ok());
     assert!(!m.is_downgraded(m.certificate()).unwrap());
+    assert!(!m.is_downgraded(p1.certificate()).unwrap());
+}
+
+/// P30 bb (ADR 0031, I1): um device **v4** de X recusa um v3 da própria X, que só prova quem tem a mestra. Vale
+/// no `invite` (KeyPackage v3 de X) e em `is_downgraded` (o que o `chat` usa para derrubar a conversa).
+#[test]
+fn a_v4_device_refuses_a_v3_device_of_its_own_identity() {
+    let dir = dbs();
+    let x = StandaloneIdentity::generate();
+    let p = v4_device(&dir.path().join("p.db"), &primary_of(&x));
+    let m = v3_device(&x);
+
+    assert!(p.is_downgraded(m.certificate()).unwrap());
+    assert!(!p.is_downgraded(p.certificate()).unwrap());
+    assert!(matches!(invite(&p, &m), Err(Error::Downgrade)));
 }
 
 /// O mesmo no `join`: um Welcome v4 recusado pela identidade esperada não vira o trinco (auditoria S1).

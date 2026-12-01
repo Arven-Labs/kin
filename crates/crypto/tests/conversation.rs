@@ -430,8 +430,11 @@ fn device_v4(master: &StandaloneIdentity) -> (PeerId, CryptoDevice) {
     (network.peer_id(), device)
 }
 
+/// P30 bb (ADR 0031, I1): antes, um device v3 e um v4 da mesma identidade conversavam como essa identidade.
+/// Agora o v4 recusa o v3 da própria identidade (um v3 só prova quem tem a mestra): o v3 ainda consegue
+/// convidar o v4 (o `invite` só confere o KeyPackage dele), mas o `join` do v4 recusa com `Downgrade`.
 #[test]
-fn a_v3_device_and_a_v4_device_of_the_same_identity_talk_as_that_identity() {
+fn a_v4_device_refuses_the_welcome_of_a_v3_device_of_the_same_identity() {
     let ana = person();
     let (peer_v4, ana_v4) = device_v4(&ana.identity);
     let mut conv = Conversation::create(&ana.device).unwrap();
@@ -445,19 +448,11 @@ fn a_v3_device_and_a_v4_device_of_the_same_identity_talk_as_that_identity() {
             },
         )
         .unwrap();
-    let mut conv_v4 = Conversation::join(&ana_v4, &invite.welcome, &identity(&ana)).unwrap();
 
-    assert_eq!(conv.peers().unwrap(), vec![ana.id.clone()]);
-    assert_eq!(conv_v4.peers().unwrap(), vec![ana.id.clone()]);
-    match conv_v4.decrypt(&conv.encrypt(b"oi").unwrap()).unwrap() {
-        Decrypted::Message { sender, plaintext } => {
-            assert_eq!(sender, ana.id);
-            assert_eq!(plaintext, b"oi");
-        }
-        other => panic!("{other:?}"),
-    }
-    let back = conv_v4.encrypt(b"oi de volta").unwrap();
-    assert_eq!(text(conv.decrypt(&back).unwrap()), b"oi de volta");
+    assert!(matches!(
+        Conversation::join(&ana_v4, &invite.welcome, &identity(&ana)),
+        Err(Error::Downgrade)
+    ));
 }
 
 #[test]

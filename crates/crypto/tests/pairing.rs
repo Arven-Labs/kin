@@ -3,17 +3,10 @@
 
 use std::path::Path;
 
-use kin_crypto::{Conversation, CryptoDevice, Decrypted, Error, Expected, PendingDevice};
+use kin_crypto::{Conversation, CryptoDevice, Error, Expected, PendingDevice};
 use kin_identity::{
     AuthorityIdentity, AuthorityKey, DeviceKey, IdentityProvider, PairRequest, StandaloneIdentity,
 };
-
-fn text(d: Decrypted) -> Vec<u8> {
-    match d {
-        Decrypted::Message { plaintext, .. } => plaintext,
-        other => panic!("esperava mensagem, veio {other:?}"),
-    }
-}
 
 fn primary_of(master: &StandaloneIdentity) -> AuthorityIdentity {
     let key = AuthorityKey::generate();
@@ -84,7 +77,7 @@ fn reopening_a_pending_device_gives_the_same_request() {
 // ---- o fluxo completo ----
 
 #[test]
-fn a_paired_device_belongs_to_the_master_and_talks_with_a_normal_device() {
+fn a_paired_device_belongs_to_the_master() {
     let master = StandaloneIdentity::generate();
     let primary = primary_of(&master);
     let dir = tempfile::tempdir().unwrap();
@@ -99,18 +92,47 @@ fn a_paired_device_belongs_to_the_master_and_talks_with_a_normal_device() {
         "esperava v4"
     );
     assert_eq!(paired.certificate().network_key, key.public_key());
+}
 
-    // A credencial v4 funciona no MLS: um device normal da mesma identidade convida e conversa.
+/// P30 bb (ADR 0031, I1): o device pareado (v4) **não** conversa com um device normal (v3, com a mestra) da
+/// mesma identidade. Antes essa convivência era permitida até a migração; um v3 "irmão" só prova que alguém
+/// tem a mestra, que é o que o v4 existe para não depender. Aqui, o v3 convida e o `join` do v4 recusa.
+#[test]
+fn a_paired_device_refuses_a_conversation_from_a_v3_device_of_its_own_identity() {
+    let master = StandaloneIdentity::generate();
+    let primary = primary_of(&master);
+    let dir = tempfile::tempdir().unwrap();
+    let paired = pair(&db_in(&dir, "new.db"), &DeviceKey::generate(), &primary);
+
     let normal = normal_device(&master);
     let mut from_normal = Conversation::create(&normal).unwrap();
     let invite = from_normal
         .invite(&paired.key_package().unwrap(), &Expected::default())
         .unwrap();
-    let mut on_paired = Conversation::join(&paired, &invite.welcome, &Expected::default()).unwrap();
-    let hello = from_normal.encrypt(b"oi").unwrap();
-    assert_eq!(text(on_paired.decrypt(&hello).unwrap()), b"oi");
-    let back = on_paired.encrypt(b"oi de volta").unwrap();
-    assert_eq!(text(from_normal.decrypt(&back).unwrap()), b"oi de volta");
+
+    assert!(matches!(
+        Conversation::join(&paired, &invite.welcome, &Expected::default()),
+        Err(Error::Downgrade)
+    ));
+}
+
+/// O inverso: o pareado (v4) convida o device normal (v3) da mesma identidade e o `invite` recusa, sem membro novo.
+#[test]
+fn a_paired_device_refuses_to_invite_a_v3_device_of_its_own_identity() {
+    let master = StandaloneIdentity::generate();
+    let primary = primary_of(&master);
+    let dir = tempfile::tempdir().unwrap();
+    let paired = pair(&db_in(&dir, "new.db"), &DeviceKey::generate(), &primary);
+
+    let normal = normal_device(&master);
+    let mut from_paired = Conversation::create(&paired).unwrap();
+    let epoch = from_paired.epoch();
+
+    assert!(matches!(
+        from_paired.invite(&normal.key_package().unwrap(), &Expected::default()),
+        Err(Error::Downgrade)
+    ));
+    assert_eq!(from_paired.epoch(), epoch);
 }
 
 #[test]
@@ -344,7 +366,8 @@ fn a_paired_device_reopens_without_an_identity_provider_and_keeps_its_conversati
     let dir = tempfile::tempdir().unwrap();
     let db = db_in(&dir, "new.db");
     let key = DeviceKey::generate();
-    let normal = normal_device(&master);
+    // Um device normal de OUTRA identidade: o pareado não conversa com um v3 da própria (P30 bb).
+    let normal = normal_device(&StandaloneIdentity::generate());
 
     let (cert, id) = {
         let paired = pair(&db, &key, &primary);

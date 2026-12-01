@@ -220,7 +220,11 @@ impl CryptoDevice {
     /// trás. A identidade **própria** nunca conta. (**Pré-condição:** certificado já verificado.) Erro de
     /// leitura é erro, não "não".
     pub fn is_downgraded(&self, certificate: &DeviceCertificate) -> Result<bool, Error> {
-        crate::credential::is_downgrade(certificate, &self.0.identity, &self.0.provider)
+        crate::credential::is_downgrade(
+            certificate,
+            &crate::credential::Own::of(&self.0),
+            &self.0.provider,
+        )
     }
 
     /// Marca a identidade do certificado de um peer como em regime v4 se ele é v4 e não é a identidade própria
@@ -232,7 +236,7 @@ impl CryptoDevice {
             peer: certificate.network_peer_id(),
             authority: matches!(certificate.issuer, Issuer::Authority(_)),
         };
-        crate::credential::mark_regime(&who, &self.0.identity, &self.0.provider)
+        crate::credential::mark_regime(&who, &crate::credential::Own::of(&self.0), &self.0.provider)
     }
 
     /// Certificado deste device (identidade + chave MLS + chave de rede): é o que um convite carrega

@@ -1,6 +1,7 @@
 use kin_identity::{DeviceCertificate, IdentityId, Issuer, NostrPublicKey, PeerId, ed25519_bytes};
 use openmls::prelude::{BasicCredential, Credential};
 
+use crate::device::Inner;
 use crate::provider::Provider;
 use crate::{Error, Expected};
 
@@ -12,6 +13,22 @@ pub(crate) struct Verified {
     pub(crate) authority: bool,
 }
 
+/// Quem é **este** device para o trinco (P30 bb, ADR 0031): a identidade dele e se o certificado dele é v4
+/// (emissor `Authority`). Sai do certificado do próprio device, sem tabela.
+pub(crate) struct Own<'a> {
+    pub(crate) identity: &'a IdentityId,
+    pub(crate) authority: bool,
+}
+
+impl<'a> Own<'a> {
+    pub(crate) fn of(inner: &'a Inner) -> Self {
+        Self {
+            identity: &inner.identity,
+            authority: matches!(inner.certificate.issuer, Issuer::Authority(_)),
+        }
+    }
+}
+
 /// Trinco por identidade (P30 3e-ii-a, ADR 0031): este certificado é um **v3** (da mestra) de uma
 /// identidade que já foi aceita em regime v4? A identidade **própria** fica de fora: um device em modo
 /// mestra emite v3 de propósito e convive com irmãos v4 até a migração. Erro de leitura é erro.
@@ -19,10 +36,11 @@ pub(crate) struct Verified {
 /// **Pré-condição:** o certificado já passou por `DeviceCertificate::verify`.
 pub(crate) fn is_downgrade(
     cert: &DeviceCertificate,
-    own: &IdentityId,
+    own: &Own,
     provider: &Provider,
 ) -> Result<bool, Error> {
-    if cert.identity() == own || matches!(cert.issuer, Issuer::Authority(_)) {
+    let _ = own.authority; // esqueleto: a regra nova entra no commit seguinte
+    if cert.identity() == own.identity || matches!(cert.issuer, Issuer::Authority(_)) {
         return Ok(false);
     }
     provider.is_authority_regime(cert.identity())
@@ -30,12 +48,8 @@ pub(crate) fn is_downgrade(
 
 /// Marca a identidade como em regime v4, **só** depois de o par ter sido aceito (ADR 0031): marcar em
 /// todo `verify` deixaria um estranho, ou um KeyPackage ainda não aceito, gravar estado permanente.
-pub(crate) fn mark_regime(
-    who: &Verified,
-    own: &IdentityId,
-    provider: &Provider,
-) -> Result<(), Error> {
-    if who.authority && &who.identity != own {
+pub(crate) fn mark_regime(who: &Verified, own: &Own, provider: &Provider) -> Result<(), Error> {
+    if who.authority && &who.identity != own.identity {
         provider.mark_authority_regime(&who.identity)?;
     }
     Ok(())
@@ -60,7 +74,7 @@ pub(crate) fn verify(
     credential: &Credential,
     signature_key: &[u8],
     expected: &Expected,
-    own: &IdentityId,
+    own: &Own,
     provider: &Provider,
 ) -> Result<Verified, Error> {
     let cert = certificate_of(credential)?;
@@ -132,7 +146,11 @@ mod tests {
         provider: &Provider,
     ) -> Result<Verified, Error> {
         let nobody = StandaloneIdentity::generate().id();
-        super::verify(credential, signature_key, expected, &nobody, provider)
+        let own = Own {
+            identity: &nobody,
+            authority: false,
+        };
+        super::verify(credential, signature_key, expected, &own, provider)
     }
 
     fn credential_for(cert: &DeviceCertificate) -> Credential {
@@ -239,27 +257,75 @@ mod tests {
 
     /// A identidade própria tem dois guardas (`is_downgrade` e `mark_regime`); cada um é fixado sozinho aqui
     /// (auditoria S1 da 3e-ii-a), porque pelo `regime.rs` o outro esconderia a ausência de um deles.
+    ///
+    /// P30 bb (ADR 0031, I1): a isenção da identidade própria deixou de ser total. Um device **v4** trata como
+    /// downgrade um certificado v3 da própria identidade (quem roubou a mestra forja esse irmão); um device
+    /// **v3** (modo Master) continua aceitando os próprios irmãos.
     #[test]
-    fn the_own_identity_is_never_a_downgrade_and_never_marked() {
+    fn a_v4_device_treats_a_v3_certificate_of_its_own_identity_as_a_downgrade() {
         let id = StandaloneIdentity::generate();
         let (cert, _) = device_of(&id);
         let provider = fresh();
-        provider.mark_authority_regime(&id.id()).unwrap();
-        let someone_else = StandaloneIdentity::generate().id();
+        let (own_id, someone_else) = (id.id(), StandaloneIdentity::generate().id());
+        let v4 = Own {
+            identity: &own_id,
+            authority: true,
+        };
+        let other_v4 = Own {
+            identity: &someone_else,
+            authority: true,
+        };
 
-        assert!(!is_downgrade(&cert, &id.id(), &provider).unwrap());
-        assert!(is_downgrade(&cert, &someone_else, &provider).unwrap());
+        // Sem nenhuma marca no banco: só o fato de eu ser v4 e o certificado ser v3 da minha identidade.
+        assert!(is_downgrade(&cert, &v4, &provider).unwrap());
+        // O mesmo certificado, visto por quem é de outra identidade: só vale o trinco (sem marca, não é).
+        assert!(!is_downgrade(&cert, &other_v4, &provider).unwrap());
+        provider.mark_authority_regime(&own_id).unwrap();
+        assert!(is_downgrade(&cert, &other_v4, &provider).unwrap());
+    }
 
-        let clean = fresh();
+    #[test]
+    fn a_v3_device_never_treats_its_own_identity_as_a_downgrade() {
+        let id = StandaloneIdentity::generate();
+        let (cert, _) = device_of(&id);
+        let provider = fresh();
+        let own_id = id.id();
+        // Mesmo com a identidade na tabela do trinco, o device em modo Master convive com os próprios irmãos.
+        provider.mark_authority_regime(&own_id).unwrap();
+        let v3 = Own {
+            identity: &own_id,
+            authority: false,
+        };
+
+        assert!(!is_downgrade(&cert, &v3, &provider).unwrap());
+    }
+
+    #[test]
+    fn the_own_identity_is_never_marked() {
+        let id = StandaloneIdentity::generate();
+        let (own_id, someone_else) = (id.id(), StandaloneIdentity::generate().id());
         let who = Verified {
-            identity: id.id(),
+            identity: own_id.clone(),
             peer: DeviceKey::generate().peer_id(),
             authority: true,
         };
-        mark_regime(&who, &id.id(), &clean).unwrap();
-        assert!(!clean.is_authority_regime(&id.id()).unwrap());
-        mark_regime(&who, &someone_else, &clean).unwrap();
-        assert!(clean.is_authority_regime(&id.id()).unwrap());
+
+        for authority in [true, false] {
+            let clean = fresh();
+            let own = Own {
+                identity: &own_id,
+                authority,
+            };
+            mark_regime(&who, &own, &clean).unwrap();
+            assert!(!clean.is_authority_regime(&own_id).unwrap());
+        }
+        let clean = fresh();
+        let other = Own {
+            identity: &someone_else,
+            authority: true,
+        };
+        mark_regime(&who, &other, &clean).unwrap();
+        assert!(clean.is_authority_regime(&own_id).unwrap());
     }
 
     #[test]
