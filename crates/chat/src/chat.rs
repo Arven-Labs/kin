@@ -3783,13 +3783,22 @@ impl Chat {
     /// ao usuário é da 4e. A prova vencida continua aqui (`expired`); relógio que falhou (`now_secs() == 0`)
     /// diz "não vencida", e a 4e precisa tratar isso. Erro de leitura é erro, não "sem prova".
     pub fn freshness_of(&self, identity: &IdentityId) -> Result<Option<FreshnessReport>, Error> {
+        self.freshness_at(identity, now_secs())
+    }
+
+    /// `freshness_of` com o relógio `now` dado (o teste fixa o relógio quebrado).
+    fn freshness_at(
+        &self,
+        identity: &IdentityId,
+        now: u64,
+    ) -> Result<Option<FreshnessReport>, Error> {
         let Some(proof) = self.device.freshness(identity)? else {
             return Ok(None);
         };
         let local = self
             .device
             .revocations(Some(std::slice::from_ref(identity)), usize::MAX)?;
-        Ok(Some(FreshnessReport::of(&proof, &local, now_secs())))
+        Ok(Some(FreshnessReport::of(&proof, &local, now)))
     }
 
     /// Um device irmão diz que enviou `message` a `to`. Só vale se quem **assinou esta mensagem**
@@ -11193,6 +11202,34 @@ mod tests {
         let report = bia.freshness_of(&ana_key.id()).unwrap().unwrap();
         assert_eq!((report.proof_count, report.local_count), (1, 1));
         assert!(report.matches);
+    }
+
+    /// Relógio que falhou (`now == 0`): o relatório recusa em vez de dizer "não vencida" (auditoria da 4c,
+    /// I2), como o store. Com o relógio certo o mesmo estado responde. A recusa vem antes de ler o store: a
+    /// identidade sem prova também recebe o erro.
+    #[tokio::test]
+    async fn a_broken_clock_makes_the_report_refuse_instead_of_saying_not_expired() {
+        let Household {
+            mut bia,
+            ana_key,
+            ana_device: (ana_peer, mut ana_raw),
+            ..
+        } = household();
+        bia.trust(ana_key.id()).unwrap();
+        let proof = fresh_proof(&authority_for(&ana_key), 0, &[]);
+        bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &proof))
+            .unwrap();
+
+        let broken = bia.freshness_at(&ana_key.id(), 0);
+        let without_proof = bia.freshness_at(&StandaloneIdentity::generate().id(), 0);
+
+        assert!(broken.is_err(), "{broken:?}");
+        assert!(without_proof.is_err(), "{without_proof:?}");
+        assert!(
+            bia.freshness_at(&ana_key.id(), now_secs())
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]

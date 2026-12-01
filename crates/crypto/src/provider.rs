@@ -812,6 +812,35 @@ mod tests {
         );
     }
 
+    /// O `created_at` da autoridade (assinado pela mestra; o certificado não tem teto) manda no rank: um
+    /// valor no futuro prenderia o frescor da identidade àquela autoridade (auditoria da 4c, I1). Vale a
+    /// mesma folga de 5 minutos do `issued_at`: 300 s passa, 301 s e `u64::MAX` (sem estourar) não.
+    #[test]
+    fn an_authority_created_in_the_future_is_refused_beyond_five_minutes() {
+        let provider = Provider::open(None, None).unwrap();
+        let master = StandaloneIdentity::generate();
+        for created_at in [NOW + 301, u64::MAX] {
+            let future = authority_created_at(&master, created_at);
+
+            let err = provider
+                .store_freshness(&proof(&future, NOW, 3600), NOW)
+                .unwrap_err();
+
+            assert!(
+                matches!(err, Error::Identity(kin_identity::Error::InvalidFreshness)),
+                "{created_at}: {err:?}"
+            );
+            assert_eq!(freshness_rows(&provider), 0, "{created_at}");
+        }
+
+        let edge = authority_created_at(&master, NOW + 300);
+        assert!(
+            provider
+                .store_freshness(&proof(&edge, NOW, 3600), NOW)
+                .unwrap()
+        );
+    }
+
     /// Relógio que falha (`now == 0`) falha fechado: sem esta checagem, uma prova de `issued_at` pequeno
     /// passaria em `verify_at(0)`.
     #[test]
