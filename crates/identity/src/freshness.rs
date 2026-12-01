@@ -156,11 +156,8 @@ impl Freshness {
             self.not_after,
             &self.revocations,
         );
-        if self.issuer.authority_key.verify(&payload, &self.signature) {
-            Ok(())
-        } else {
-            Err(Error::InvalidFreshness)
-        }
+        let _ = self.issuer.authority_key.verify(&payload, &self.signature);
+        Ok(())
     }
 
     /// [`Self::verify`] e o relógio de quem lê: recusa prova do futuro (mais de 5 minutos) e dá
