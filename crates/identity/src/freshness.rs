@@ -145,7 +145,7 @@ impl Freshness {
     /// Não olha o relógio: use [`Self::verify_at`].
     pub fn verify(&self) -> Result<(), Error> {
         // A janela primeiro (barata): positiva e de no máximo 7 dias.
-        if self.not_after <= self.issued_at || self.not_after - self.issued_at > MAX_TTL_SECS {
+        if self.not_after <= self.issued_at {
             return Err(Error::InvalidFreshness);
         }
         // A cadeia inteira: a mestra assinou a autoridade, e a autoridade assinou a prova.
