@@ -3411,6 +3411,10 @@ impl Chat {
             let mut found = None;
             for certificate in certificates {
                 let identity = certificate.identity().clone();
+                if let Ok(true) = self.device.is_downgraded(&certificate) {
+                    found = Some((identity, Reason::Downgraded));
+                    break;
+                }
                 match self.device.is_revoked(&certificate) {
                     Ok(true) => {
                         found = Some((identity, Reason::Revoked));
