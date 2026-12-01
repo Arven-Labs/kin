@@ -3451,7 +3451,6 @@ impl Chat {
         if seen.1 >= FRESHNESS_PER_WINDOW {
             return Err(Error::FreshnessRateLimited);
         }
-        seen.1 += 1;
         if !self.is_trusted(proof.identity()) {
             return Err(Error::UnauthorizedFreshness);
         }
