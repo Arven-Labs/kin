@@ -3786,9 +3786,7 @@ impl Chat {
         let Some(proof) = self.device.freshness(identity)? else {
             return Ok(None);
         };
-        let local = self
-            .device
-            .revocations(Some(std::slice::from_ref(identity)), usize::MAX)?;
+        let local = self.device.revocations(None, usize::MAX)?;
         Ok(Some(FreshnessReport::of(&proof, &local, now_secs())))
     }
 
