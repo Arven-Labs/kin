@@ -70,11 +70,11 @@ pub(crate) fn verify(
     // Ponto único da consulta (ADR 0023 I2): só depois de `certificate_of` ter conferido a assinatura do
     // certificado, porque `is_revoked` assume um certificado verificado. Falha fechada: erro de
     // leitura do store recusa com `Error::Storage` (diagnosticável, sem fingir que foi revogado).
-    if provider.is_revoked(&cert)? {
-        return Err(Error::Revoked);
-    }
     if is_downgrade(&cert, own, provider)? {
         return Err(Error::Downgrade);
+    }
+    if provider.is_revoked(&cert)? {
+        return Err(Error::Revoked);
     }
     let who = Verified {
         peer: cert.network_peer_id(),
