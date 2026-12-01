@@ -37,6 +37,8 @@ v4 nunca volta a aceitar v3.
 - **Confiança no primeiro uso (TOFU)**: um contato que nunca viu um v4 de X aceita v3 de X. O trinco só anda a partir do primeiro v4 aceito.
 - **Não resolve o roubo da mestra** (auditoria I3): quem tem a mestra também chama `certify_authority`, cria a **própria** autoridade e emite devices v4; o
   trinco só vale contra um atacante que fica no regime v3. O resto é a fatia 4 (validade/frescor) e a migração com identidade nova (ADR 0011).
+  **Correção (Sessão 62, 2026-12-01, ADR 0048)**: o frescor **não** fecha o I3 (a prova é assinada pela autoridade, e quem tem a mestra certifica a própria);
+  fica só a migração com identidade nova.
 - **Não protege os irmãos** (auditoria I1, decisão do dono: **fica para depois**, P31): a exceção da identidade própria vale também para um device v4, então um
   "irmão" v3 forjado com a mestra roubada entra nele. Corrigir exige acabar com a convivência v3/v4 da mesma identidade, que o teste
   `a_paired_device_belongs_to_the_master_and_talks_with_a_normal_device` fixa até a migração. **Superado em 2026-12-01 (Sessão 61, P30 bb): ver a

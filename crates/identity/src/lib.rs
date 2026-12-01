@@ -7,6 +7,7 @@ mod authority;
 mod db_key;
 mod device;
 mod error;
+mod freshness;
 mod pairing;
 mod provider;
 mod revocation;
@@ -21,6 +22,7 @@ pub use device::{
     public_key_from_ed25519,
 };
 pub use error::Error;
+pub use freshness::{CLOCK_SKEW_SECS, Freshness, MAX_TTL_SECS, RevocationSummary};
 pub use libp2p_identity::{PeerId, PublicKey};
 pub use pairing::{PAIR_NONCE_LEN, PairRequest};
 pub use provider::{IdentityId, IdentityProvider};
