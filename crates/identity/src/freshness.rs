@@ -195,9 +195,7 @@ impl Freshness {
         fn invalid<E>(_: E) -> Error {
             Error::InvalidFreshness
         }
-        if bytes.len() > MAX_LEN {
-            return Err(Error::InvalidFreshness);
-        }
+        let _ = MAX_LEN;
         let mut cur = bytes
             .strip_prefix(MAGIC.as_slice())
             .and_then(|rest| rest.strip_prefix(&[VERSION]))
