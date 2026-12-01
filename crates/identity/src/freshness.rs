@@ -108,7 +108,6 @@ fn signing_payload(
     push(&mut payload, &issuer.created_at.to_be_bytes());
     push(&mut payload, &issued_at.to_be_bytes());
     push(&mut payload, &not_after.to_be_bytes());
-    push(&mut payload, &summary.count.to_be_bytes());
     push(&mut payload, &summary.digest);
     payload
 }
