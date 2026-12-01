@@ -83,7 +83,9 @@ fn has_dropped(events: &[ChatEvent]) -> bool {
 async fn chats_find_each_other_via_mdns_and_talk() {
     let dir = tempfile::tempdir().unwrap();
     let (pa, pb) = (Person::new(dir.path(), "a"), Person::new(dir.path(), "b"));
-    let mk = |p: &Person| Chat::open(&p.identity, &p.device, NodeConfig::default(), &p.db, None).unwrap();
+    let mk = |p: &Person| {
+        Chat::open(&p.identity, &p.device, NodeConfig::default(), &p.db, None).unwrap()
+    };
     let (mut a, mut b) = (mk(&pa), mk(&pb));
     a.listen().unwrap();
     b.listen().unwrap();
@@ -377,7 +379,10 @@ async fn old_connection_still_open_case(a_lower: bool) {
             .any(|e| matches!(e, ChatEvent::ConversationReset { peer, .. } if *peer == b_id)),
         "a não refez a conversa (a_lower={a_lower})\neventos de a: {seen_a:#?}\neventos de b: {seen_b:#?}"
     );
-    assert!(a.is_ready(&b_id) && b.is_ready(&pa.peer_id()), "a_lower={a_lower}");
+    assert!(
+        a.is_ready(&b_id) && b.is_ready(&pa.peer_id()),
+        "a_lower={a_lower}"
+    );
 
     // Depois da troca a conversa funciona nos dois sentidos.
     a.send(b_id, "depois da troca", None).unwrap();
@@ -403,7 +408,10 @@ async fn a_fresh_or_surviving_conversation_is_never_reported_as_reset() {
     let addr = listen(&mut a).await;
     b.dial(addr).unwrap();
     let (seen_a, seen_b) = settle(&mut a, &mut b, Duration::from_secs(3)).await;
-    assert!(!has_reset(&seen_a) && !has_reset(&seen_b), "conversa que sobreviveu");
+    assert!(
+        !has_reset(&seen_a) && !has_reset(&seen_b),
+        "conversa que sobreviveu"
+    );
     assert!(a.is_ready(&pb.peer_id()) && b.is_ready(&pa.peer_id()));
 }
 

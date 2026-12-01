@@ -139,12 +139,27 @@ fn the_latch_survives_reopening_the_database() {
     let c_id = StandaloneIdentity::generate();
     let key = DeviceKey::generate();
     let db = dir.path().join("c.db");
-    let c = CryptoDevice::open(&c_id, &key.public_key(), &key.nostr_public_key(), &db, 1, None).unwrap();
+    let c = CryptoDevice::open(
+        &c_id,
+        &key.public_key(),
+        &key.nostr_public_key(),
+        &db,
+        1,
+        None,
+    )
+    .unwrap();
     invite(&c, &p).unwrap();
     drop(c);
 
-    let reopened =
-        CryptoDevice::open(&c_id, &key.public_key(), &key.nostr_public_key(), &db, 1, None).unwrap();
+    let reopened = CryptoDevice::open(
+        &c_id,
+        &key.public_key(),
+        &key.nostr_public_key(),
+        &db,
+        1,
+        None,
+    )
+    .unwrap();
 
     assert!(matches!(invite(&reopened, &m), Err(Error::Downgrade)));
 }

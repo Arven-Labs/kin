@@ -2244,7 +2244,11 @@ mod tests {
 
         outbox.forget_peer(&one).unwrap();
         assert_eq!(outbox.peer_state(&one).unwrap(), None);
-        assert_eq!(outbox.peer_state(&other).unwrap(), Some([3; 16]), "só o `one`");
+        assert_eq!(
+            outbox.peer_state(&other).unwrap(),
+            Some([3; 16]),
+            "só o `one`"
+        );
     }
 
     /// P18: o token vive até `expires_at` (exclusive), é gasto uma vez só e some da lista.

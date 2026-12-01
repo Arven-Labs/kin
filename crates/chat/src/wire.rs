@@ -234,7 +234,8 @@ mod tests {
     /// P16: o bit "tenho conversa" é só o bit 2: a tag 5 sem token nem certificado tem 2 bytes.
     #[test]
     fn the_conversation_bit_is_bit_two_of_tag_5() {
-        let hello = |has_conversation| Envelope::Hello(None, None, Some(Presence::of(has_conversation)));
+        let hello =
+            |has_conversation| Envelope::Hello(None, None, Some(Presence::of(has_conversation)));
         assert_eq!(hello(false).encode(), vec![5, 0]);
         assert_eq!(hello(true).encode(), vec![5, 2]);
     }
@@ -248,7 +249,10 @@ mod tests {
         };
         let mut only_id = vec![5, 8];
         only_id.extend_from_slice(&STATE_ID);
-        assert_eq!(Envelope::Hello(None, None, Some(presence)).encode(), only_id);
+        assert_eq!(
+            Envelope::Hello(None, None, Some(presence)).encode(),
+            only_id
+        );
 
         let mut all = vec![5, 1 | 4 | 8];
         all.extend_from_slice(&TOKEN);

@@ -125,10 +125,9 @@ fn a_request_without_a_stored_time_counts_as_expired() {
     set_meta(&db, "pair_requested_at", None);
     let cert = answer(&primary, &request);
 
-    let result =
-        PendingDevice::open(&db, None)
-            .unwrap()
-            .install_certificate_at(&key, &cert, &primary.id(), T0);
+    let result = PendingDevice::open(&db, None)
+        .unwrap()
+        .install_certificate_at(&key, &cert, &primary.id(), T0);
 
     assert!(matches!(result, Err(Error::PairRequestExpired)));
 }
@@ -142,10 +141,9 @@ fn a_garbled_stored_time_counts_as_expired() {
     set_meta(&db, "pair_requested_at", Some(b"lixo"));
     let cert = answer(&primary, &request);
 
-    let result =
-        PendingDevice::open(&db, None)
-            .unwrap()
-            .install_certificate_at(&key, &cert, &primary.id(), T0);
+    let result = PendingDevice::open(&db, None)
+        .unwrap()
+        .install_certificate_at(&key, &cert, &primary.id(), T0);
 
     assert!(matches!(result, Err(Error::PairRequestExpired)));
 }
@@ -182,10 +180,9 @@ fn a_stored_time_of_u64_max_does_not_make_the_request_immortal() {
     set_meta(&db, "pair_requested_at", Some(&u64::MAX.to_be_bytes()));
     let cert = answer(&primary, &request);
 
-    let result =
-        PendingDevice::open(&db, None)
-            .unwrap()
-            .install_certificate_at(&key, &cert, &primary.id(), T0);
+    let result = PendingDevice::open(&db, None)
+        .unwrap()
+        .install_certificate_at(&key, &cert, &primary.id(), T0);
 
     assert!(matches!(result, Err(Error::PairRequestExpired)));
 }

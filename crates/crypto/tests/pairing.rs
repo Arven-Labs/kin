@@ -69,8 +69,14 @@ fn reopening_a_pending_device_gives_the_same_request() {
     let db = db_in(&dir, "new.db");
     let key = DeviceKey::generate();
 
-    let first = PendingDevice::open(&db, None).unwrap().request(&key).unwrap();
-    let again_same_session = PendingDevice::open(&db, None).unwrap().request(&key).unwrap();
+    let first = PendingDevice::open(&db, None)
+        .unwrap()
+        .request(&key)
+        .unwrap();
+    let again_same_session = PendingDevice::open(&db, None)
+        .unwrap()
+        .request(&key)
+        .unwrap();
 
     assert_eq!(first, again_same_session);
 }
@@ -115,7 +121,10 @@ fn installing_works_after_reopening_the_pending_device() {
     let db = db_in(&dir, "new.db");
     let key = DeviceKey::generate();
 
-    let request = PendingDevice::open(&db, None).unwrap().request(&key).unwrap();
+    let request = PendingDevice::open(&db, None)
+        .unwrap()
+        .request(&key)
+        .unwrap();
     // o device reiniciou; o primário respondeu ao pedido que a pessoa comparou
     let cert = answer(&primary, &request);
     let pending = PendingDevice::open(&db, None).unwrap();
@@ -172,7 +181,10 @@ fn a_wrong_certificate_is_refused_and_the_database_stays_pending() {
     let dir = tempfile::tempdir().unwrap();
     let db = db_in(&dir, "new.db");
     let key = DeviceKey::generate();
-    let request = PendingDevice::open(&db, None).unwrap().request(&key).unwrap();
+    let request = PendingDevice::open(&db, None)
+        .unwrap()
+        .request(&key)
+        .unwrap();
 
     for (what, cert) in wrong_certificates(&request, &primary) {
         let pending = PendingDevice::open(&db, None).unwrap();
@@ -199,7 +211,10 @@ fn a_certificate_issued_by_the_master_is_refused_on_install_and_the_database_sta
     let dir = tempfile::tempdir().unwrap();
     let db = db_in(&dir, "new.db");
     let key = DeviceKey::generate();
-    let request = PendingDevice::open(&db, None).unwrap().request(&key).unwrap();
+    let request = PendingDevice::open(&db, None)
+        .unwrap()
+        .request(&key)
+        .unwrap();
     let v3 = master
         .authorize_device(
             &request.signing_key,
@@ -209,9 +224,10 @@ fn a_certificate_issued_by_the_master_is_refused_on_install_and_the_database_sta
         )
         .unwrap();
 
-    let result = PendingDevice::open(&db, None)
-        .unwrap()
-        .install_certificate(&key, &v3, &master.id());
+    let result =
+        PendingDevice::open(&db, None)
+            .unwrap()
+            .install_certificate(&key, &v3, &master.id());
 
     assert!(matches!(result, Err(Error::NotAuthorityIssued)));
     let pending = PendingDevice::open(&db, None).unwrap();
@@ -287,7 +303,10 @@ fn a_discarded_request_is_replaced_by_a_new_one_with_another_code() {
     assert_eq!(new.signing_key, old.signing_key, "a chave MLS é a mesma");
     // e o banco guarda o novo, não o antigo
     assert_eq!(
-        PendingDevice::open(&db, None).unwrap().request(&key).unwrap(),
+        PendingDevice::open(&db, None)
+            .unwrap()
+            .request(&key)
+            .unwrap(),
         new
     );
 }
@@ -498,7 +517,10 @@ fn pairing_removes_the_pending_request_from_the_database() {
     let key = DeviceKey::generate();
 
     let before = {
-        let _ = PendingDevice::open(&db, None).unwrap().request(&key).unwrap();
+        let _ = PendingDevice::open(&db, None)
+            .unwrap()
+            .request(&key)
+            .unwrap();
         stored_keys(&db)
     };
     let _ = pair(&db, &key, &primary);
@@ -525,7 +547,10 @@ fn a_stored_request_of_another_device_key_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let db = db_in(&dir, "new.db");
     let key = DeviceKey::generate();
-    PendingDevice::open(&db, None).unwrap().request(&key).unwrap();
+    PendingDevice::open(&db, None)
+        .unwrap()
+        .request(&key)
+        .unwrap();
 
     let other = DeviceKey::generate();
     let pending = PendingDevice::open(&db, None).unwrap();
@@ -599,9 +624,19 @@ fn a_pending_database_cannot_be_opened_as_a_master_device() {
     let dir = tempfile::tempdir().unwrap();
     let db = db_in(&dir, "new.db");
     let key = DeviceKey::generate();
-    PendingDevice::open(&db, None).unwrap().request(&key).unwrap();
+    PendingDevice::open(&db, None)
+        .unwrap()
+        .request(&key)
+        .unwrap();
 
-    let result = CryptoDevice::open(&master, &key.public_key(), &key.nostr_public_key(), &db, 1, None);
+    let result = CryptoDevice::open(
+        &master,
+        &key.public_key(),
+        &key.nostr_public_key(),
+        &db,
+        1,
+        None,
+    );
 
     assert!(matches!(result, Err(Error::PairingInProgress)));
 }

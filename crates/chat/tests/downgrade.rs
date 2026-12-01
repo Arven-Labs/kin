@@ -91,9 +91,14 @@ fn legacy_conversation_with_v4(c: &Person, p: &V4) {
         None,
     )
     .unwrap();
-    let p_device =
-        CryptoDevice::open_paired(&p.x, &p.key.public_key(), &p.key.nostr_public_key(), &p.db, None)
-            .unwrap();
+    let p_device = CryptoDevice::open_paired(
+        &p.x,
+        &p.key.public_key(),
+        &p.key.nostr_public_key(),
+        &p.db,
+        None,
+    )
+    .unwrap();
     let mut conversation = Conversation::create(&c_device).unwrap();
     conversation
         .invite(&p_device.key_package().unwrap(), &Expected::default())
