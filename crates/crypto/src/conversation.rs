@@ -16,7 +16,7 @@ const OUT_OF_ORDER_TOLERANCE: u32 = 10;
 /// Quantas gerações à frente o receptor aceita pular numa mesma época. Pública para o `chat` conferir que a soma
 /// dos orçamentos de reenvio (P19, P21) fica abaixo dela: acima disso o receptor recusa com
 /// `Error::Mls("Generation is too far in the future ...")`, medido no CI (2000 puladas passam, 2001 não).
-pub const MAX_FORWARD_DISTANCE: u32 = 2000;
+pub const MAX_FORWARD_DISTANCE: u32 = 1000;
 /// Épocas passadas mantidas para decifrar mensagens que chegam depois de um commit.
 const MAX_PAST_EPOCHS: usize = 3;
 /// A conversa é 1:1 até a Fase 5 (grupos): recebe-se commit ou Welcome que a deixe com mais que isto.
