@@ -351,4 +351,63 @@ mod tests {
             Err(Error::Storage(_))
         ));
     }
+
+    // ---- ordem das recusas (P30 (bc), auditoria S1 da 3e-ii-a) ----
+    //
+    // Cada teste acende DUAS recusas ao mesmo tempo, para só a ordem decidir qual erro sai. O certificado
+    // é v3 (da mestra) de `id`; o `own` do helper `verify` é outra identidade, então `Downgrade` é possível.
+
+    /// Tombstone e trinco ao mesmo tempo: sai `Revoked` (a causa mais grave e mais específica).
+    #[test]
+    fn revoked_is_reported_before_downgrade() {
+        let id = StandaloneIdentity::generate();
+        let (cert, raw) = device_of(&id);
+        let provider = fresh();
+        provider
+            .store_revocation(&id.revoke_device(&cert, 2).unwrap())
+            .unwrap();
+        provider.mark_authority_regime(&id.id()).unwrap();
+
+        assert!(matches!(
+            verify(&credential_for(&cert), &raw, &ANY, &provider),
+            Err(Error::Revoked)
+        ));
+    }
+
+    /// Trinco e `Expected` errado ao mesmo tempo: sai `Downgrade`, não `UnexpectedIdentity`.
+    #[test]
+    fn downgrade_is_reported_before_an_unexpected_identity() {
+        let id = StandaloneIdentity::generate();
+        let (cert, raw) = device_of(&id);
+        let provider = fresh();
+        provider.mark_authority_regime(&id.id()).unwrap();
+        let stranger = StandaloneIdentity::generate().id();
+        let wrong = Expected {
+            identity: Some(&stranger),
+            peer: None,
+        };
+
+        assert!(matches!(
+            verify(&credential_for(&cert), &raw, &wrong, &provider),
+            Err(Error::Downgrade)
+        ));
+    }
+
+    /// Identidade e Peer ID errados ao mesmo tempo: sai `UnexpectedIdentity`.
+    #[test]
+    fn an_unexpected_identity_is_reported_before_an_unexpected_peer() {
+        let id = StandaloneIdentity::generate();
+        let (cert, raw) = device_of(&id);
+        let stranger = StandaloneIdentity::generate().id();
+        let other_peer = DeviceKey::generate().peer_id();
+        let wrong = Expected {
+            identity: Some(&stranger),
+            peer: Some(&other_peer),
+        };
+
+        assert!(matches!(
+            verify(&credential_for(&cert), &raw, &wrong, &fresh()),
+            Err(Error::UnexpectedIdentity)
+        ));
+    }
 }

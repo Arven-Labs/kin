@@ -263,3 +263,79 @@ fn a_refused_v4_key_package_does_not_turn_the_latch() {
     assert!(invite(&w.c, &w.m).is_ok());
     assert!(!w.c.is_downgraded(w.m.certificate()).unwrap());
 }
+
+// ---- falha ao gravar o trinco (P30 (bc), auditoria S1 da 3e-ii-a) ----
+//
+// `invite` e `join` marcam o regime v4 ANTES de gravar o commit ou o grupo. Se a marca falha, a entrada
+// aborta: nada de conversa v4 viva sem o trinco. Apagar a tabela `kin_regime` faz o `INSERT` da marca
+// falhar com `Error::Storage`, o mesmo caminho de um disco ruim, de forma determinística.
+
+/// `C` com banco em arquivo (para a tabela poder ser apagada por fora).
+fn c_on_disk(dir: &tempfile::TempDir) -> (CryptoDevice, std::path::PathBuf) {
+    let key = DeviceKey::generate();
+    let db = dir.path().join("c.db");
+    let c = CryptoDevice::open(
+        &StandaloneIdentity::generate(),
+        &key.public_key(),
+        &key.nostr_public_key(),
+        &db,
+        1,
+        None,
+    )
+    .unwrap();
+    (c, db)
+}
+
+fn break_regime_table(db: &Path) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute("DROP TABLE kin_regime", [])
+        .unwrap();
+}
+
+/// `C` convida `P` (v4) com o trinco quebrado: o convite falha com `Storage` e o grupo continua como era,
+/// na memória e no banco (mesma época, sem o membro novo).
+#[test]
+fn an_invite_aborts_without_a_new_member_when_the_latch_cannot_be_written() {
+    let dir = dbs();
+    let p = v4_device(
+        &dir.path().join("p.db"),
+        &primary_of(&StandaloneIdentity::generate()),
+    );
+    let (c, db) = c_on_disk(&dir);
+    let mut conversation = Conversation::create(&c).unwrap();
+    let (id, epoch) = (conversation.id(), conversation.epoch());
+    break_regime_table(&db);
+
+    let result = conversation.invite(&p.key_package().unwrap(), &Expected::default());
+
+    assert!(matches!(result, Err(Error::Storage(_))));
+    assert_eq!(conversation.epoch(), epoch);
+    assert!(conversation.peers().unwrap().is_empty());
+    let reloaded = Conversation::load(&c, &id).unwrap().unwrap();
+    assert_eq!(reloaded.epoch(), epoch);
+    assert!(reloaded.peers().unwrap().is_empty());
+}
+
+/// `C` entra num Welcome de `P` (v4) com o trinco quebrado: o `join` falha com `Storage` e o grupo não é
+/// gravado no banco de `C`.
+#[test]
+fn a_join_aborts_without_saving_the_group_when_the_latch_cannot_be_written() {
+    let dir = dbs();
+    let p = v4_device(
+        &dir.path().join("p.db"),
+        &primary_of(&StandaloneIdentity::generate()),
+    );
+    let (c, db) = c_on_disk(&dir);
+    let mut from_p = Conversation::create(&p).unwrap();
+    let welcome = from_p
+        .invite(&c.key_package().unwrap(), &Expected::default())
+        .unwrap()
+        .welcome;
+    break_regime_table(&db);
+
+    let result = Conversation::join(&c, &welcome, &Expected::default());
+
+    assert!(matches!(result, Err(Error::Storage(_))));
+    assert!(Conversation::load(&c, &from_p.id()).unwrap().is_none());
+}
