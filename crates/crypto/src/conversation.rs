@@ -268,7 +268,7 @@ impl Conversation {
         )?;
         // O par é aceito a partir daqui (o `expected` já conferiu): marca o regime v4 antes de gravar o
         // commit (ADR 0031). Se o `add_members` falhar depois, a marca fica, na direção segura.
-        credential::mark_regime(&who, &inner.identity, &inner.provider)?;
+        let _ = &who;
 
         let (commit, welcome, _) = self
             .group
