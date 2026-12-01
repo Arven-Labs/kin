@@ -39,7 +39,8 @@ v4 nunca volta a aceitar v3.
   trinco só vale contra um atacante que fica no regime v3. O resto é a fatia 4 (validade/frescor) e a migração com identidade nova (ADR 0011).
 - **Não protege os irmãos** (auditoria I1, decisão do dono: **fica para depois**, P31): a exceção da identidade própria vale também para um device v4, então um
   "irmão" v3 forjado com a mestra roubada entra nele. Corrigir exige acabar com a convivência v3/v4 da mesma identidade, que o teste
-  `a_paired_device_belongs_to_the_master_and_talks_with_a_normal_device` fixa até a migração.
+  `a_paired_device_belongs_to_the_master_and_talks_with_a_normal_device` fixa até a migração. **Superado em 2026-12-01 (Sessão 61, P30 bb): ver a
+  "Atualização" no fim.**
 - **Estado intermediário até a 3e-ii-b** (auditoria I2): quem já aceitou um v4 antes desta versão não tem linha em `kin_regime` (sem backfill); só um handshake
   novo liga o trinco. Numa conversa v3 aberta, o commit ou `Update` do v3 vira `Downgrade` em `verify_continuity` e consome a época (P31 (ao)); a mensagem de
   aplicação segue passando. A 3e-ii-b deve fazer o backfill (marcar os v4 das conversas gravadas) e derrubar as conversas v3 da identidade.
@@ -64,7 +65,7 @@ v4 nunca volta a aceitar v3.
 
 | Achado | Gravidade | Destino |
 |---|---|---|
-| I1: a exceção `own` vale também para device v4 (irmão v3 forjado entra) | importante | **decisão do dono: depois**; P31 (bb) |
+| I1: a exceção `own` vale também para device v4 (irmão v3 forjado entra) | importante | ~~decisão do dono: depois~~; **corrigido na Sessão 61 (P31 bb, PR #444)**, ver "Atualização" |
 | I2: sem backfill; conversas v3 abertas ficam num estado intermediário | importante | 3e-ii-b; documentado acima |
 | I3: o trinco não barra quem emite a própria autoridade v4 com a mestra roubada | importante | documentado; fatia 4 e migração |
 | S1: guardas de `own` sem teste isolado; `join` recusado sem teste; falha de gravação no meio de `invite`/`join` sem teste; ordem das recusas sem teste | sugestão | os 2 primeiros **corrigidos** (testes); os outros em P31 (bc) |
@@ -72,3 +73,14 @@ v4 nunca volta a aceitar v3.
 | S3: tabela cresce por estranhos | sugestão | P31 (bd) |
 | S4: `Invite` e `DeviceList` ainda ensinam/discam v3 de identidade travada | sugestão | 3e-ii-b |
 | S5: marca antes de `add_members`/`into_group` | sugestão | documentado |
+
+## Atualização (Sessão 61, 2026-12-01): o device v4 recusa um v3 da própria identidade (P30 bb)
+
+A decisão 4 ("a identidade própria fica fora") muda **só para quem é v4**. O bloqueio registrado do (bb) ("decisão do dono: depois") foi dispensado pelo dono em 2026-12-01.
+
+- **Regra**: `is_downgrade(cert, own, provider)` recebe `Own { identity, authority }`, derivado do **certificado do próprio device** (`Own::of(inner)`: `authority` = emissor `Authority`). Certificado v4: nunca é downgrade. Mesma identidade: é downgrade **se este device é v4**; um device v3 (modo Master) segue aceitando os próprios irmãos. Outra identidade: consulta o trinco, como antes. `mark_regime` continua sem marcar a identidade própria. Sem tabela nova e sem crescimento.
+- **Onde vale**: handshake (`verify` em `join`, `invite`, `Add` e a continuidade do `Update`) e a varredura do `chat` (`is_downgraded` → `scan_one`, que também roda em `on_mls`): um v3 irmão já gravado cai com `PeerDowngraded`, e a CLI diz o que fazer quando a identidade é a própria.
+- **Contrato que mudou** (5 testes reescritos, não só ajustados): `pairing.rs` `a_paired_device_belongs_to_the_master_and_talks_with_a_normal_device` virou `a_paired_device_belongs_to_the_master` mais 2 de recusa; `conversation.rs` `a_v3_device_and_a_v4_device_of_the_same_identity_talk_as_that_identity` virou `a_v4_device_refuses_the_welcome_of_a_v3_device_of_the_same_identity`; `regime.rs` `a_device_never_latches_or_refuses_its_own_identity` ficou só para o v3 e ganhou `a_v4_device_refuses_a_v3_device_of_its_own_identity`; `downgrade.rs` `siblings_of_the_same_identity_are_never_dropped` virou `a_v4_device_never_talks_with_a_v3_device` (um teste por papel do handshake) e `a_message_from_a_sibling_never_drops_the_conversation` (da Sessão 59) passou a usar dois v3; mais o fixture de `a_paired_device_reopens_...` (parceiro de outra identidade).
+- **Limites**: **I3 segue aberto** (quem tem a mestra roubada cria a própria autoridade e emite devices v4, que o v4 aceita como irmãos: é a fatia 4); **não existe comando de migração** (o roteiro do ADR 0035 é manual: tirar a mestra do device v3 e reparear); quando o v3 é o de menor Peer ID ele convida e fica "pronto" sozinho do lado dele, e só o `join` do v4 recusa (conversa de um lado só, ADR 0039 (c)); `Add` e a continuidade com `Own` errado seguem sem caminho alcançável com `MAX_MEMBERS = 2`.
+- **Alternativa descartada** (escolha do dono): exigir também que o irmão v4 seja emitido pela **mesma** autoridade (fecharia a variante do I3 para irmãos, mas toca `kin cold rotate-authority`, ADR 0013).
+- **Provas**: PR #444. Rodada de esqueleto (SHA `d8e8244`, run `46724298005`): 7 testes novos falharam por asserção, Format e Clippy passaram; verde no SHA `e4ce4b8` (run `46729188013`, Lab `46729188062`). Seis mutações lidas por nome (ver `SESSIONS.md`, Sessão 61).

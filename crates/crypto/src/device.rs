@@ -217,8 +217,9 @@ impl CryptoDevice {
 
     /// Este certificado é um v3 (da mestra) de uma identidade que já foi aceita em regime v4? É o trinco
     /// por identidade (P30 3e-ii-a, ADR 0031): o `chat` o usa para achar conversas v3 que ficaram para
-    /// trás. A identidade **própria** nunca conta. (**Pré-condição:** certificado já verificado.) Erro de
-    /// leitura é erro, não "não".
+    /// trás. A identidade **própria** só conta se este device é v4: um v3 da própria identidade é downgrade
+    /// para um device v4 e não para um device v3 (P30 bb). (**Pré-condição:** certificado já verificado.) Erro
+    /// de leitura é erro, não "não".
     pub fn is_downgraded(&self, certificate: &DeviceCertificate) -> Result<bool, Error> {
         crate::credential::is_downgrade(
             certificate,
