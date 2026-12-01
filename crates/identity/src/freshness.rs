@@ -170,7 +170,7 @@ impl Freshness {
         if self.issued_at > now.saturating_add(CLOCK_SKEW_SECS) {
             return Err(Error::InvalidFreshness);
         }
-        if now >= self.not_after {
+        if now > self.not_after {
             return Err(Error::ExpiredFreshness);
         }
         Ok(())
