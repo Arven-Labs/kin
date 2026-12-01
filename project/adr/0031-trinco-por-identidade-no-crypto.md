@@ -44,7 +44,14 @@ v4 nunca volta a aceitar v3.
   novo liga o trinco. Numa conversa v3 aberta, o commit ou `Update` do v3 vira `Downgrade` em `verify_continuity` e consome a época (P31 (ao)); a mensagem de
   aplicação segue passando. A 3e-ii-b deve fazer o backfill (marcar os v4 das conversas gravadas) e derrubar as conversas v3 da identidade.
 - **A tabela só cresce** (S3): um peer com identidade nova e v4 válido grava uma linha ao ser aceito num handshake, e ela sobrevive à derrubada. Custo pequeno,
-  sem teto; mesma família do P31 (au).
+  sem teto; mesma família do P31 (au). **Medido e aceito pelo dono em 2026-12-01 (Sessão 60, P30 bd)**, no CI (PR de medição #442, fechado; SHA `3221588`,
+  run `46716434825`): **128 bytes por linha** (id de 52 caracteres, tabela mais o índice automático da `PRIMARY KEY`; 100 mil linhas = 12,8 MB); consulta com
+  100 mil linhas ~14 µs por `SELECT EXISTS`, igual para presente e ausente (inclui preparar a query); uma conversa MLS custa ~18,3 KB no banco do convidante e
+  ~10,3 KB no do convidado (marginal, 20 conversas), ou seja, a linha é ~0,7% a 1,2% do que a conversa que a gerou já ocupa (81 a 143 linhas por conversa). Sem
+  teto de conversas no `chat`, o crescimento dominante é o do grupo MLS, não o do trinco. **Teto ou despejo descartados**: recusar acima do teto deixaria quem
+  enche a tabela impedir contatos v4 novos, e despejar uma marca desliga o trinco daquela identidade. **Não medido**: o pior caso líquido (o estranho aceito
+  revoga o próprio device, o que apaga a conversa e deixa a linha do trinco e a do tombstone; por leitura, o ADR 0024 limita a 16 tombstones por peer e 64 no
+  total por 60 s), o custo em disco depois de `VACUUM`, e consumidores da biblioteca `Chat` além da CLI (que abre com portão fechado; a biblioteca abre com `require_invite: false`).
 - **Marca antes de `add_members`/`into_group`** (S5): se a operação seguinte falhar, a marca fica (direção segura).
 
 ## Provas
