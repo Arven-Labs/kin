@@ -73,9 +73,6 @@ pub(crate) fn verify(
     if provider.is_revoked(&cert)? {
         return Err(Error::Revoked);
     }
-    if is_downgrade(&cert, own, provider)? {
-        return Err(Error::Downgrade);
-    }
     let who = Verified {
         peer: cert.network_peer_id(),
         identity: cert.identity().clone(),
@@ -86,6 +83,9 @@ pub(crate) fn verify(
     }
     if expected.peer.is_some_and(|peer| peer != &who.peer) {
         return Err(Error::UnexpectedPeer);
+    }
+    if is_downgrade(&cert, own, provider)? {
+        return Err(Error::Downgrade);
     }
     Ok(who)
 }
