@@ -145,16 +145,52 @@ impl Provider {
         Ok(inserted > 0)
     }
 
-    /// ESQUELETO (P30 4c, ADR 0048): a implementação vem depois dos testes.
+    /// Grava a prova de frescor de uma identidade (P30, fatia 4c, ADR 0048). Confere a assinatura, a cadeia e a
+    /// janela contra `now` (`Freshness::verify_at`) e usa a identidade da **cadeia assinada**, nunca um
+    /// parâmetro do chamador. `now == 0` (relógio que falhou) recusa tudo: com `issued_at` pequeno a prova
+    /// passaria em `verify_at(0)`.
+    ///
+    /// Guarda **uma** prova por identidade: a da autoridade mais nova (`created_at` maior); dentro da mesma
+    /// autoridade, a de `issued_at` maior. Uma autoridade já substituída, mas com a chave ainda em mãos, não
+    /// desloca a boa. Devolve `true` se a prova passou a ser a guardada e `false` se já havia uma igual ou
+    /// melhor (idempotente). Prova vencida é recusada ao gravar, mas a já gravada **não** é apagada ao vencer.
     pub(crate) fn store_freshness(&self, proof: &Freshness, now: u64) -> Result<bool, Error> {
-        let _ = (proof, now);
-        Ok(false)
+        if now == 0 {
+            return Err(kin_identity::Error::InvalidFreshness.into());
+        }
+        proof.verify_at(now)?;
+        let identity = proof.identity();
+        let rank = (proof.issuer.created_at, proof.issued_at);
+        // Ler e gravar sem transação: o banco é aberto por um só processo e a conexão é de uma thread.
+        if let Some(kept) = self.freshness(identity)?
+            && rank <= (kept.issuer.created_at, kept.issued_at)
+        {
+            return Ok(false);
+        }
+        self.conn
+            .execute(
+                "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)
+                 ON CONFLICT (identity) DO UPDATE SET proof = excluded.proof",
+                params![identity.to_base58(), proof.to_bytes()],
+            )
+            .map_err(Error::storage)?;
+        Ok(true)
     }
 
-    /// ESQUELETO (P30 4c, ADR 0048): a implementação vem depois dos testes.
+    /// A prova de frescor guardada para `identity`, se houver (mesmo vencida). Uma linha ilegível é **erro**,
+    /// nunca "sem prova".
     pub(crate) fn freshness(&self, identity: &IdentityId) -> Result<Option<Freshness>, Error> {
-        let _ = identity;
-        Ok(None)
+        let blob: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT proof FROM kin_freshness WHERE identity = ?1",
+                [identity.to_base58()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Error::storage)?;
+        blob.map(|bytes| Freshness::from_bytes(&bytes).map_err(Error::from))
+            .transpose()
     }
 
     /// Os tombstones gravados, do mais recente ao mais antigo, até `limit` (P30, 3c-ii-b, ADR 0026). Com
