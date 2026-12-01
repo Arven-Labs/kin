@@ -22,7 +22,8 @@ pub(crate) fn is_downgrade(
     own: &IdentityId,
     provider: &Provider,
 ) -> Result<bool, Error> {
-    if cert.identity() == own || matches!(cert.issuer, Issuer::Authority(_)) {
+    let _ = own;
+    if matches!(cert.issuer, Issuer::Authority(_)) {
         return Ok(false);
     }
     provider.is_authority_regime(cert.identity())
