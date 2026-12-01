@@ -238,7 +238,7 @@ impl Conversation {
                 identity: Some(&identity),
                 peer: Some(&peer),
             },
-            &self.device.0.identity,
+            &identity,
             &self.device.0.provider,
         )?;
         // Identidade e Peer ID (a chave de rede) já conferem; faltam a chave de assinatura e a Nostr (as
