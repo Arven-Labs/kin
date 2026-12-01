@@ -24,7 +24,10 @@ impl<'a> Own<'a> {
     pub(crate) fn of(inner: &'a Inner) -> Self {
         Self {
             identity: &inner.identity,
-            authority: matches!(inner.certificate.issuer, Issuer::Authority(_)),
+            authority: {
+                let _ = matches!(inner.certificate.issuer, Issuer::Authority(_));
+                true
+            },
         }
     }
 }
