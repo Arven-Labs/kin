@@ -255,11 +255,15 @@ async fn reopening_with_an_unreadable_regime_store_fails() {
 /// P30 bb (ADR 0031, I1): `M` (v3, com a mestra de X) e `P` (v4 de X) **não** conversam: o v4 recusa o v3 da
 /// própria identidade, que só prova quem tem a mestra. Antes (`siblings_of_the_same_identity_are_never_dropped`)
 /// a convivência v3/v4 da mesma identidade valia até a migração.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_v4_device_never_talks_with_a_v3_device_of_its_own_identity() {
+///
+/// Os dois papéis do handshake são fixados (só o lado de menor Peer ID convida): se `P` é o menor, é o `invite`
+/// do v4 que recusa o v3 e **nenhum** lado fica pronto; se `M` é o menor, `M` convida e fica pronto do lado dele
+/// (a conversa de um lado só (c) já aceita, ADR 0039), mas o `join` do **v4** recusa e `P` nunca tem conversa.
+async fn a_v4_device_never_talks_with_a_v3_device(p_is_lower: bool) {
     let dir = tempfile::tempdir().unwrap();
-    let m = Person::new(dir.path(), "m");
-    let p = V4::new(dir.path(), "p", &m.identity);
+    let p_key = DeviceKey::generate();
+    let m = person_ordered(dir.path(), "m", &p_key.peer_id(), !p_is_lower);
+    let p = V4::with_key(dir.path(), "p", &m.identity, p_key);
     let (mut chat_m, mut chat_p) = (m.open(), p.open());
     let addr = listen(&mut chat_m).await;
     chat_p.dial(addr).unwrap();
@@ -271,12 +275,24 @@ async fn a_v4_device_never_talks_with_a_v3_device_of_its_own_identity() {
             .iter()
             .any(|e| matches!(e, ChatEvent::ConversationReady { .. }))
     };
-    assert!(
-        !ready(&seen_m) && !ready(&seen_p),
-        "{seen_m:#?}\n{seen_p:#?}"
-    );
-    assert!(!chat_m.is_ready(&p.key.peer_id()));
+    assert!(!ready(&seen_p), "{seen_p:#?}");
     assert!(!chat_p.is_ready(&m.peer_id()));
+    if p_is_lower {
+        assert!(!ready(&seen_m), "{seen_m:#?}");
+        assert!(!chat_m.is_ready(&p.key.peer_id()));
+    }
+}
+
+/// `P` (v4) tem o menor Peer ID: é ele quem convida, e o `invite` recusa o KeyPackage v3 da própria identidade.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_v4_device_that_would_invite_a_v3_device_of_its_own_identity_refuses() {
+    a_v4_device_never_talks_with_a_v3_device(true).await;
+}
+
+/// `M` (v3) tem o menor Peer ID: é ele quem convida, e o `join` do v4 recusa o Welcome.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_v4_device_invited_by_a_v3_device_of_its_own_identity_refuses_to_join() {
+    a_v4_device_never_talks_with_a_v3_device(false).await;
 }
 
 /// Controle: dois devices **v4** da mesma identidade seguem conversando (a regra é só contra o v3 irmão).
