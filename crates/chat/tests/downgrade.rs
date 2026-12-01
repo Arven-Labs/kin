@@ -612,20 +612,26 @@ async fn a_message_is_refused_when_the_latch_store_cannot_be_read() {
     assert!(chat_c.is_ready(&m.peer_id()));
 }
 
-/// T4 (controle): a identidade **própria** nunca é derrubada pelo caminho da mensagem, mesmo com ela na tabela:
-/// `P` (v4 de X) recebe de `M` (v3 de X) e a conversa continua.
+/// T4 (controle): a identidade **própria** não é derrubada pelo caminho da mensagem num device **v3** (modo
+/// Master), mesmo com ela na tabela: `M1` e `M2` são dois devices v3 de X e a conversa continua. (Antes do P30 bb
+/// este teste usava um v4 recebendo de um v3 da mesma identidade; esse par agora nem conversa, ver
+/// `a_v4_device_never_talks_with_a_v3_device_of_its_own_identity`.)
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_from_a_sibling_never_drops_the_conversation() {
+async fn a_message_from_a_sibling_never_drops_the_conversation_of_a_v3_device() {
     let dir = tempfile::tempdir().unwrap();
-    let m = Person::new(dir.path(), "m");
-    let p = V4::new(dir.path(), "p", &m.identity);
-    let (mut chat_m, mut chat_p) = (m.open(), p.open());
-    connect(&mut chat_m, &mut chat_p).await;
-    latch_from_outside(&p.db, &m.identity.id());
+    let m1 = Person::new(dir.path(), "m1");
+    let m2 = Person {
+        identity: StandaloneIdentity::from_bytes(&m1.identity.to_bytes().unwrap()).unwrap(),
+        device: DeviceKey::generate(),
+        db: dir.path().join("m2.db"),
+    };
+    let (mut chat_1, mut chat_2) = (m1.open(), m2.open());
+    connect(&mut chat_1, &mut chat_2).await;
+    latch_from_outside(&m2.db, &m1.identity.id());
 
-    chat_m.send(p.key.peer_id(), "oi", None).unwrap();
-    let (_, seen_p) = settle(&mut chat_m, &mut chat_p, Duration::from_secs(2)).await;
+    chat_1.send(m2.peer_id(), "oi", None).unwrap();
+    let (_, seen_2) = settle(&mut chat_1, &mut chat_2, Duration::from_secs(2)).await;
 
-    assert!(downgraded(&seen_p).is_empty(), "{seen_p:#?}");
-    assert!(chat_p.is_ready(&m.peer_id()));
+    assert!(downgraded(&seen_2).is_empty(), "{seen_2:#?}");
+    assert!(chat_2.is_ready(&m1.peer_id()));
 }
