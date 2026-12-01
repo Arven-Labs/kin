@@ -160,10 +160,10 @@ impl Provider {
         }
         proof.verify_at(now)?;
         let identity = proof.identity();
-        let rank = (proof.issuer.created_at, proof.issued_at);
+        let rank = (0, proof.issued_at);
         // Ler e gravar sem transação: o banco é aberto por um só processo e a conexão é de uma thread.
         if let Some(kept) = self.freshness(identity)?
-            && rank <= (kept.issuer.created_at, kept.issued_at)
+            && rank <= (0, kept.issued_at)
         {
             return Ok(false);
         }
