@@ -17,6 +17,12 @@ pub enum Error {
     /// Sem detalhe de propósito: o tombstone pode vir da rede.
     #[error("tombstone de device inválido")]
     InvalidRevocation,
+    /// Sem detalhe de propósito: a prova de frescor pode vir da rede.
+    #[error("prova de frescor inválida")]
+    InvalidFreshness,
+    /// A prova é válida, mas já venceu (`now >= not_after`): distinto de inválida, porque quem lê só avisa.
+    #[error("prova de frescor vencida")]
+    ExpiredFreshness,
     /// Só se revoga um device da **própria** identidade.
     #[error("o certificado a revogar é de outra identidade")]
     RevocationIdentityMismatch,

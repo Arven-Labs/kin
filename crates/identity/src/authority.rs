@@ -193,6 +193,51 @@ impl AuthorityIdentity {
         &self.certificate
     }
 
+    /// Emite a prova de frescor da identidade (P30 4b, ADR 0048): `ttl` segundos a partir de `issued_at`, com o
+    /// resumo de `revocations`, os tombstones **verificados** da própria identidade que este primário conhece.
+    /// Recusa `ttl` zero ou acima de 7 dias ([`Error::InvalidFreshness`]) e tombstone de outra identidade
+    /// ([`Error::RevocationIdentityMismatch`]).
+    pub fn issue_freshness(
+        &self,
+        issued_at: u64,
+        ttl: u64,
+        revocations: &[crate::DeviceRevocation],
+    ) -> Result<crate::Freshness, Error> {
+        if revocations
+            .iter()
+            .any(|r| r.identity() != &self.certificate.identity)
+        {
+            return Err(Error::RevocationIdentityMismatch);
+        }
+        self.build_freshness(issued_at, ttl, crate::RevocationSummary::of(revocations))
+    }
+
+    fn build_freshness(
+        &self,
+        issued_at: u64,
+        ttl: u64,
+        summary: crate::RevocationSummary,
+    ) -> Result<crate::Freshness, Error> {
+        crate::Freshness::build(
+            self.certificate.clone(),
+            issued_at,
+            ttl,
+            summary,
+            |payload| Ok(self.key.keypair.sign(payload)?),
+        )
+    }
+
+    /// Só para teste: emite sem conferir os limites de `ttl` (a leitura é que os recusa).
+    #[cfg(test)]
+    pub(crate) fn build_freshness_for_test(
+        &self,
+        issued_at: u64,
+        ttl: u64,
+        summary: crate::RevocationSummary,
+    ) -> crate::Freshness {
+        self.build_freshness(issued_at, ttl, summary).unwrap()
+    }
+
     /// Revoga `certificate` (P30 3a, ADR 0022): tombstone assinado pela autoridade, com a cadeia dentro.
     /// Recusa certificado de outra identidade. A autoridade antiga (de antes de um `rotate`) também
     /// consegue revogar enquanto não for revogada: risco T7 aceito no ADR.
