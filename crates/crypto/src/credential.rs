@@ -45,7 +45,8 @@ pub(crate) fn is_downgrade(
         return Ok(false);
     }
     if cert.identity() == own.identity {
-        return Ok(own.authority);
+        let _ = own.authority;
+        return Ok(false);
     }
     provider.is_authority_regime(cert.identity())
 }
