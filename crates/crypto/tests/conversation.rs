@@ -147,6 +147,43 @@ fn out_of_order_delivery_within_tolerance_still_decrypts() {
     assert_eq!(text(c_bia.decrypt(&m2).unwrap()), b"2");
 }
 
+/// P19 (a): a Ana cifra `skipped` mensagens que nunca chegam e só a seguinte chega à Bia. O limite foi medido no
+/// CI (PR de medição #399, run 46556021632): 2000 puladas passam, 2001 não. Os valores abaixo são literais de
+/// propósito: se usassem `MAX_FORWARD_DISTANCE`, trocar a constante moveria o teste junto e nada falharia.
+fn deliver_after_skipping(skipped: usize) -> Result<Decrypted, Error> {
+    let (_, _, mut c_ana, mut c_bia) = pair();
+    for _ in 0..skipped {
+        c_ana.encrypt(b"perdida").unwrap();
+    }
+    let wire = c_ana.encrypt(b"chegou").unwrap();
+    c_bia.decrypt(&wire)
+}
+
+#[test]
+fn skipping_2000_generations_still_decrypts() {
+    assert_eq!(text(deliver_after_skipping(2000).unwrap()), b"chegou");
+}
+
+/// O erro é um `Error::Mls` genérico (não `Duplicate` nem `TooOld`): o chat o devolve como erro por mensagem.
+#[test]
+fn skipping_2001_generations_is_refused_with_a_plain_mls_error() {
+    assert!(matches!(deliver_after_skipping(2001), Err(Error::Mls(_))));
+}
+
+/// A recusa não muda o estado do receptor: uma mensagem de gap pequeno ainda decifra depois dela, e uma mais
+/// adiante também (o gap conta a partir do que o receptor já aceitou).
+#[test]
+fn a_refused_far_generation_leaves_the_conversation_usable() {
+    let (_, _, mut c_ana, mut c_bia) = pair();
+    let wires: Vec<Vec<u8>> = (0..2003)
+        .map(|i| c_ana.encrypt(format!("m{i}").as_bytes()).unwrap())
+        .collect();
+
+    assert!(matches!(c_bia.decrypt(&wires[2001]), Err(Error::Mls(_))));
+    assert_eq!(text(c_bia.decrypt(&wires[1]).unwrap()), b"m1");
+    assert_eq!(text(c_bia.decrypt(&wires[2002]).unwrap()), b"m2002");
+}
+
 #[test]
 fn message_from_another_conversation_is_rejected() {
     let (_, _, _, mut c_bia) = pair();
