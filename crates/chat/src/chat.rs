@@ -263,7 +263,7 @@ const RETRY_BUDGET: u32 = 500;
 /// Rodadas de varredura por idade por peer depois das quais ela para (P21, auditoria I1). Cada rodada pode
 /// re-cifrar até [`MAILBOX_WINDOW`] mensagens (uma geração MLS cada): 8 x 8 = 64 gerações por peer, longe do
 /// salto de 2000 que o receptor tolera. Com retenção de 7 dias e varredura a cada quarto dela, são ~2 retenções.
-const SWEEP_BUDGET: u32 = 8;
+const SWEEP_BUDGET: u32 = 200;
 /// Espera antes da primeira rediscagem a um peer que caiu com mensagem na fila (P32). Cada falha seguida dobra
 /// a espera, até [`REDIAL_CAP`]; conectar zera.
 const REDIAL_BASE: Duration = Duration::from_secs(2);
