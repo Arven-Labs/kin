@@ -368,7 +368,7 @@ impl FreshnessReport {
         Self {
             issued_at: proof.issued_at,
             not_after: proof.not_after,
-            expired: now >= proof.not_after,
+            expired: now > proof.not_after,
             proof_count: proof.revocations.count,
             local_count: summary.count,
             matches: summary == proof.revocations,
