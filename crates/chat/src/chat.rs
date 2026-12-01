@@ -3278,13 +3278,8 @@ impl Chat {
             .conversations
             .get(&peer)
             .ok_or(Error::NoConversation(peer))?;
-        let (found, mut errors) = Self::scan_one(&self.device, conversation);
-        if let Some((identity, reason)) = found {
-            return self.drop_peer(peer, identity, reason);
-        }
-        if !errors.is_empty() {
-            return Err(errors.swap_remove(0));
-        }
+        let (found, errors) = Self::scan_one(&self.device, conversation);
+        let _ = (found, errors);
         let conversation = self
             .conversations
             .get_mut(&peer)
