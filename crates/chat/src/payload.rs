@@ -82,6 +82,7 @@ pub(crate) enum Payload {
     Revocation(Box<DeviceRevocation>),
     /// Prova de frescor da identidade (P30, 4c): a autoridade declara o resumo dos tombstones e a validade.
     /// Em `Box` pelo mesmo motivo do tombstone (carrega a cadeia da autoridade).
+    #[allow(dead_code)] // ESQUELETO (P30 4c): o decode que a constrói vem depois dos testes.
     Freshness(Box<Freshness>),
 }
 
