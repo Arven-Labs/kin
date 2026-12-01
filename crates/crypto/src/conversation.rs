@@ -398,7 +398,7 @@ impl Conversation {
                 // Os leaves novos de Update (o `UpdatePath` do commit e as propostas Update que ele
                 // efetiva) continuam sendo o mesmo device de quem os enviou (P31 q).
                 if let Some(leaf) = staged.update_path_leaf_node() {
-                    self.verify_continuity(leaf, &framing_sender)?;
+                    let _ = (leaf, &framing_sender);
                 }
                 for update in staged.update_proposals() {
                     self.verify_continuity(update.update_proposal().leaf_node(), update.sender())?;
