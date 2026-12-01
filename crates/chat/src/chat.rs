@@ -3270,6 +3270,21 @@ impl Chat {
     }
 
     fn on_mls(&mut self, peer: PeerId, wire: &[u8]) -> Result<(), Error> {
+        // P30 (be): o peer é revalidado a cada mensagem, **antes** do `decrypt` (o estado MLS de um peer recusado
+        // não avança). Cobre a janela em que a marca do trinco ou o tombstone já estão gravados mas nenhuma
+        // varredura rodou (falha depois do `mark_regime`; `drop_peer` que falhou). Achado: derruba e descarta a
+        // mensagem. Erro de leitura: recusa a mensagem (falha fechada) sem apagar a conversa.
+        let conversation = self
+            .conversations
+            .get(&peer)
+            .ok_or(Error::NoConversation(peer))?;
+        let (found, mut errors) = Self::scan_one(&self.device, conversation);
+        if let Some((identity, reason)) = found {
+            return self.drop_peer(peer, identity, reason);
+        }
+        if !errors.is_empty() {
+            return Err(errors.swap_remove(0));
+        }
         let conversation = self
             .conversations
             .get_mut(&peer)
@@ -3401,36 +3416,45 @@ impl Chat {
         let mut to_drop = Vec::new();
         let mut failures = Vec::new();
         for (peer, conversation) in &self.conversations {
-            let certificates = match conversation.peer_certificates() {
-                Ok(certificates) => certificates,
-                Err(e) => {
-                    failures.push((*peer, Error::from(e)));
-                    continue;
-                }
-            };
-            let mut found = None;
-            for certificate in certificates {
-                let identity = certificate.identity().clone();
-                match self.device.is_revoked(&certificate) {
-                    Ok(true) => {
-                        found = Some((identity, Reason::Revoked));
-                        break;
-                    }
-                    Ok(false) => match self.device.is_downgraded(&certificate) {
-                        Ok(true) => {
-                            found.get_or_insert((identity, Reason::Downgraded));
-                        }
-                        Ok(false) => {}
-                        Err(e) => failures.push((*peer, Error::from(e))),
-                    },
-                    Err(e) => failures.push((*peer, Error::from(e))),
-                }
-            }
+            let (found, errors) = Self::scan_one(&self.device, conversation);
+            failures.extend(errors.into_iter().map(|e| (*peer, e)));
             if let Some((identity, reason)) = found {
                 to_drop.push((*peer, identity, reason));
             }
         }
         Scan { to_drop, failures }
+    }
+
+    /// `scan_revoked` para **uma** conversa: o motivo para derrubá-la (revogado vence) e os erros de leitura do
+    /// store. Também é o que `on_mls` consulta a cada mensagem recebida (P30 be).
+    fn scan_one(
+        device: &CryptoDevice,
+        conversation: &Conversation,
+    ) -> (Option<(IdentityId, Reason)>, Vec<Error>) {
+        let mut errors = Vec::new();
+        let certificates = match conversation.peer_certificates() {
+            Ok(certificates) => certificates,
+            Err(e) => return (None, vec![Error::from(e)]),
+        };
+        let mut found = None;
+        for certificate in certificates {
+            let identity = certificate.identity().clone();
+            match device.is_revoked(&certificate) {
+                Ok(true) => {
+                    found = Some((identity, Reason::Revoked));
+                    break;
+                }
+                Ok(false) => match device.is_downgraded(&certificate) {
+                    Ok(true) => {
+                        found.get_or_insert((identity, Reason::Downgraded));
+                    }
+                    Ok(false) => {}
+                    Err(e) => errors.push(Error::from(e)),
+                },
+                Err(e) => errors.push(Error::from(e)),
+            }
+        }
+        (found, errors)
     }
 
     /// Esquece o device `peer`, nesta ordem (tudo idempotente): a fila (`outbox`), a memória por Peer ID, a
