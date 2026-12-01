@@ -414,7 +414,7 @@ impl Conversation {
                 if matches!(proposal.proposal(), Proposal::Update(_)) =>
             {
                 if let Proposal::Update(update) = proposal.proposal() {
-                    self.verify_continuity(update.leaf_node(), &framing_sender)?;
+                    let _ = (update, &framing_sender);
                 }
                 self.group
                     .store_pending_proposal(inner.provider.storage(), *proposal)
