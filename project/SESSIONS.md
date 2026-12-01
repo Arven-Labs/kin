@@ -2584,3 +2584,25 @@ Pedido: ler o P13 e o P33 e dizer o que falta; depois "manda bala nos dois": con
 - **P33**: o `PENDING.md` mandava "acrescentar ao roteiro a medição do P36", mas o P36 foi resolvido (ADRs 0043 e 0044). Novo: etapa 4 do cenário 2 do `roteiro-rede-real.md` mede o atraso residual do P38 em rede real (corte silencioso, B sem `mls.sqlite`, `date -u` no envio, n ≥ 10), com linha na tabela de resultados e no critério de pronto.
 - **Não verificado**: os comandos novos do roteiro não foram rodados (o roteiro inteiro segue "não executado"); a afirmação de que QUIC se comporta como o corte silencioso é hipótese; o `ts` (moreutils) pode não existir no PC do dono, por isso o roteiro dá a alternativa com `while read`.
 - **Aprendizado**: o "falta" de um item do PENDING pode ser só uma mensagem de erro que aponta para uma flag que o subcomando não tem: antes de propor código, leia quem cria o estado (`secret(...)` garante senha, então o caso é de legado), não só quem o recusa.
+
+### 2026-12-01 — Sessão 53 (6ª tarefa): P19 a / P21 b, o limite de 2000 gerações e a soma dos orçamentos têm teste
+
+Triagem do PENDING (leitura, sem código) apontou dois itens baratos: "o receptor rejeita acima de 2000 e fica `Stale`" (P19 a) e "a soma dos orçamentos deve ficar abaixo de 2000, o que nada impõe" (P21 b). Plano aprovado em plan mode; o dono aprovou `MAX_FORWARD_DISTANCE` pública e a pendência nova P40.
+
+**Medição** (PR rascunho #399, fechado; run `46556021632`, SHA `bc4c531`, 5,5 s no total): 0 a 2000 mensagens puladas passam; 2001 e 2002 são recusadas com `Error::Mls("Generation is too far in the future to be processed.")`. Depois da recusa de 2001, `m1` (gap 1), `m2002` e `m2003` decifram, a `m0` dá `TooOld` e a resposta da Bia à Ana decifra: a recusa não muda o estado do receptor. **A premissa "fica `Stale`" estava errada**: o erro é um `Error::Mls` genérico.
+
+**Entrega** (PR #400): `kin_crypto::MAX_FORWARD_DISTANCE` pública (só a constante); 3 testes no crypto com **literais** 2000/2001 (com a constante, a mutação moveria o teste junto) e 1 no chat (`the_budgets_sum_stays_below_the_forward_distance`, lê os campos do `Chat`). CI do SHA `2c931c6`: `CI` `46557281754`, `Lab` `46557281557` e `CI Private Files` `46557281514` verdes, os 4 testes novos `ok` no log. **Os testes passam já na 1ª rodada** (documentam comportamento existente): a prova de que testam algo vem das mutações. Quem mais pega: `grep` de `RETRY_BUDGET`, `SWEEP_BUDGET` e `MAX_FORWARD_DISTANCE` mostrou só inicializações e os testes novos.
+
+| Mutação (PR rascunho, fechado) | SHA / CI | Testes que falharam (nomes lidos do log) | Passo |
+|---|---|---|---|
+| M1 `RETRY_BUDGET` 500 -> 1000 (#401) | `ad3092f`, `46558138237` | `the_budgets_sum_stays_below_the_forward_distance` | Tests |
+| M2 `deposit_budget: 5000` (#402) | `b759f43`, `46558158125` | `the_budgets_sum_stays_below_the_forward_distance` | Tests |
+| M3 `SWEEP_BUDGET` 8 -> 200 (#403) | `52326f8`, `46558175046` | `the_budgets_sum_stays_below_the_forward_distance` | Tests |
+| M4 `MAX_FORWARD_DISTANCE` 2000 -> 1000 (#404) | `2647e26`, `46558193494` | `skipping_2000_generations_still_decrypts`, `a_refused_far_generation_leaves_the_conversation_usable`, `the_budgets_sum_stays_below_the_forward_distance` | Tests |
+| M5 openmls recebe 1000, constante 2000 (#405) | `d60eafa`, `46558211467` | `skipping_2000_generations_still_decrypts`, `a_refused_far_generation_leaves_the_conversation_usable` | Tests |
+| M6 openmls recebe 5000, constante 2000 (#406) | `8d65e96`, `46558229972` | `skipping_2001_generations_is_refused_with_a_plain_mls_error`, `a_refused_far_generation_leaves_the_conversation_usable` | Tests |
+
+Todas bateram com a previsão e caíram no passo Tests (nenhuma no compilador nem no clippy). M5 é a única que separa a constante do valor que o openmls de fato recebe: só o teste de borda a pega, a soma não.
+
+- **Não verificado**: a soma é um limite superior (direto e depósito não correm juntos) e não prova que `Hello`, anúncios e `send` do usuário cabem nos 936 de folga; `SWEEP_BUDGET` 40 (soma 1320) passaria no teste, que guarda o limiar e não cada constante; o que o **`Chat`** faz com o erro foi lido, não rodado (novo **P40**, hipótese: a conversa fica presa sem aviso); não sei se há rotação periódica de época que zeraria as gerações.
+- **Aprendizado**: um teste de limite que usa a própria constante como entrada se move junto com a mutação e não pega nada; escreva o literal lido da fonte e deixe a constante para um 2º teste que a compara com quem depende dela.

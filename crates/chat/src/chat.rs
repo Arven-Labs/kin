@@ -6057,6 +6057,25 @@ mod tests {
         assert!(bia.sweep_due.is_none(), "e não rearma");
     }
 
+    /// P19 (a) e P21 (b): o receptor recusa uma geração mais de `MAX_FORWARD_DISTANCE` à frente (medido no CI: 2000
+    /// puladas passam, 2001 não) e cada reenvio ou re-depósito gasta uma geração. O pior caso por peer é o orçamento
+    /// direto + o de depósito + (rodadas da varredura x mensagens por rodada), lidos do `Chat` de verdade: o
+    /// `deposit_budget` herda `RETRY_BUDGET` só por uma linha de inicialização, e um teste só das constantes não a veria.
+    /// É um limite superior (direto e depósito não correm juntos); `Hello`, anúncios e `send` do usuário usam a folga.
+    #[tokio::test]
+    async fn the_budgets_sum_stays_below_the_forward_distance() {
+        let (bia, _ana, _ana_peer) = bia_and_raw_ana();
+        let per_round = u32::try_from(MAILBOX_WINDOW).unwrap();
+
+        let worst = bia.retry_budget + bia.deposit_budget + bia.sweep_budget * per_round;
+
+        assert!(
+            worst < kin_crypto::MAX_FORWARD_DISTANCE,
+            "pior caso de gerações gastas por peer: {worst}, o receptor tolera {}",
+            kin_crypto::MAX_FORWARD_DISTANCE
+        );
+    }
+
     /// P21, I1: conectar zera as rodadas da varredura.
     #[tokio::test]
     async fn connecting_resets_the_sweep_rounds() {

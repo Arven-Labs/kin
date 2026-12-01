@@ -18,7 +18,7 @@ mod error;
 mod pending;
 mod provider;
 
-pub use conversation::{Conversation, Decrypted, Expected, Invite};
+pub use conversation::{Conversation, Decrypted, Expected, Invite, MAX_FORWARD_DISTANCE};
 pub use db::{DbKind, check_db, db_kind, migrate_to_encrypted, open_db};
 pub use device::CryptoDevice;
 pub use error::Error;
