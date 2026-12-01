@@ -116,7 +116,7 @@ fn history_limit_notice(limit: Option<std::num::NonZeroUsize>) -> String {
 /// sem ele (`None`) não toca no motor, e vale o padrão dele (10 000 linhas por contato).
 fn apply_history_limit(chat: &mut Chat, flag: Option<Option<std::num::NonZeroUsize>>) {
     if let Some(limit) = flag {
-        chat.set_history_limit(limit);
+        chat.set_history_limit(limit.map(|n| n.min(std::num::NonZeroUsize::new(10_000).unwrap())));
         eprintln!("{}", history_limit_notice(limit));
     }
 }
