@@ -2,8 +2,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use kin_identity::{
-    DbKey, DeviceCertificate, DeviceRevocation, Freshness, IdentityId, NostrPublicKey, PublicKey,
-    ed25519_bytes,
+    CLOCK_SKEW_SECS, DbKey, DeviceCertificate, DeviceRevocation, Freshness, IdentityId,
+    NostrPublicKey, PublicKey, ed25519_bytes,
 };
 use openmls_rust_crypto::RustCrypto;
 use openmls_sqlite_storage::{Codec, Connection, SqliteStorageProvider};
@@ -151,17 +151,25 @@ impl Provider {
     /// passaria em `verify_at(0)`.
     ///
     /// Guarda **uma** prova por identidade: a da autoridade mais nova (`created_at` maior); dentro da mesma
-    /// autoridade, a de `issued_at` maior. Uma autoridade já substituída, mas com a chave ainda em mãos, não
-    /// desloca a boa. Devolve `true` se a prova passou a ser a guardada e `false` se já havia uma igual ou
-    /// melhor (idempotente). Prova vencida é recusada ao gravar, mas a já gravada **não** é apagada ao vencer.
+    /// autoridade, a de `issued_at` maior. **Se este banco já guarda a prova da autoridade nova**, uma
+    /// autoridade já substituída, mas com a chave ainda em mãos, não a desloca; quem só viu a velha guarda a
+    /// velha. O `created_at` da autoridade (assinado pela mestra, sem teto no certificado) também não pode
+    /// passar de `now` mais a folga de 5 minutos: sem isso um valor enorme prenderia o frescor da identidade
+    /// àquela autoridade (auditoria da 4c, I1). Devolve `true` se a prova passou a ser a guardada e `false`
+    /// se já havia uma igual ou melhor (idempotente; **sem sinal** de que a prova foi ignorada, o que a 4d/4e
+    /// precisam expor). Prova vencida é recusada ao gravar, mas a já gravada **não** é apagada ao vencer.
     pub(crate) fn store_freshness(&self, proof: &Freshness, now: u64) -> Result<bool, Error> {
         if now == 0 {
             return Err(kin_identity::Error::InvalidFreshness.into());
         }
         proof.verify_at(now)?;
+        if proof.issuer.created_at > now.saturating_add(CLOCK_SKEW_SECS) {
+            return Err(kin_identity::Error::InvalidFreshness.into());
+        }
         let identity = proof.identity();
         let rank = (proof.issuer.created_at, proof.issued_at);
-        // Ler e gravar sem transação: o banco é aberto por um só processo e a conexão é de uma thread.
+        // Ler e gravar sem transação: a conexão é de uma thread (`Rc`), então não há corrida dentro do
+        // processo. Dois processos no mesmo arquivo não são impedidos por nada (ver o P30 no PENDING).
         if let Some(kept) = self.freshness(identity)?
             && rank <= (kept.issuer.created_at, kept.issued_at)
         {
@@ -814,7 +822,7 @@ mod tests {
 
     /// O `created_at` da autoridade (assinado pela mestra; o certificado não tem teto) manda no rank: um
     /// valor no futuro prenderia o frescor da identidade àquela autoridade (auditoria da 4c, I1). Vale a
-    /// mesma folga de 5 minutos do `issued_at`: 300 s passa, 301 s e `u64::MAX` (sem estourar) não.
+    /// mesma folga de 5 minutos do `issued_at`: 300 s passa, 301 s e `u64::MAX` não.
     #[test]
     fn an_authority_created_in_the_future_is_refused_beyond_five_minutes() {
         let provider = Provider::open(None, None).unwrap();

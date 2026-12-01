@@ -340,7 +340,8 @@ const REVOCATIONS_RESEND_MAX: usize = 4;
 const REVOCATION_RESEND_GAP: Duration = Duration::from_secs(120);
 const REVOCATION_WINDOW: Duration = Duration::from_secs(60);
 /// Provas de frescor aceitas por peer em cada janela (P30, 4c; ADR 0048), a mesma janela do tombstone.
-/// Conta toda tentativa recebida: conferir a cadeia e a assinatura custa 3 verificações Ed25519. Valor
+/// Conta toda tentativa recebida: conferir a cadeia e a assinatura custa 2 verificações Ed25519 (a da mestra
+/// sobre a autoridade e a da autoridade sobre a prova). Valor
 /// **escolhido, não medido**: a emissão é de 1 por dia por identidade.
 const FRESHNESS_PER_WINDOW: u32 = 4;
 
@@ -356,7 +357,9 @@ pub struct FreshnessReport {
     pub proof_count: u32,
     /// Quantos este device tem (por tripla de chaves).
     pub local_count: u32,
-    /// O resumo da prova é igual ao dos tombstones daqui.
+    /// O resumo da prova é igual ao dos tombstones daqui. `false` não diz a direção: tanto faltar um
+    /// tombstone aqui quanto ter recebido um **depois** da emissão da prova (até 24 h) dão `false`. Quem
+    /// avisa (4e) precisa olhar `proof_count` e `local_count`, não só este campo.
     pub matches: bool,
 }
 
@@ -3780,8 +3783,8 @@ impl Chat {
 
     /// O que o store diz da prova de frescor de `identity`: `None` se nenhuma foi gravada; senão a validade
     /// e se o resumo dela bate com os tombstones **desta** identidade que este device tem. Só lê: o aviso
-    /// ao usuário é da 4e. A prova vencida continua aqui (`expired`); relógio que falhou (`now_secs() == 0`)
-    /// diz "não vencida", e a 4e precisa tratar isso. Erro de leitura é erro, não "sem prova".
+    /// ao usuário é da 4e. A prova vencida continua aqui (`expired`). Relógio que falhou (`now_secs() == 0`)
+    /// é **erro**, não "não vencida" (auditoria da 4c, I2). Erro de leitura é erro, não "sem prova".
     pub fn freshness_of(&self, identity: &IdentityId) -> Result<Option<FreshnessReport>, Error> {
         self.freshness_at(identity, now_secs())
     }
@@ -3792,6 +3795,9 @@ impl Chat {
         identity: &IdentityId,
         now: u64,
     ) -> Result<Option<FreshnessReport>, Error> {
+        if now == 0 {
+            return Err(CryptoError::from(kin_identity::Error::InvalidFreshness).into());
+        }
         let Some(proof) = self.device.freshness(identity)? else {
             return Ok(None);
         };
