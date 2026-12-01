@@ -183,7 +183,7 @@ impl Provider {
         let blob: Option<Vec<u8>> = self
             .conn
             .query_row(
-                "SELECT proof FROM kin_freshness WHERE identity = ?1",
+                "SELECT proof FROM kin_freshness WHERE ?1 = ?1",
                 [identity.to_base58()],
                 |r| r.get(0),
             )
