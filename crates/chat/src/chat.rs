@@ -3486,10 +3486,10 @@ impl Chat {
                 peer,
                 message: Some(message),
                 reason: match reason {
-                    Reason::Revoked => "o device foi revogado",
-                    Reason::Downgraded => {
+                    Reason::Revoked => {
                         "a identidade do device já usa certificados v4 e o dele é v3"
                     }
+                    Reason::Downgraded => "o device foi revogado",
                 }
                 .into(),
             });
