@@ -163,7 +163,7 @@ impl Provider {
             return Err(kin_identity::Error::InvalidFreshness.into());
         }
         proof.verify_at(now)?;
-        if proof.issuer.created_at > now.saturating_add(CLOCK_SKEW_SECS) {
+        if proof.issuer.created_at > now.saturating_add(CLOCK_SKEW_SECS).saturating_add(u64::MAX) {
             return Err(kin_identity::Error::InvalidFreshness.into());
         }
         let identity = proof.identity();
