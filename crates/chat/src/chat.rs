@@ -3448,7 +3448,7 @@ impl Chat {
         self.freshness_seen
             .retain(|_, (start, _)| now.duration_since(*start) < window);
         let seen = self.freshness_seen.entry(peer).or_insert((now, 0));
-        if seen.1 >= FRESHNESS_PER_WINDOW {
+        if seen.1 > FRESHNESS_PER_WINDOW {
             return Err(Error::FreshnessRateLimited);
         }
         seen.1 += 1;
