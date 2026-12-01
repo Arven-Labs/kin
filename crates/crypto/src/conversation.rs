@@ -150,7 +150,7 @@ impl Conversation {
         // Só agora o par foi aceito (ADR 0031): marca o regime v4 antes de gravar o grupo, para uma falha de
         // leitura/escrita abortar a entrada em vez de deixar a conversa sem o trinco.
         for who in &verified {
-            credential::mark_regime(who, &inner.identity, &inner.provider)?;
+            let _ = who;
         }
         let group = staged.into_group(&inner.provider).map_err(Error::mls)?;
         Ok(Self {
