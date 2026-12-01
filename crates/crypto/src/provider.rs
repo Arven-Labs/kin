@@ -155,9 +155,6 @@ impl Provider {
     /// desloca a boa. Devolve `true` se a prova passou a ser a guardada e `false` se já havia uma igual ou
     /// melhor (idempotente). Prova vencida é recusada ao gravar, mas a já gravada **não** é apagada ao vencer.
     pub(crate) fn store_freshness(&self, proof: &Freshness, now: u64) -> Result<bool, Error> {
-        if now == 0 {
-            return Err(kin_identity::Error::InvalidFreshness.into());
-        }
         proof.verify_at(now)?;
         let identity = proof.identity();
         let rank = (proof.issuer.created_at, proof.issued_at);
