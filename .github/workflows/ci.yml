@@ -38,10 +38,14 @@ jobs:
       - name: Rust
         uses: dtolnay/rust-toolchain@1.99.1
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
+
+      # Barato e primeiro: formatação fora do padrão reprova antes de compilar. Só confere, não reescreve.
+      - name: Format
+        run: cargo fmt --all --check
 
       # `clippy::all = "warn"` está no workspace; aqui warning reprova o PR.
       - name: Clippy
