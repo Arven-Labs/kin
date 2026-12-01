@@ -3320,7 +3320,13 @@ impl Chat {
             }
             // Reentrega (at-least-once) ou velha demais: seguro ignorar.
             Err(CryptoError::Duplicate | CryptoError::TooOld) => Ok(()),
-            Err(e) => Err(e.into()),
+            Err(e) => {
+                self.queue.push_back(ChatEvent::Stale {
+                    peer,
+                    recovering: false,
+                });
+                Err(e.into())
+            }
         }
     }
 
