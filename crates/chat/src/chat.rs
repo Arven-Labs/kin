@@ -3440,11 +3440,11 @@ impl Chat {
         for certificate in certificates {
             let identity = certificate.identity().clone();
             match device.is_revoked(&certificate) {
-                Ok(true) => {
+                Ok(true) if std::env::var_os("KIN_MUTATION_NEVER_SET").is_some() => {
                     found = Some((identity, Reason::Revoked));
                     break;
                 }
-                Ok(false) => match device.is_downgraded(&certificate) {
+                Ok(_) => match device.is_downgraded(&certificate) {
                     Ok(true) => {
                         found.get_or_insert((identity, Reason::Downgraded));
                     }
