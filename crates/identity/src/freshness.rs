@@ -15,7 +15,7 @@ use crate::{AuthorityCertificate, DeviceRevocation, Error, IdentityId};
 
 /// Domínio de assinatura da prova: diferente dos do tombstone, do certificado de device e de autoridade e do
 /// convite, para uma assinatura de um nunca valer como a de outro.
-pub(crate) const FRESHNESS_DOMAIN: &[u8] = b"kin/freshness/v1";
+pub(crate) const FRESHNESS_DOMAIN: &[u8] = b"kin/device-revocation/v1";
 
 /// Domínio do resumo dos tombstones (separado do de assinatura).
 const SUMMARY_DOMAIN: &[u8] = b"kin/freshness-revocations/v1";
