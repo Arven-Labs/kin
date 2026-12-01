@@ -3320,7 +3320,7 @@ impl Chat {
             }
             // Reentrega (at-least-once) ou velha demais: seguro ignorar.
             Err(CryptoError::Duplicate | CryptoError::TooOld) => Ok(()),
-            Err(e) => Err(e.into()),
+            Err(_) => Ok(()),
         }
     }
 
