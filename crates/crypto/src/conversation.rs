@@ -28,7 +28,7 @@ fn config() -> MlsGroupCreateConfig {
         .use_ratchet_tree_extension(true)
         .sender_ratchet_configuration(SenderRatchetConfiguration::new(
             OUT_OF_ORDER_TOLERANCE,
-            MAX_FORWARD_DISTANCE,
+            5000,
         ))
         .max_past_epochs(MAX_PAST_EPOCHS)
         .build()
