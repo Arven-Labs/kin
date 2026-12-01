@@ -8,6 +8,8 @@
 //! repassa a última prova boa até ela vencer, mas não emite outra. **Não fecha a mestra roubada** (quem tem a
 //! mestra certifica a própria autoridade), ver o ADR 0048.
 
+use sha2::{Digest, Sha256};
+
 use crate::device::{put, take};
 use crate::{AuthorityCertificate, DeviceRevocation, Error, IdentityId};
 
@@ -49,12 +51,31 @@ pub struct RevocationSummary {
 impl RevocationSummary {
     /// Resume `revocations`. **Pré-condição:** são tombstones já verificados da mesma identidade.
     pub fn of(revocations: &[DeviceRevocation]) -> Self {
-        let _ = (revocations, SUMMARY_DOMAIN); // esqueleto: o resumo entra no commit seguinte
+        let mut triples: Vec<Vec<u8>> = revocations.iter().map(key_triple).collect();
+        // Ordenada e sem repetição: a mesma lista em outra ordem, ou com o mesmo tombstone duas vezes, dá o
+        // mesmo resumo (o store guarda uma linha por tripla).
+        triples.sort();
+        triples.dedup();
+        let mut input = SUMMARY_DOMAIN.to_vec();
+        for triple in &triples {
+            push(&mut input, triple);
+        }
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(Sha256::digest(&input).as_slice());
         Self {
-            count: 0,
-            digest: [0; 32],
+            count: u32::try_from(triples.len()).unwrap_or(u32::MAX),
+            digest,
         }
     }
+}
+
+/// A tripla de chaves (MLS, rede, Nostr) que o tombstone revoga, com prefixo de tamanho em cada uma.
+fn key_triple(revocation: &DeviceRevocation) -> Vec<u8> {
+    let mut triple = Vec::new();
+    push(&mut triple, &revocation.signing_key.encode_protobuf());
+    push(&mut triple, &revocation.network_key.encode_protobuf());
+    push(&mut triple, &revocation.nostr_key.to_bytes());
+    triple
 }
 
 /// Prova de frescor: a autoridade da identidade declara o resumo dos tombstones e a validade.
@@ -123,14 +144,36 @@ impl Freshness {
     /// Confere a assinatura, a cadeia inteira e a janela (`issued_at < not_after`, validade até 7 dias).
     /// Não olha o relógio: use [`Self::verify_at`].
     pub fn verify(&self) -> Result<(), Error> {
-        Ok(()) // esqueleto: a conferência entra no commit seguinte
+        // A janela primeiro (barata): positiva e de no máximo 7 dias.
+        if self.not_after <= self.issued_at || self.not_after - self.issued_at > MAX_TTL_SECS {
+            return Err(Error::InvalidFreshness);
+        }
+        // A cadeia inteira: a mestra assinou a autoridade, e a autoridade assinou a prova.
+        self.issuer.verify().map_err(|_| Error::InvalidFreshness)?;
+        let payload = signing_payload(
+            &self.issuer,
+            self.issued_at,
+            self.not_after,
+            &self.revocations,
+        );
+        if self.issuer.authority_key.verify(&payload, &self.signature) {
+            Ok(())
+        } else {
+            Err(Error::InvalidFreshness)
+        }
     }
 
     /// [`Self::verify`] e o relógio de quem lê: recusa prova do futuro (mais de 5 minutos) e dá
     /// [`Error::ExpiredFreshness`] se já venceu (`now >= not_after`).
     pub fn verify_at(&self, now: u64) -> Result<(), Error> {
-        let _ = now; // esqueleto
-        self.verify()
+        self.verify()?;
+        if self.issued_at > now.saturating_add(CLOCK_SKEW_SECS) {
+            return Err(Error::InvalidFreshness);
+        }
+        if now >= self.not_after {
+            return Err(Error::ExpiredFreshness);
+        }
+        Ok(())
     }
 
     /// `"KFR" | 1 | len16|emissor (KAUT) | issued_at u64 BE | not_after u64 BE | count u32 BE | len16|digest |
@@ -151,6 +194,9 @@ impl Freshness {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         fn invalid<E>(_: E) -> Error {
             Error::InvalidFreshness
+        }
+        if bytes.len() > MAX_LEN {
+            return Err(Error::InvalidFreshness);
         }
         let mut cur = bytes
             .strip_prefix(MAGIC.as_slice())
@@ -185,15 +231,20 @@ impl Freshness {
         if !cur.is_empty() {
             return Err(Error::InvalidFreshness);
         }
-        // esqueleto: o teto de tamanho e a forma canônica entram no commit seguinte
-        let _ = MAX_LEN;
-        Ok(Self {
+        let parsed = Self {
             issuer,
             issued_at,
             not_after,
             revocations: RevocationSummary { count, digest },
             signature,
-        })
+        };
+        // Forma canônica (como no tombstone, ADR 0022 I1): o decodificador de chave do libp2p aceita campo
+        // desconhecido e varint não mínimo, e a assinatura cobre a chave **decodificada**, não os bytes
+        // recebidos. Sem esta volta, a mesma prova teria N encodings com a mesma assinatura válida.
+        if parsed.to_bytes() != bytes {
+            return Err(Error::InvalidFreshness);
+        }
+        Ok(parsed)
     }
 }
 

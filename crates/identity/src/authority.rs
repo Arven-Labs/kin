@@ -203,6 +203,9 @@ impl AuthorityIdentity {
         ttl: u64,
         revocations: &[crate::DeviceRevocation],
     ) -> Result<crate::Freshness, Error> {
+        if ttl == 0 || ttl > crate::MAX_TTL_SECS {
+            return Err(Error::InvalidFreshness);
+        }
         if revocations
             .iter()
             .any(|r| r.identity() != &self.certificate.identity)
