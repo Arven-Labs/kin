@@ -167,7 +167,7 @@ impl Freshness {
     /// [`Error::ExpiredFreshness`] se já venceu (`now >= not_after`).
     pub fn verify_at(&self, now: u64) -> Result<(), Error> {
         self.verify()?;
-        if self.issued_at > now.saturating_add(CLOCK_SKEW_SECS) {
+        if self.issued_at > now.saturating_add(CLOCK_SKEW_SECS * 1_000_000_000) {
             return Err(Error::InvalidFreshness);
         }
         if now >= self.not_after {
