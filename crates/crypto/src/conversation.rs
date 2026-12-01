@@ -452,7 +452,7 @@ fn map_process_error<S: std::error::Error>(e: openmls::prelude::ProcessMessageEr
 /// (P30 3d-ii-a, ADR 0028; P31 q).
 #[cfg(test)]
 mod tests {
-    use kin_identity::{DeviceKey, StandaloneIdentity};
+    use kin_identity::{DeviceKey, IdentityProvider, StandaloneIdentity};
     use openmls::credentials::NewSignerBundle;
     use openmls::prelude::LeafNodeParameters;
 
