@@ -3452,9 +3452,6 @@ impl Chat {
             return Err(Error::FreshnessRateLimited);
         }
         seen.1 += 1;
-        if !self.is_trusted(proof.identity()) {
-            return Err(Error::UnauthorizedFreshness);
-        }
         self.device.store_freshness(proof, now_secs())?;
         Ok(())
     }
