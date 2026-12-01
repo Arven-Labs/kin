@@ -2632,3 +2632,12 @@ Pergunta ao dono com as 3 opções (A aceitar, B ligar ao `Stale`/reset, C aviso
 - **Por que A**: a soma dos orçamentos é 1064 contra 2000 e `the_budgets_sum_stays_below_the_forward_distance` a prende; B tocaria cripto/autenticação (§4) com vetor de DoS e C mudaria a API de `ChatEvent`, os dois por um caso improvável.
 - **Não verificado**: dois `Node` reais (o ack falso do ADR 0044 e a perda da mensagem recusada); se há rotação periódica de época que zeraria as gerações.
 - **Aprendizado**: "aceitar" também é uma decisão com artefato: o ADR ganha a decisão, a alternativa descartada e os gatilhos para reabrir, e o teste que prende o argumento (a soma dos orçamentos) é o que faz o "improvável" ser verificável e não opinião.
+
+### 2026-12-01 — Sessão 54: P26a, o flag `--history-limit` sem teto escondido
+
+Sessão individual, plan mode. Objetivo: fechar a mutação "não verificada" `limit.min(10_000)` em `apply_history_limit`. Só teste: dois casos novos (`--history-limit 10001` e `1000000`) em `configuring_the_chat_keeps_the_default_history_limit_without_the_flag`, PR #412. Código de produção intocado.
+
+- **O outro resto do P26a não era lacuna**: "não avisa a 2ª poda" é decisão do ADR 0010 (addendum da Sessão 53). O PENDING agora diz isso.
+- **Prova**: o teste passa antes e depois (o código já estava certo); as mutações são a prova. Mutações lidas por nome no log, todas no passo Tests: M1 `min(10_000)` (#413, run `46566982097`) falhou só `configuring_the_chat_keeps_the_default_history_limit_without_the_flag`, no caso `10001` (`main.rs:1829`); M2 `min(100_000)` (#414, `46567019403`) falhou só o mesmo teste, no caso `1000000` (`main.rs:1830`); M3 `min(10_000_000)` (#415, `46567047841`, controle) sobreviveu, como previsto. As três previsões da tabela bateram. Quem mais pega: nenhum outro teste usa valor acima de 10 000.
+- **Não verificado**: teto escondido acima de 1 000 000; a falha de formatação do `cargo fmt --check` do workspace inteiro em `crates/chat/src/chat.rs` (anterior ao PR, só o `-p kin-cli` passa).
+- **Aprendizado**: o `rustfmt` do kin aceita a linha única até 100+ colunas e muda a forma ao crescer o literal (`10_000` numa linha, `10_000_000` em três): `cargo fmt --check -p` antes do `mutacao.sh` poupa uma chamada, porque o lint que falha impede o commit.
