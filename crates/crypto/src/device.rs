@@ -222,7 +222,10 @@ impl CryptoDevice {
     pub fn is_downgraded(&self, certificate: &DeviceCertificate) -> Result<bool, Error> {
         crate::credential::is_downgrade(
             certificate,
-            &crate::credential::Own::of(&self.0),
+            &crate::credential::Own {
+                identity: &self.0.identity,
+                authority: false,
+            },
             &self.0.provider,
         )
     }
