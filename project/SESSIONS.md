@@ -2606,3 +2606,21 @@ Todas bateram com a previsão e caíram no passo Tests (nenhuma no compilador ne
 
 - **Não verificado**: a soma é um limite superior (direto e depósito não correm juntos) e não prova que `Hello`, anúncios e `send` do usuário cabem nos 936 de folga; `SWEEP_BUDGET` 40 (soma 1320) passaria no teste, que guarda o limiar e não cada constante; o que o **`Chat`** faz com o erro foi lido, não rodado (novo **P40**, hipótese: a conversa fica presa sem aviso); não sei se há rotação periódica de época que zeraria as gerações.
 - **Aprendizado**: um teste de limite que usa a própria constante como entrada se move junto com a mutação e não pega nada; escreva o literal lido da fonte e deixe a constante para um 2º teste que a compara com quem depende dela.
+
+### 2026-12-01 — Sessão 53 (7ª tarefa): P40 medido no `Chat` (descarta com `Dropped`, sem recuperação)
+
+Plano aprovado em plan mode. A leitura do código antes de escrever o teste **corrigiu a hipótese do P40**: o erro de geração não fica "sem aviso", porque `on_envelope` o transforma em `ChatEvent::Dropped` (`chat.rs`, `drop_message`).
+
+**3 testes que fixam o estado atual** (PR #407; passam já na 1ª rodada, CI `46561147195`, Lab `46561147197` e CI Private Files `46561147362` verdes no SHA `22213b4`, os 3 `ok` no log): `a_message_2000_generations_ahead_is_received` (controle do limite), `a_message_2001_generations_ahead_is_dropped_and_the_conversation_stays` (só um `Dropped`, sem `Stale`, conversa mantida) e `a_stuck_receiver_drops_every_later_message_until_a_nearer_one_arrives` (a 2002ª também cai; chega `m1` e a `m2002` volta a passar). Medido: o receptor só sai do impasse se chegar uma mensagem de gap pequeno.
+
+| Mutação (PR rascunho, fechado) | SHA / CI | Testes que falharam (nomes lidos do log) | Passo |
+|---|---|---|---|
+| M1 `Err(_) => Ok(())` em `on_mls` (#408) | `da79e7b`, `46562206885` | os 2 novos (2001 e `stuck`) **e** 3 antigos: `an_intruders_mirror_never_shows_because_the_group_cannot_grow`, `garbage_is_not_buffered`, `the_fan_out_keeps_going_only_to_the_real_device_after_a_refused_growth` | Tests |
+| M2 `Error::Mls` vai para `hold_future` (#409) | `b90c2bc`, `46562218400` | só os 2 novos (2001 e `stuck`) | Tests |
+| M3 `Stale` ingênuo junto do `Dropped` (#410) | `2948a9c`, `46562228182` | só os 2 novos (2001 e `stuck`) | Tests |
+
+Bateu com a previsão (testes 2 e 3 nas três; o 1 passou nas três, como controle). **Quem mais pega**: M1 também cai em 3 testes antigos (recusas de MLS inválido), então os testes novos não são os únicos a guardar o "erro genérico não é engolido"; M2 e M3, que são as "correções" plausíveis do P40, só os testes novos pegam.
+
+- **Não verificado**: dois `Node` reais (o ack falso do ADR 0044 e a perda da mensagem recusada não foram medidos aqui), relay e Lab; a alcançabilidade (2001 gerações sem o receptor decifrar nada) segue inferência, com os orçamentos somando 1064.
+- **Decisão pendente do dono** (P40): aceitar e baixar a prioridade (recomendada), ligar ao `Stale`/reset (ADR e DoS) ou só um aviso na CLI.
+- **Aprendizado**: ler o ramo de erro até o evento que a aplicação vê antes de escrever "sem aviso" num registro: o `Dropped` já estava a duas chamadas de distância, e eu o tinha escrito errado no P40 da tarefa anterior.
