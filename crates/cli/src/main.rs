@@ -1825,6 +1825,9 @@ mod tests {
         assert_eq!(configured(&[]), nz(10_000), "sem o flag, o padrão do motor");
         assert_eq!(configured(&["--history-limit", "3"]), nz(3));
         assert_eq!(configured(&["--history-limit", "0"]), None);
+        // Acima do padrão: o flag não é limitado por um teto escondido (P26a, `.min(10_000)`).
+        assert_eq!(configured(&["--history-limit", "10001"]), nz(10_001));
+        assert_eq!(configured(&["--history-limit", "1000000"]), nz(1_000_000));
     }
 
     /// P26a: o aviso da poda do histórico diz com quem, o teto, que as mais antigas somem sem volta
