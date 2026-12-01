@@ -2624,3 +2624,11 @@ Bateu com a previsão (testes 2 e 3 nas três; o 1 passou nas três, como contro
 - **Não verificado**: dois `Node` reais (o ack falso do ADR 0044 e a perda da mensagem recusada não foram medidos aqui), relay e Lab; a alcançabilidade (2001 gerações sem o receptor decifrar nada) segue inferência, com os orçamentos somando 1064.
 - **Decisão pendente do dono** (P40): aceitar e baixar a prioridade (recomendada), ligar ao `Stale`/reset (ADR e DoS) ou só um aviso na CLI.
 - **Aprendizado**: ler o ramo de erro até o evento que a aplicação vê antes de escrever "sem aviso" num registro: o `Dropped` já estava a duas chamadas de distância, e eu o tinha escrito errado no P40 da tarefa anterior.
+
+### 2026-12-01 — Sessão 53 (8ª tarefa): P40 aceito como limite, sem código
+
+Pergunta ao dono com as 3 opções (A aceitar, B ligar ao `Stale`/reset, C aviso na CLI); **decisão: A, aceitar e baixar a prioridade**. Só docs: addendum no ADR 0041 ("Atualização: distância de geração além de 2000 não dispara a recuperação"), P40 vira **Baixa** com os gatilhos para reabrir, e esta entrada. Os números vêm das tarefas 6 e 7 (PR #399, run `46556021632`; PR #407, CI `46561147195`), conferidos em `gh run view` antes de escrever.
+
+- **Por que A**: a soma dos orçamentos é 1064 contra 2000 e `the_budgets_sum_stays_below_the_forward_distance` a prende; B tocaria cripto/autenticação (§4) com vetor de DoS e C mudaria a API de `ChatEvent`, os dois por um caso improvável.
+- **Não verificado**: dois `Node` reais (o ack falso do ADR 0044 e a perda da mensagem recusada); se há rotação periódica de época que zeraria as gerações.
+- **Aprendizado**: "aceitar" também é uma decisão com artefato: o ADR ganha a decisão, a alternativa descartada e os gatilhos para reabrir, e o teste que prende o argumento (a soma dos orçamentos) é o que faz o "improvável" ser verificável e não opinião.

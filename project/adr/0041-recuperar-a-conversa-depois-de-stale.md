@@ -81,6 +81,15 @@ No `Stale`, o **lado atrasado** (o que recebeu a época futura) abandona a conve
 - **Não medido**: relay real (ordem e `limit` do REQ), irmãos (cada device tem a própria cadeia de gerações), backlog com mais de uma rotação de chave.
 - **Aprendizado**: antes de medir um limite, ler quem o impõe do outro lado (aqui, o remetente). A janela de 8 já existia no código e no comentário.
 
+## Atualização: distância de geração além de 2000 não dispara a recuperação (P40, 2026-12-01)
+
+O `Stale` só nasce quando o buffer de época futura estoura (`hold_future`). Há **outro** jeito de a conversa ficar divergida: o remetente gasta mais de `MAX_FORWARD_DISTANCE` = 2000 gerações MLS sem o receptor decifrar nada. Medido: no `crypto`, 2000 puladas passam e 2001 são recusadas com `Error::Mls("Generation is too far in the future ...")` (PR #399, run `46556021632`); no `Chat`, a recusa vira **um `ChatEvent::Dropped` por mensagem**, sem `Stale`, sem `Hello` de reset, e a conversa continua em `conversations` (PR #407, CI `46561147195`). O receptor só sai do impasse se chegar uma mensagem antiga (de gap pequeno); as mais altas que o remetente continua produzindo seguem caindo.
+
+- **Decisão (dono, 2026-12-01): aceitar, sem código.** O caso é improvável: a soma dos orçamentos de reenvio é 1064 (direto 500 + depósito 500 + varredura 8 x 8) contra 2000, e um teste a prende (`the_budgets_sum_stays_below_the_forward_distance`, P19 a e P21 b).
+- **Alternativas não adotadas**: (B) ligar o erro ao `Stale`/reset deste ADR: toca autenticação/cripto (§4), e o gatilho passaria a ser qualquer mensagem de um peer da conversa, com o mesmo vetor de DoS que o `STALE_RECOVERY_WINDOW` já limita; (C) evento próprio e aviso na CLI: muda a API de `ChatEvent` por um caso que os orçamentos já evitam. Os 3 testes do P40 fixam o estado atual; uma correção inverte o 2 e o 3.
+- **Reabrir se**: (1) o P33 (rede real) ou um relato mostrar `Dropped` com "too far in the future"; (2) alguma mudança aumentar os orçamentos ou criar gatilho novo de reenvio e o teste da soma falhar; (3) o `Delivered` falso do ADR 0044 for medido com dois `Node` reais e mostrar perda de mensagem ligada a este caso.
+- **Não medido**: a perda da mensagem recusada com dois `Node` reais (o ack de transporte sai antes de o chat processar, ADR 0044) e se há rotação periódica de época que zeraria as gerações.
+
 ## Não verificado
 
 Nada foi rodado. O comportamento do `disconnect_peer_id` (fecha todas as conexões? emite `PeerDisconnected` em ambos os lados?), o caminho da caixa postal e o caso do device pareado ficam para a etapa de testes.
