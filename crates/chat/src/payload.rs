@@ -82,7 +82,6 @@ pub(crate) enum Payload {
     Revocation(Box<DeviceRevocation>),
     /// Prova de frescor da identidade (P30, 4c): a autoridade declara o resumo dos tombstones e a validade.
     /// Em `Box` pelo mesmo motivo do tombstone (carrega a cadeia da autoridade).
-    #[allow(dead_code)] // ESQUELETO (P30 4c): o decode que a constrói vem depois dos testes.
     Freshness(Box<Freshness>),
 }
 
@@ -147,8 +146,11 @@ impl Payload {
                 out.extend_from_slice(&revocation.to_bytes());
                 out
             }
-            // ESQUELETO (P30 4c): só a tag; a implementação vem depois dos testes.
-            Self::Freshness(_) => vec![TAG_FRESHNESS],
+            Self::Freshness(proof) => {
+                let mut out = vec![TAG_FRESHNESS];
+                out.extend_from_slice(&proof.to_bytes());
+                out
+            }
         }
     }
 
@@ -157,6 +159,10 @@ impl Payload {
             // Forma canônica e teto de 2048 bytes já são do `from_bytes`; o erro vira `Malformed` sem detalhe.
             Some(&TAG_REVOCATION) => DeviceRevocation::from_bytes(&bytes[1..])
                 .map(|revocation| Self::Revocation(Box::new(revocation)))
+                .map_err(|_| Error::Malformed),
+            // Forma canônica e teto de 1024 bytes também são do `from_bytes`.
+            Some(&TAG_FRESHNESS) => Freshness::from_bytes(&bytes[1..])
+                .map(|proof| Self::Freshness(Box::new(proof)))
                 .map_err(|_| Error::Malformed),
             Some(&TAG_RELAY_LIST) => Self::decode_relay_list(&bytes[1..]),
             Some(&TAG_SENT) => Self::decode_sent(&bytes[1..]),
