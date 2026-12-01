@@ -75,7 +75,7 @@ impl Envelope {
             // Tag 4 (formato do PR 3a, só lido por quem recebe de um build anterior): `tem token u8 (0 ou
             // 1) | [token; 16] | certificado (o resto)`.
             Self::Hello(token, Some(certificate), None) => {
-                let mut out = vec![4, u8::from(token.is_some())];
+                let mut out   =   vec![4, u8::from(token.is_some())];
                 out.extend(token.iter().flatten());
                 out.extend_from_slice(certificate);
                 return out;
