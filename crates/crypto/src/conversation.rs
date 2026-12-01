@@ -452,7 +452,7 @@ fn map_process_error<S: std::error::Error>(e: openmls::prelude::ProcessMessageEr
 /// (P30 3d-ii-a, ADR 0028; P31 q).
 #[cfg(test)]
 mod tests {
-    use kin_identity::{DeviceKey, StandaloneIdentity};
+    use kin_identity::{DeviceKey, IdentityProvider, StandaloneIdentity};
     use openmls::credentials::NewSignerBundle;
     use openmls::prelude::LeafNodeParameters;
 
@@ -695,5 +695,48 @@ mod tests {
             conv_bia.decrypt(&commit),
             Ok(Decrypted::EpochChanged)
         ));
+    }
+
+    // ---- o `own` de `verify_continuity` (P30 (bc), auditoria S1 da 3e-ii-a) ----
+    //
+    // Uma rotação legítima (mesma credencial v3) de uma identidade que o receptor já viu em v4 é `Downgrade`
+    // (ADR 0031). O `own` que `verify_continuity` passa a `verify` tem de ser a identidade do RECEPTOR: se
+    // fosse a do remetente, a "identidade própria nunca é downgrade" a isentaria e a rotação passaria.
+
+    /// Proposta `Update` legítima de Bia, cuja identidade Ana já viu em v4: recusada como `Downgrade`.
+    #[test]
+    fn a_legitimate_update_proposal_of_a_latched_identity_is_refused_as_a_downgrade() {
+        let mut p = pair_full();
+        p.ana
+            .0
+            .provider
+            .mark_authority_regime(&p.bia_id.id())
+            .unwrap();
+
+        let proposal = p.conv_bia.propose_rotation().unwrap();
+
+        assert!(matches!(
+            p.conv_ana.decrypt(&proposal),
+            Err(Error::Downgrade)
+        ));
+    }
+
+    /// Commit legítimo de Ana (o `UpdatePath` da rotação), cuja identidade Bia já viu em v4: `Downgrade`,
+    /// e a época de Bia não anda.
+    #[test]
+    fn a_legitimate_commit_of_a_latched_identity_is_refused_as_a_downgrade() {
+        let mut p = pair_full();
+        p.conv_bia
+            .device
+            .0
+            .provider
+            .mark_authority_regime(p.ana.identity())
+            .unwrap();
+        let epoch = p.conv_bia.epoch();
+
+        let commit = p.conv_ana.rotate_keys().unwrap();
+
+        assert!(matches!(p.conv_bia.decrypt(&commit), Err(Error::Downgrade)));
+        assert_eq!(p.conv_bia.epoch(), epoch);
     }
 }
