@@ -30,8 +30,10 @@ impl<'a> Own<'a> {
 }
 
 /// Trinco por identidade (P30 3e-ii-a, ADR 0031): este certificado é um **v3** (da mestra) de uma
-/// identidade que já foi aceita em regime v4? A identidade **própria** fica de fora: um device em modo
-/// mestra emite v3 de propósito e convive com irmãos v4 até a migração. Erro de leitura é erro.
+/// identidade que já foi aceita em regime v4? Um certificado v4 nunca é. Para a identidade **própria** não
+/// há tabela: vale o regime **deste device** (P30 bb, ADR 0031 I1). Um device v3 (modo Master) convive com os
+/// próprios irmãos; um device **v4** recusa um v3 da própria identidade, que só prova quem tem a mestra.
+/// Erro de leitura é erro.
 ///
 /// **Pré-condição:** o certificado já passou por `DeviceCertificate::verify`.
 pub(crate) fn is_downgrade(
@@ -39,9 +41,11 @@ pub(crate) fn is_downgrade(
     own: &Own,
     provider: &Provider,
 ) -> Result<bool, Error> {
-    let _ = own.authority; // esqueleto: a regra nova entra no commit seguinte
-    if cert.identity() == own.identity || matches!(cert.issuer, Issuer::Authority(_)) {
+    if matches!(cert.issuer, Issuer::Authority(_)) {
         return Ok(false);
+    }
+    if cert.identity() == own.identity {
+        return Ok(own.authority);
     }
     provider.is_authority_regime(cert.identity())
 }
@@ -68,7 +72,7 @@ impl Expected<'_> {
 /// A credencial carrega um `DeviceCertificate`. Aceitamos se (1) a assinatura do certificado vale,
 /// (2) o certificado cobre exatamente a chave de assinatura MLS do membro (`signature_key`) e
 /// (3) o device do certificado não tem tombstone em `provider`, (4) não é um v3 de identidade já em
-/// regime v4 ([`is_downgrade`], `own` é a identidade deste device) e (5) identidade e Peer ID são os
+/// regime v4 ([`is_downgrade`], `own` é a identidade e o regime deste device) e (5) identidade e Peer ID são os
 /// esperados, nos campos que o chamador informou.
 pub(crate) fn verify(
     credential: &Credential,
