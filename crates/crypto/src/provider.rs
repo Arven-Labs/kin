@@ -188,10 +188,18 @@ impl Provider {
     /// se já havia uma igual ou melhor (idempotente; **sem sinal** de que a prova foi ignorada, o que a 4d/4e
     /// precisam expor). Prova vencida é recusada ao gravar, mas a já gravada **não** é apagada ao vencer.
     ///
-    /// A leitura da guardada e a gravação são **uma transação com o lock de escrita já tomado** (P41 b): dois
-    /// processos no mesmo arquivo não deixam a pior sobrescrever a melhor; se o lock não vem, é `Error::Storage`
-    /// (`SQLITE_BUSY`), nunca `Ok(false)`. Uma linha guardada que **não decodifica** (P41 c) é substituída pela
-    /// nova; um erro ao ler o banco continua erro.
+    /// **Dois caminhos** (P41 b). *Rápido, sem lock:* lê o rank guardado sem transação e, se a guardada é
+    /// legível e igual ou melhor, devolve `Ok(false)` direto. É seguro porque, por esta função, o rank guardado
+    /// só cresce: "pior ou igual" visto sem lock continua verdadeiro, e repetir uma prova (reenvio ao
+    /// conectar, replay de um contato) não toma o lock de escrita. *Com lock, só para gravar* (rank melhor,
+    /// sem linha, ou linha ilegível): `BEGIN IMMEDIATE`, **relê** dentro da transação, decide de novo e grava
+    /// na mesma transação; assim outro processo no mesmo arquivo não deixa a pior sobrescrever a melhor.
+    /// Uma linha guardada que **não decodifica** (P41 c) é substituída pela nova (nunca é "pior ou igual"); um
+    /// erro ao ler o banco, em qualquer dos caminhos, continua erro.
+    ///
+    /// **Custo:** o caminho de gravação pode esperar até 5 s pelo lock de outro processo (o `busy_timeout`
+    /// padrão do rusqlite 0.37, `inner_connection.rs`; o `open_db` não o muda) e depois vira `Error::Storage`
+    /// (`SQLITE_BUSY`): falha fechada, nunca um `Ok(false)` por não ter conseguido gravar.
     pub(crate) fn store_freshness(&self, proof: &Freshness, now: u64) -> Result<bool, Error> {
         if now == 0 {
             return Err(kin_identity::Error::InvalidFreshness.into());
@@ -202,21 +210,23 @@ impl Provider {
         }
         let identity = proof.identity();
         let rank = (proof.issuer.created_at, proof.issued_at);
-        // Ler e gravar numa transação que pega o lock de escrita **antes** da leitura (`BEGIN IMMEDIATE`): outro
-        // processo no mesmo arquivo (nada o impede; WAL) não grava entre a nossa leitura e a nossa escrita. Se o
-        // lock não vem dentro do `busy_timeout` da conexão (5 s, o padrão do rusqlite 0.37), é `SQLITE_BUSY`, que
-        // sai como `Error::Storage`: falha fechada, nunca "não substituiu" em silêncio. O descarte da transação
-        // (`Drop`) desfaz tudo em qualquer retorno antecipado.
+        // Caminho rápido, sem lock: a guardada, se legível, é igual ou melhor.
+        if kept_is_at_least(&self.conn, identity, rank)? {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        self.at_seam(Seam::AfterFastRead);
+        // Caminho de gravação: o lock de escrita **antes** de reler (`BEGIN IMMEDIATE`), porque outro processo
+        // pode ter gravado uma melhor depois da leitura rápida. Não encontrei nada que impeça dois processos no
+        // mesmo `mls.sqlite`. Se o lock não vem dentro do `busy_timeout` da conexão, é `SQLITE_BUSY`, que sai
+        // como `Error::Storage`. O descarte da transação (`Drop`) desfaz tudo em qualquer retorno antecipado.
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
             .map_err(Error::storage)?;
         // Uma linha que não **decodifica** (corrompida, ou um `KFR` futuro que este binário não lê) não prende a
         // identidade: a prova nova já passou por `verify_at`, então substitui a ilegível. Um erro ao **ler** o
-        // banco continua erro (`?` abaixo): gravar por cima de uma linha que não se conseguiu olhar reabriria o
+        // banco continua erro (`?`): gravar por cima de uma linha que não se conseguiu olhar reabriria o
         // fail-open. A leitura pública (`freshness`) segue falhando fechada na mesma linha.
-        if let Some(bytes) = freshness_blob(&tx, identity)?
-            && let Ok(kept) = Freshness::from_bytes(&bytes)
-            && rank <= (kept.issuer.created_at, kept.issued_at)
-        {
+        if kept_is_at_least(&tx, identity, rank)? {
             return Ok(false);
         }
         #[cfg(test)]
@@ -408,6 +418,18 @@ fn freshness_blob(conn: &Connection, identity: &IdentityId) -> Result<Option<Vec
     )
     .optional()
     .map_err(Error::storage)
+}
+
+/// Há, para `identity`, uma prova guardada **legível** de rank igual ou melhor que `rank`? Sem linha ou com
+/// linha que não decodifica é `false` (quem chama precisa gravar); erro ao ler o banco é erro.
+fn kept_is_at_least(
+    conn: &Connection,
+    identity: &IdentityId,
+    rank: (u64, u64),
+) -> Result<bool, Error> {
+    Ok(freshness_blob(conn, identity)?
+        .and_then(|bytes| Freshness::from_bytes(&bytes).ok())
+        .is_some_and(|kept| rank <= (kept.issuer.created_at, kept.issued_at)))
 }
 
 /// A chave de um tombstone: `(identidade, assinatura, rede, nostr)`. A identidade entra sempre: sem ela,
