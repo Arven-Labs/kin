@@ -59,7 +59,8 @@ pub fn decide(is_primary: bool, last_issued: Option<u64>, now: u64) -> Decision 
     if now == 0 {
         return Decision::ClockFailed;
     }
-    let issued_at = last_issued.map_or(now, |last| now.max(last.saturating_add(1)));
+    let _ = last_issued;
+    let issued_at = now;
     Decision::Emit { issued_at }
 }
 
