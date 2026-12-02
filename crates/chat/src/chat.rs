@@ -400,9 +400,13 @@ pub struct FreshnessReport {
     /// Quantos este device tem (por tripla de chaves).
     pub local_count: u32,
     /// O resumo da prova é igual ao dos tombstones daqui. `false` não diz a direção: tanto faltar um
-    /// tombstone aqui quanto ter recebido um **depois** da emissão da prova (tipicamente 24 h, até a
-    /// validade da prova, `MAX_TTL_SECS`, se o primário não reemite) dão `false`. O que as contagens
-    /// permitem afirmar vem de [`FreshnessReport::divergence`].
+    /// tombstone aqui quanto ter recebido um **depois** da emissão da prova, e esta segunda situação dura
+    /// enquanto o primário não reemitir e esta prova não for substituída: a prova vencida continua guardada
+    /// (`expired`), então com o primário parado `matches` pode ficar `false` para sempre. O kin do primário
+    /// reemite a cada 24 h (`REISSUE_SECS`, em `crates/cli`) com ele aberto, e logo depois de um `/revoke`;
+    /// a validade é de até 7 dias (`MAX_TTL_SECS`). Não há repasse (só o device que emitiu envia), então um
+    /// receptor offline pode passar de 24 h sem a prova nova. O que as contagens permitem afirmar vem de
+    /// [`FreshnessReport::divergence`].
     pub matches: bool,
 }
 
@@ -415,11 +419,14 @@ pub enum Divergence {
     /// **Certo:** falta ao menos um tombstone aqui. Vale quando o resumo difere e a prova conta tantos
     /// tombstones quanto eu, ou mais. O resumo deduplica por tripla de chaves, então com a mesma
     /// cardinalidade e conjuntos diferentes cada lado tem algo que o outro não tem; com a prova contando
-    /// mais, ela tem algo que eu não tenho.
+    /// mais, ela tem algo que eu não tenho. Assume que `count` e `digest` da prova são do mesmo conjunto
+    /// assinado pela autoridade: `Freshness::verify` confere a assinatura, não essa consistência (o ADR 0048
+    /// já confia na autoridade).
     LocalBehind,
     /// A prova conta **menos** tombstones do que tenho. É ambíguo: pode ser só a prova velha (recebi um
-    /// tombstone depois da emissão dela), mas **não exclui** que eu também esteja atrasado (prova {X} e
-    /// local {A, B}: falta X aqui). Quem avisar não pode tratar isto como "só a prova está velha".
+    /// tombstone depois da emissão dela) ou um tombstone ter chegado a este device antes de o primário o
+    /// conhecer, mas **não exclui** que eu também esteja atrasado (prova {X} e local {A, B}: falta X aqui).
+    /// Quem avisar não pode tratar isto como "só a prova está velha".
     LocalAhead,
 }
 
@@ -11365,8 +11372,22 @@ mod tests {
                 let report = FreshnessReport::of(&proof, &pick(local), PROOF_AT);
                 let counts = (report.proof_count, report.local_count);
                 let got = report.divergence();
-                (got != *want || counts != (in_proof.len() as u32, local.len() as u32))
-                    .then(|| format!("{name}: {got:?} (queria {want:?}), contagens {counts:?}"))
+                // A propriedade que o enum afirma, conferida nos dados do caso: `LocalBehind` só quando a
+                // prova tem algo que o local não tem; `LocalAhead` só quando ela conta menos que o local.
+                let property_holds = match want {
+                    Divergence::InSync => true,
+                    Divergence::LocalBehind => !in_proof.iter().all(|i| local.contains(i)),
+                    Divergence::LocalAhead => report.proof_count < report.local_count,
+                };
+                (got != *want
+                    || counts != (in_proof.len() as u32, local.len() as u32)
+                    || !property_holds)
+                    .then(|| {
+                        format!(
+                            "{name}: {got:?} (queria {want:?}), contagens {counts:?}, \
+                             propriedade {property_holds}"
+                        )
+                    })
             })
             .collect();
 
@@ -11675,6 +11696,7 @@ mod tests {
 
         bia.untrust(&carol.id()).unwrap();
 
+        assert!(!bia.is_trusted(&carol.id()), "o `untrust` de fato rodou");
         assert!(bia.is_revoked(&certificate).unwrap());
     }
 
