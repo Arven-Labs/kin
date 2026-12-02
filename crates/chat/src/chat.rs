@@ -345,6 +345,16 @@ const REVOCATION_WINDOW: Duration = Duration::from_secs(60);
 /// **escolhido, não medido**: a emissão é de 1 por dia por identidade.
 const FRESHNESS_PER_WINDOW: u32 = 4;
 
+/// O que `Chat::broadcast_freshness` fez com a prova (P30, 4d).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreshnessBroadcast {
+    /// O store a aceitou como a prova guardada e ela foi enviada aos destinos conectados.
+    Sent,
+    /// O store já guarda uma prova igual ou melhor (mesmo `issued_at`, `issued_at` menor ou autoridade mais
+    /// velha): nada foi gravado nem enviado.
+    NotKept,
+}
+
 /// O que o store diz da prova de frescor de uma identidade (P30, 4c): a validade e se o resumo dela bate
 /// com os tombstones que **este** device tem. A aplicação decide o que fazer (o aviso é da 4e).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -692,6 +702,10 @@ pub struct Chat {
     /// Peers cujo reenvio da prova já foi avaliado **nesta conexão** (mesmo sem prova a enviar). Zera ao
     /// desconectar. Separado de `revocations_checked`, que o `announce_revocations` insere antes.
     freshness_checked: std::collections::HashSet<PeerId>,
+    /// Só nos testes: cada envio cifrado (`transmit`) com o destino e os bytes do envelope, para o teste
+    /// conferir QUEM recebeu e O QUE, e não só quantos envios saíram.
+    #[cfg(test)]
+    transmitted: Vec<(PeerId, Vec<u8>)>,
     /// Irmãos cujo re-anúncio caiu dentro do intervalo mínimo; saem no próximo evento depois do prazo.
     sibling_pending: std::collections::HashSet<PeerId>,
     /// Intervalo mínimo entre re-anúncios ao mesmo irmão (campo, para o teste não esperar 5 s).
@@ -948,6 +962,8 @@ impl Chat {
             emitted_freshness: None,
             freshness_sent: HashMap::new(),
             freshness_checked: Default::default(),
+            #[cfg(test)]
+            transmitted: Vec::new(),
             sibling_pending: Default::default(),
             sibling_announce_gap: SIBLING_ANNOUNCE_MIN,
             retry: HashMap::new(),
@@ -3805,18 +3821,19 @@ impl Chat {
     /// provas da janela dele. Diferente do tombstone, não há "reenvio explícito" por aqui: a mesma prova só
     /// volta a sair pelo reenvio ao conectar. O chamador não recebe sinal de que nada saiu (P41 a, o mesmo
     /// silêncio de `on_freshness`).
-    pub fn broadcast_freshness(&mut self, proof: &Freshness) -> Result<(), Error> {
+    pub fn broadcast_freshness(&mut self, proof: &Freshness) -> Result<FreshnessBroadcast, Error> {
         if !self.is_trusted(proof.identity()) {
             return Err(Error::UnauthorizedFreshness);
         }
         if !self.device.store_freshness(proof, now_secs())? {
-            return Ok(());
+            // Esqueleto da 4d-ajustes (commit só de testes): ainda não distingue `NotKept`.
+            return Ok(FreshnessBroadcast::Sent);
         }
         self.emitted_freshness = Some(proof.clone());
         for target in self.revocation_targets(proof.identity(), None) {
             self.send_freshness(target, proof);
         }
-        Ok(())
+        Ok(FreshnessBroadcast::Sent)
     }
 
     /// Os tombstones gravados da **minha** identidade (os que o resumo da prova de frescor cobre): a CLI os
@@ -3834,6 +3851,12 @@ impl Chat {
     /// (`FRESHNESS_PER_WINDOW`) não zera ao reconectar. Não reenvia prova recebida de outro device (sem
     /// repasse). Fora da outbox e sem ack: uma entrega perdida só se repete na próxima conexão.
     fn announce_freshness(&mut self, peer: PeerId) {
+        self.announce_freshness_at(peer, now_secs());
+    }
+
+    /// `announce_freshness` com o relógio `now` dado (o teste fixa o relógio). Esqueleto da 4d-ajustes
+    /// (commit só de testes): ainda ignora `now`.
+    fn announce_freshness_at(&mut self, peer: PeerId, _now: u64) {
         if !self.connected.contains(&peer) {
             return;
         }
@@ -4245,6 +4268,8 @@ impl Chat {
 
     fn transmit(&mut self, peer: PeerId, envelope: &Envelope) -> SendId {
         let id = self.node.send(peer, envelope.encode());
+        #[cfg(test)]
+        self.transmitted.push((peer, envelope.encode()));
         self.pending.insert(id, None);
         if matches!(
             envelope,
@@ -12171,12 +12196,51 @@ mod tests {
         proof
     }
 
+    /// Os destinos dos envios cifrados que a Bia fez depois da marca `from` (um índice de `bia.transmitted`),
+    /// em ordem: confere QUEM recebeu, não só quantos envios saíram (dois ao irmão e zero ao Dan também somam 3).
+    fn recipients_since(bia: &Chat, from: usize) -> Vec<PeerId> {
+        let mut peers: Vec<PeerId> = bia.transmitted[from..].iter().map(|(to, _)| *to).collect();
+        peers.sort();
+        peers
+    }
+
+    fn sorted(mut peers: Vec<PeerId>) -> Vec<PeerId> {
+        peers.sort();
+        peers
+    }
+
+    /// O `issued_at` das provas de frescor que a Bia cifrou para `peer` depois da marca `from`, lidas pelo
+    /// device cru dele (`raw`): confere QUAL prova saiu. Ignora o que não é prova.
+    fn proofs_sent_to(bia: &Chat, from: usize, peer: PeerId, raw: &mut Conversation) -> Vec<u64> {
+        bia.transmitted[from..]
+            .iter()
+            .filter(|(to, _)| *to == peer)
+            .filter_map(|(_, bytes)| {
+                let Ok(Envelope::Mls(wire)) = Envelope::decode(bytes) else {
+                    return None;
+                };
+                let Ok(Decrypted::Message { plaintext, .. }) = raw.decrypt(&wire) else {
+                    return None;
+                };
+                match Payload::decode(&plaintext) {
+                    Ok(Payload::Freshness(proof)) => Some(proof.issued_at),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     /// `broadcast_freshness`: grava e envia a todos os destinos (irmão e contatos aceitos conectados, como no
-    /// tombstone); o relatório da Bia devolve a prova emitida.
+    /// tombstone), uma vez a cada um; o relatório da Bia devolve a prova emitida.
     #[tokio::test]
     async fn broadcasting_a_freshness_proof_stores_it_and_sends_it_to_every_target() {
         let Fanout {
-            mut bia, bia_key, ..
+            mut bia,
+            bia_key,
+            sibling: (sibling, _),
+            ana: (ana_peer, _),
+            dan: (dan_peer, _),
+            ..
         } = fanout();
         let authority = authority_for(&bia_key);
         let own = [
@@ -12187,10 +12251,11 @@ mod tests {
             bia.device.store_revocation(revocation).unwrap();
         }
         let proof = fresh_proof(&authority, 17, &own);
-        let before = sent(&bia);
+        let mark = bia.transmitted.len();
 
-        bia.broadcast_freshness(&proof).unwrap();
+        let result = bia.broadcast_freshness(&proof).unwrap();
 
+        assert_eq!(result, FreshnessBroadcast::Sent);
         let report = bia.freshness_of(&bia_key.id()).unwrap().unwrap();
         assert_eq!(
             report,
@@ -12203,7 +12268,11 @@ mod tests {
                 matches: true,
             }
         );
-        assert_eq!(sent(&bia), before + 3, "irmão, Ana e Dan");
+        assert_eq!(
+            recipients_since(&bia, mark),
+            sorted(vec![sibling, ana_peer, dan_peer]),
+            "irmão, Ana e Dan, um envio a cada"
+        );
     }
 
     /// Só se envia o que o store aceitou como a prova guardada: a mesma de novo e uma mais velha (rank menor)
@@ -12216,14 +12285,25 @@ mod tests {
         let authority = authority_for(&bia_key);
         let kept = fresh_proof(&authority, 17, &[]);
         let before = sent(&bia);
-        bia.broadcast_freshness(&kept).unwrap();
+        assert_eq!(
+            bia.broadcast_freshness(&kept).unwrap(),
+            FreshnessBroadcast::Sent
+        );
         assert_eq!(sent(&bia), before + 3, "a primeira sai");
 
-        bia.broadcast_freshness(&kept).unwrap();
+        assert_eq!(
+            bia.broadcast_freshness(&kept).unwrap(),
+            FreshnessBroadcast::NotKept,
+            "a mesma de novo"
+        );
         assert_eq!(sent(&bia), before + 3, "a mesma de novo: o store já a tem");
 
         let older = fresh_proof(&authority, 5, &[]);
-        bia.broadcast_freshness(&older).unwrap();
+        assert_eq!(
+            bia.broadcast_freshness(&older).unwrap(),
+            FreshnessBroadcast::NotKept,
+            "mais velha"
+        );
         assert_eq!(sent(&bia), before + 3, "mais velha que a guardada");
         assert_eq!(
             bia.freshness_of(&bia_key.id()).unwrap().unwrap().issued_at,
@@ -12231,7 +12311,10 @@ mod tests {
         );
 
         let newer = fresh_proof(&authority, 29, &[]);
-        bia.broadcast_freshness(&newer).unwrap();
+        assert_eq!(
+            bia.broadcast_freshness(&newer).unwrap(),
+            FreshnessBroadcast::Sent
+        );
         assert_eq!(sent(&bia), before + 6, "a mais nova sai");
         assert_eq!(
             bia.freshness_of(&bia_key.id()).unwrap().unwrap().issued_at,
@@ -12239,12 +12322,16 @@ mod tests {
         );
     }
 
-    /// `broadcast_freshness` de identidade que não aceito: recusa com a variante certa, não grava e não
-    /// envia. Começa por uma prova válida da própria Bia, para o efeito existir.
+    /// `broadcast_freshness` só emite a prova da PRÓPRIA identidade (fecha o repasse por construção): a de um
+    /// contato aceito (a Ana) e a de um estranho são recusadas com a variante certa, sem gravar nem enviar.
+    /// Começa por uma prova válida da própria Bia, para o efeito existir.
     #[tokio::test]
-    async fn broadcasting_a_proof_of_an_unaccepted_identity_is_refused_and_sends_nothing() {
+    async fn broadcasting_a_proof_of_another_identity_is_refused_even_if_accepted() {
         let Fanout {
-            mut bia, bia_key, ..
+            mut bia,
+            bia_key,
+            ana_key,
+            ..
         } = fanout();
         let first = sent(&bia);
         bia.broadcast_freshness(&fresh_proof(&authority_for(&bia_key), 3, &[]))
@@ -12253,13 +12340,20 @@ mod tests {
         assert_eq!(sent(&bia), first + 3, "a prova válida sai: o efeito existe");
         let before = sent(&bia);
         let stranger = StandaloneIdentity::generate();
-        let foreign = fresh_proof(&authority_for(&stranger), 40, &[]);
 
-        let err = bia.broadcast_freshness(&foreign).unwrap_err();
+        for other in [&ana_key, &stranger] {
+            let foreign = fresh_proof(&authority_for(other), 40, &[]);
 
-        assert!(matches!(err, Error::UnauthorizedFreshness), "{err:?}");
-        assert!(bia.freshness_of(&stranger.id()).unwrap().is_none());
-        assert_eq!(sent(&bia), before);
+            let err = bia.broadcast_freshness(&foreign).unwrap_err();
+
+            let who = other.id().to_base58();
+            assert!(
+                matches!(err, Error::UnauthorizedFreshness),
+                "{who}: {err:?}"
+            );
+            assert!(bia.freshness_of(&other.id()).unwrap().is_none(), "{who}");
+            assert_eq!(sent(&bia), before, "{who}");
+        }
     }
 
     /// Assinatura adulterada (mesmo de identidade aceita): o store recusa com o erro de prova inválida, e
@@ -12391,6 +12485,106 @@ mod tests {
         bia.announce_freshness(ana_peer);
         bia.announce_revocations(ana_peer);
         assert_eq!(sent(&bia), before + 4, "prova e depois tombstone");
+    }
+
+    /// Prova vencida não é reenviada (o receptor a recusaria depois de gastar uma das 4 vagas): com o relógio em
+    /// `not_after` (já vencida, `now >= not_after`) e depois dele nada sai; um segundo antes, sai. Confere
+    /// POR PEER quem recebeu.
+    #[tokio::test]
+    async fn an_expired_proof_is_not_resent_on_connect() {
+        let Fanout {
+            mut bia,
+            bia_key,
+            sibling: (sibling, _),
+            ana: (ana_peer, _),
+            dan: (dan_peer, _),
+            ..
+        } = fanout();
+        let proof = emit_with_nobody_connected(&mut bia, &bia_key, 17);
+        let mark = bia.transmitted.len();
+
+        bia.announce_freshness_at(ana_peer, proof.not_after);
+        bia.announce_freshness_at(dan_peer, proof.not_after + 1_000);
+        assert!(
+            recipients_since(&bia, mark).is_empty(),
+            "vencida em `not_after` e depois dele: nada sai"
+        );
+
+        bia.announce_freshness_at(sibling, proof.not_after - 1);
+        assert_eq!(
+            recipients_since(&bia, mark),
+            [sibling],
+            "um segundo antes de vencer: sai"
+        );
+    }
+
+    /// O `broadcast_freshness` marca os destinos que receberam: reconectar dentro do intervalo não gasta mais
+    /// uma das 4 vagas do receptor com a mesma prova. Confere POR PEER: nenhum dos três reenvia, e a Carol (que
+    /// não estava conectada no broadcast) é o controle de que o reenvio funciona neste estado.
+    #[tokio::test]
+    async fn a_target_of_the_broadcast_does_not_get_the_proof_again_when_it_reconnects() {
+        let Fanout {
+            mut bia,
+            bia_key,
+            sibling: (sibling, _),
+            ana: (ana_peer, _),
+            dan: (dan_peer, _),
+            carol: (carol, _),
+            ..
+        } = fanout();
+        let proof = fresh_proof(&authority_for(&bia_key), 17, &[]);
+        let mark = bia.transmitted.len();
+        bia.broadcast_freshness(&proof).unwrap();
+        assert_eq!(
+            recipients_since(&bia, mark),
+            sorted(vec![sibling, ana_peer, dan_peer]),
+            "controle: o broadcast chegou aos três"
+        );
+
+        let mark = bia.transmitted.len();
+        for peer in [sibling, ana_peer, dan_peer] {
+            bia.handle(NodeEvent::PeerDisconnected(peer));
+            bia.connected.insert(peer);
+            bia.announce_freshness(peer);
+        }
+        assert!(
+            recipients_since(&bia, mark).is_empty(),
+            "reconectaram dentro do intervalo: nenhum recebe de novo"
+        );
+
+        bia.connected.insert(carol);
+        bia.announce_freshness(carol);
+        assert_eq!(
+            recipients_since(&bia, mark),
+            [carol],
+            "controle: a Carol recebe"
+        );
+    }
+
+    /// Uma prova mais velha mandada depois da nova é `NotKept` e NÃO substitui a emitida: o reenvio ao conectar
+    /// manda a NOVA (prende que `emitted_freshness` só muda depois de o store aceitar). Lê a prova que saiu pelo
+    /// device cru do peer.
+    #[tokio::test]
+    async fn an_older_proof_after_the_new_one_does_not_replace_the_one_that_is_resent() {
+        let Fanout {
+            mut bia,
+            bia_key,
+            ana: (ana_peer, mut ana_raw),
+            ..
+        } = fanout();
+        let newer = emit_with_nobody_connected(&mut bia, &bia_key, 30);
+        let older = fresh_proof(&authority_for(&bia_key), 5, &[]);
+        assert!(older.issued_at < newer.issued_at);
+
+        let result = bia.broadcast_freshness(&older).unwrap();
+
+        assert_eq!(result, FreshnessBroadcast::NotKept);
+        let mark = bia.transmitted.len();
+        bia.announce_freshness(ana_peer);
+        assert_eq!(
+            proofs_sent_to(&bia, mark, ana_peer, &mut ana_raw),
+            [newer.issued_at]
+        );
     }
 
     /// Sem repasse (decisão do dono, 2026-12-01): uma prova que este device **recebeu** e gravou não é

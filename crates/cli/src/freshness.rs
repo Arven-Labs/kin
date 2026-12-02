@@ -18,6 +18,26 @@ pub const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Validade de cada prova: o teto do formato (7 dias).
 pub const TTL_SECS: u64 = kin_identity::MAX_TTL_SECS;
 
+// Esqueleto da 4d-ajustes (commit só de testes): os itens abaixo ainda não são usados.
+
+/// Depois de quanto tempo, pelo relógio de parede, a prova emitida está "devida" para reemissão.
+#[allow(dead_code)]
+pub const REISSUE_SECS: u64 = 24 * 60 * 60;
+
+/// De quanto em quanto tempo o laço do `main` confere se a reemissão está devida.
+#[allow(dead_code)]
+pub const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// Resposta de `/freshness` fora do primário.
+#[allow(dead_code)]
+pub const NOT_PRIMARY: &str = "(só o primário emite a prova de frescor: rode a CLI no diretório com authority.key; este device não tem a chave de autoridade)";
+
+/// Esqueleto: nunca devida.
+#[allow(dead_code)]
+pub fn due(_last_issued: Option<u64>, _now: u64) -> bool {
+    false
+}
+
 /// O que fazer num evento de emissão (o relógio do timer ou o `/freshness`).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -50,6 +70,17 @@ pub struct Emitter {
 }
 
 impl Emitter {
+    /// Esqueleto: nunca emite.
+    #[allow(dead_code)]
+    pub fn emit_if_due(
+        &mut self,
+        _chat: &mut Chat,
+        _identity: &LocalIdentity,
+        _now: u64,
+    ) -> Option<String> {
+        None
+    }
+
     /// Emite uma prova agora, se `identity` for o primário, e devolve a linha para o usuário (sucesso ou
     /// motivo de não ter emitido). Serve ao timer e ao `/freshness`.
     pub fn emit(&mut self, chat: &mut Chat, identity: &LocalIdentity, now: u64) -> String {
@@ -200,9 +231,95 @@ mod tests {
     }
 
     #[test]
-    fn the_validity_is_seven_days_and_the_schedule_is_a_day() {
+    fn the_validity_is_seven_days_the_reissue_a_day_and_the_check_ten_minutes() {
         assert_eq!(TTL_SECS, 7 * 24 * 60 * 60);
-        assert_eq!(INTERVAL, Duration::from_secs(24 * 60 * 60));
+        assert_eq!(REISSUE_SECS, 24 * 60 * 60);
+        assert_eq!(CHECK_EVERY, Duration::from_secs(10 * 60));
+    }
+
+    /// A reemissão está devida sem prova emitida, ou com o relógio de parede em `último + 24 h` ou depois.
+    /// Relógio ATRÁS do último (ou em 0) não emite e não estoura (`último + 24 h` satura). Cada linha:
+    /// (último emitido, agora, devida).
+    #[test]
+    fn the_reissue_is_due_at_exactly_a_day_after_the_last_and_never_with_the_clock_behind() {
+        let cases = [
+            (None, 1_000, true),
+            (Some(1_000), 1_000, false),
+            (Some(1_000), 1_000 + 86_399, false),
+            (Some(1_000), 1_000 + 86_400, true),
+            (Some(1_000), 1_000 + 86_401, true),
+            (Some(5_000), 4_000, false),
+            (Some(1_000), 0, false),
+            (Some(u64::MAX), 10, false),
+        ];
+        let mut failed = Vec::new();
+        for (last, now, expected) in cases {
+            let got = due(last, now);
+            if got != expected {
+                failed.push(format!(
+                    "último {last:?}, agora {now}: esperava {expected}, deu {got}"
+                ));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// O laço de 10 min chama `emit_if_due`: com 1 dia menos 1 s depois da emissão não emite nada (a prova
+    /// guardada segue a primeira) e com 1 dia exato emite uma nova. As datas são do passado (a prova de
+    /// `t0` ainda vale, 7 dias) porque o `Chat` confere o futuro contra o relógio real.
+    #[tokio::test]
+    async fn the_timer_path_emits_only_once_a_day_has_passed_by_the_wall_clock() {
+        let identity = primary();
+        let mut chat = chat_of(&identity);
+        let mut emitter = Emitter::default();
+        let t0 = clock(0) - 90_000;
+        let first = emitter.emit_if_due(&mut chat, &identity, t0);
+        assert!(first.is_some(), "controle: sem prova emitida, emite");
+        let stored = |chat: &Chat| {
+            chat.freshness_of(&identity.id())
+                .unwrap()
+                .unwrap()
+                .issued_at
+        };
+        assert_eq!(stored(&chat), t0);
+
+        let early = emitter.emit_if_due(&mut chat, &identity, t0 + 86_399);
+        assert_eq!(early, None);
+        assert_eq!(stored(&chat), t0, "1 s antes de 24 h: nada novo");
+
+        let on_time = emitter.emit_if_due(&mut chat, &identity, t0 + 86_400);
+        assert!(on_time.is_some());
+        assert_eq!(stored(&chat), t0 + 86_400, "em 24 h exatos: emitiu");
+    }
+
+    /// O store já guarda uma prova de `issued_at` MAIOR (relógio que voltou, ou prova de outra emissão): a
+    /// emissão não vale. O texto diz a verdade (não emitiu, e qual `issued_at` está guardado), nada é gravado e
+    /// o `last_issued` não anda (senão a reemissão de 24 h esperaria por uma emissão que não houve).
+    #[tokio::test]
+    async fn a_proof_the_store_does_not_keep_is_reported_as_not_emitted() {
+        let identity = primary();
+        let mut chat = chat_of(&identity);
+        let ahead = clock(60);
+        let reply = Emitter::default().emit(&mut chat, &identity, ahead);
+        assert!(
+            reply.contains("emitida"),
+            "controle: a primeira emite: {reply}"
+        );
+        let mut emitter = Emitter::default();
+
+        let reply = emitter.emit(&mut chat, &identity, clock(20));
+
+        assert!(reply.starts_with("(não emiti"), "{reply}");
+        assert!(!reply.contains("emitida"), "{reply}");
+        assert!(reply.contains(&ahead.to_string()), "{reply}");
+        assert_eq!(emitter.last_issued, None);
+        assert_eq!(
+            chat.freshness_of(&identity.id())
+                .unwrap()
+                .unwrap()
+                .issued_at,
+            ahead
+        );
     }
 
     /// O resumo leva só os tombstones da PRÓPRIA identidade: o Chat também guarda um de uma identidade
@@ -238,6 +355,10 @@ mod tests {
         assert_eq!((report.proof_count, report.local_count), (2, 2));
         assert!(report.matches, "o resumo é só dos 2 tombstones próprios");
         assert!(!reply.starts_with("(não emiti"), "{reply}");
+        assert!(
+            reply.contains("aos contatos que aceitam esta identidade"),
+            "{reply}"
+        );
     }
 
     #[tokio::test]
@@ -314,8 +435,8 @@ mod tests {
         );
     }
 
-    /// `/freshness` fora do primário (Master e pareado): a mesma mensagem do `/revoke` e nada emitido. O
-    /// primário, no mesmo estado, emite (o efeito existe).
+    /// `/freshness` fora do primário (Master e pareado): mensagem própria da prova de frescor (não a de
+    /// `/devices` e `/revoke`) e nada emitido. O primário, no mesmo estado, emite (o efeito existe).
     #[tokio::test]
     async fn only_the_primary_emits_and_the_others_get_the_not_primary_reply() {
         let primary = primary();
@@ -330,7 +451,9 @@ mod tests {
             let mut chat = chat_of(&master);
             let reply = Emitter::default().emit(&mut chat, other, clock(44));
 
-            assert_eq!(reply, crate::NOT_PRIMARY);
+            assert_eq!(reply, NOT_PRIMARY);
+            assert!(reply.contains("frescor"), "{reply}");
+            assert!(!reply.contains("revoga"), "{reply}");
             assert!(chat.freshness_of(&master.id()).unwrap().is_none());
         }
     }
