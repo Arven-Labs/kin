@@ -9,7 +9,7 @@ use openmls_rust_crypto::RustCrypto;
 use openmls_sqlite_storage::{Codec, Connection, SqliteStorageProvider};
 use openmls_traits::OpenMlsProvider;
 use openmls_traits::random::OpenMlsRand as _;
-use rusqlite::{OptionalExtension as _, params};
+use rusqlite::{OptionalExtension as _, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 
 use crate::{Error, open_db};
@@ -158,6 +158,11 @@ impl Provider {
     /// àquela autoridade (auditoria da 4c, I1). Devolve `true` se a prova passou a ser a guardada e `false`
     /// se já havia uma igual ou melhor (idempotente; **sem sinal** de que a prova foi ignorada, o que a 4d/4e
     /// precisam expor). Prova vencida é recusada ao gravar, mas a já gravada **não** é apagada ao vencer.
+    ///
+    /// A leitura da guardada e a gravação são **uma transação com o lock de escrita já tomado** (P41 b): dois
+    /// processos no mesmo arquivo não deixam a pior sobrescrever a melhor; se o lock não vem, é `Error::Storage`
+    /// (`SQLITE_BUSY`), nunca `Ok(false)`. Uma linha guardada que **não decodifica** (P41 c) é substituída pela
+    /// nova; um erro ao ler o banco continua erro.
     pub(crate) fn store_freshness(&self, proof: &Freshness, now: u64) -> Result<bool, Error> {
         if now == 0 {
             return Err(kin_identity::Error::InvalidFreshness.into());
@@ -168,36 +173,38 @@ impl Provider {
         }
         let identity = proof.identity();
         let rank = (proof.issuer.created_at, proof.issued_at);
-        // Ler e gravar sem transação: a conexão é de uma thread (`Rc`), então não há corrida dentro do
-        // processo. Dois processos no mesmo arquivo não são impedidos por nada (ver o P30 no PENDING).
-        if let Some(kept) = self.freshness(identity)?
+        // Ler e gravar numa transação que pega o lock de escrita **antes** da leitura (`BEGIN IMMEDIATE`): outro
+        // processo no mesmo arquivo (nada o impede; WAL) não grava entre a nossa leitura e a nossa escrita. Se o
+        // lock não vem dentro do `busy_timeout` da conexão (5 s, o padrão do rusqlite 0.37), é `SQLITE_BUSY`, que
+        // sai como `Error::Storage`: falha fechada, nunca "não substituiu" em silêncio. O descarte da transação
+        // (`Drop`) desfaz tudo em qualquer retorno antecipado.
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(Error::storage)?;
+        // Uma linha que não **decodifica** (corrompida, ou um `KFR` futuro que este binário não lê) não prende a
+        // identidade: a prova nova já passou por `verify_at`, então substitui a ilegível. Um erro ao **ler** o
+        // banco continua erro (`?` abaixo): gravar por cima de uma linha que não se conseguiu olhar reabriria o
+        // fail-open. A leitura pública (`freshness`) segue falhando fechada na mesma linha.
+        if let Some(bytes) = freshness_blob(&tx, identity)?
+            && let Ok(kept) = Freshness::from_bytes(&bytes)
             && rank <= (kept.issuer.created_at, kept.issued_at)
         {
             return Ok(false);
         }
-        self.conn
-            .execute(
-                "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)
-                 ON CONFLICT (identity) DO UPDATE SET proof = excluded.proof",
-                params![identity.to_base58(), proof.to_bytes()],
-            )
-            .map_err(Error::storage)?;
+        tx.execute(
+            "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)
+             ON CONFLICT (identity) DO UPDATE SET proof = excluded.proof",
+            params![identity.to_base58(), proof.to_bytes()],
+        )
+        .map_err(Error::storage)?;
+        tx.commit().map_err(Error::storage)?;
         Ok(true)
     }
 
     /// A prova de frescor guardada para `identity`, se houver (mesmo vencida). Uma linha ilegível é **erro**,
     /// nunca "sem prova".
     pub(crate) fn freshness(&self, identity: &IdentityId) -> Result<Option<Freshness>, Error> {
-        let blob: Option<Vec<u8>> = self
-            .conn
-            .query_row(
-                "SELECT proof FROM kin_freshness WHERE identity = ?1",
-                [identity.to_base58()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(Error::storage)?;
-        blob.map(|bytes| Freshness::from_bytes(&bytes).map_err(Error::from))
+        freshness_blob(&self.conn, identity)?
+            .map(|bytes| Freshness::from_bytes(&bytes).map_err(Error::from))
             .transpose()
     }
 
@@ -358,6 +365,18 @@ impl Provider {
             .collect::<Result<_, _>>()
             .map_err(Error::storage)
     }
+}
+
+/// Os bytes da prova guardada para `identity`, sem decodificar. Erro do banco é `Error::Storage`; quem decodifica
+/// decide o que fazer com uma linha ilegível.
+fn freshness_blob(conn: &Connection, identity: &IdentityId) -> Result<Option<Vec<u8>>, Error> {
+    conn.query_row(
+        "SELECT proof FROM kin_freshness WHERE identity = ?1",
+        [identity.to_base58()],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(Error::storage)
 }
 
 /// A chave de um tombstone: `(identidade, assinatura, rede, nostr)`. A identidade entra sempre: sem ela,
