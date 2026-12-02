@@ -3833,7 +3833,7 @@ impl Chat {
         };
         // O cursor só vale se a lista ainda começa no mesmo tombstone e ainda tem o que mandar a partir dele.
         let skip = match self.revocations_cursor.get(&peer) {
-            Some(cursor) if cursor.head == *head && cursor.next < list.len() => cursor.next,
+            Some(cursor) if cursor.head == *head && cursor.next <= list.len() => cursor.next,
             _ => 0,
         };
         let batch = &list[skip..list.len().min(skip + REVOCATIONS_RESEND_MAX)];
