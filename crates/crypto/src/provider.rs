@@ -229,7 +229,7 @@ impl Provider {
         // pode ter gravado uma melhor depois da leitura rápida. Não encontrei nada que impeça dois processos no
         // mesmo `mls.sqlite`. Se o lock não vem dentro do `busy_timeout` da conexão, é `SQLITE_BUSY`, que sai
         // como `Error::Storage`. O descarte da transação (`Drop`) desfaz tudo em qualquer retorno antecipado.
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)
             .map_err(Error::storage)?;
         // Uma linha que não **decodifica** (corrompida, ou um `KFR` futuro que este binário não lê) não prende a
         // identidade: a prova nova já passou por `verify_at`, então substitui a ilegível. Um erro ao **ler** o
