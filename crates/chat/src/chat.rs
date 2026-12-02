@@ -3618,7 +3618,7 @@ impl Chat {
     ) {
         use kin_crypto::StoreOutcome::{KeptBetter, KeptEqual, Written, WrittenOverUnreadable};
         match outcome {
-            KeptBetter => {
+            KeptBetter | KeptEqual => {
                 if !self.freshness_ignored_notified.contains(&peer)
                     && self.freshness_ignored_notified.len() < MAX_FRESHNESS_IGNORED_NOTIFIED
                 {
@@ -3633,7 +3633,7 @@ impl Chat {
                 peer,
                 identity: identity.clone(),
             }),
-            Written | KeptEqual => {}
+            Written => {}
         }
     }
 
