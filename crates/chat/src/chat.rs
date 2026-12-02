@@ -191,6 +191,16 @@ pub enum ChatEvent {
     },
 }
 
+/// Onde o reenvio de tombstones a um peer continua (P41 l): `next` itens da lista ordenada daquele peer (os da
+/// minha identidade primeiro, cada grupo do mais novo ao mais velho) já saíram, e `head` era o primeiro dela.
+/// Se o primeiro mudou (entrou um tombstone novo no topo, ou o filtro do peer mudou), o cursor não vale mais e
+/// o reenvio recomeça do início: é o que impede um tombstone novo da minha identidade de esperar uma volta
+/// inteira atrás do cursor.
+struct ResendCursor {
+    next: usize,
+    head: DeviceRevocation,
+}
+
 /// Por que uma conversa é derrubada (P30 3e-ii-b, ADR 0032): decide o texto do `SendFailed` e o evento.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reason {
@@ -333,7 +343,8 @@ const REVOCATIONS_GLOBAL_PER_WINDOW: u32 = 64;
 /// devolução ilimitada deixaria o limite sem efeito justamente quando cada tentativa já pagou a assinatura.
 const REVOCATION_REFUNDS_PER_WINDOW: u32 = 16;
 /// Tombstones reenviados a um peer por conexão (3c-ii-b): abaixo da cota de 16 por peer do receptor, para
-/// sobrar espaço para repasses novos e para outros remetentes. Quem tem mais recebe só os mais recentes.
+/// sobrar espaço para repasses novos e para outros remetentes. Quem tem mais recebe o resto nos reenvios
+/// seguintes, 4 por vez, pelo cursor em memória (P41 l).
 const REVOCATIONS_RESEND_MAX: usize = 4;
 /// Intervalo mínimo entre reenvios ao mesmo peer: maior que `REVOCATION_WINDOW` (a janela de cota do
 /// receptor), para que dois lotes nunca caiam na mesma janela dele (auditoria 3c-ii-b, I2).
@@ -689,9 +700,11 @@ pub struct Chat {
     /// roda uma vez por conexão, não a cada mensagem. Zera ao desconectar. O que entrar no store depois sai
     /// pelo repasse de `on_revocation`.
     revocations_checked: std::collections::HashSet<PeerId>,
-    /// Esqueleto (P41 l): ainda não é usado; a correção o preenche.
-    #[allow(dead_code)]
-    revocations_cursor: HashMap<PeerId, usize>,
+    /// Onde o próximo reenvio de tombstones a cada peer continua (P41 l). Só em memória: zera ao reiniciar o
+    /// kin. **Sobrevive** à desconexão (é o reenvio da conexão seguinte que o usa); sai com a conversa, em
+    /// `drop_peer` e `forget_conversation_state`. Só há entrada para quem tem mais que
+    /// `REVOCATIONS_RESEND_MAX` tombstones a receber, e no máximo uma por conversa.
+    revocations_cursor: HashMap<PeerId, ResendCursor>,
     /// Provas de frescor recebidas de cada peer na janela (P30, 4c; teto `FRESHNESS_PER_WINDOW`): início e
     /// contagem. A janela é `revocation_window`.
     freshness_seen: HashMap<PeerId, (Instant, u32)>,
@@ -703,6 +716,7 @@ pub struct Chat {
     emitted_freshness: Option<Freshness>,
     /// Quando reenviei a prova a cada peer (4d): no máximo um reenvio por `revocation_resend_gap` por peer.
     /// Separado de `revocations_sent`: a cota do receptor para prova é própria (`FRESHNESS_PER_WINDOW`).
+    /// Só entra quem **recebeu**: uma cifra que falhou não marca (P41 m).
     freshness_sent: HashMap<PeerId, Instant>,
     /// Peers cujo reenvio da prova já foi avaliado **nesta conexão** (mesmo sem prova a enviar). Zera ao
     /// desconectar. Separado de `revocations_checked`, que o `announce_revocations` insere antes.
@@ -1980,6 +1994,7 @@ impl Chat {
                 self.devices_announced.remove(&peer);
                 self.lists_acted.remove(&peer);
                 self.last_sibling_announce.remove(&peer);
+                // `revocations_cursor` fica: é o reenvio da conexão seguinte que continua dele (P41 l).
                 self.revocations_checked.remove(&peer);
                 self.freshness_checked.remove(&peer);
                 self.sibling_pending.remove(&peer);
@@ -3587,6 +3602,7 @@ impl Chat {
         self.lists_acted.remove(&peer);
         self.last_sibling_announce.remove(&peer);
         self.revocations_checked.remove(&peer);
+        self.revocations_cursor.remove(&peer);
         self.freshness_checked.remove(&peer);
         self.sibling_pending.remove(&peer);
         self.history_requested.remove(&peer);
@@ -3703,10 +3719,16 @@ impl Chat {
         Some(identities)
     }
 
-    /// Os tombstones a reenviar a um peer da identidade `who`: até [`REVOCATIONS_RESEND_MAX`], **os da minha
-    /// identidade primeiro** e só então os das demais (auditoria 3c-ii-b, I1: um contato não pode empurrar
-    /// para fora a revogação do meu device roubado), cada grupo do mais recente ao mais antigo.
-    fn revocations_to_resend(&self, who: &IdentityId) -> Result<Vec<DeviceRevocation>, Error> {
+    /// Os `limit` primeiros tombstones da lista de um peer da identidade `who`: **os da minha identidade
+    /// primeiro** e só então os das demais (auditoria 3c-ii-b, I1: um contato não pode empurrar para fora a
+    /// revogação do meu device roubado), cada grupo do mais recente ao mais antigo. O store não tem
+    /// deslocamento (`revocations(identities, limit)`): o cursor (P41 l) pede `limit = cursor + lote` e pula o
+    /// que já saiu.
+    fn revocations_to_resend(
+        &self,
+        who: &IdentityId,
+        limit: usize,
+    ) -> Result<Vec<DeviceRevocation>, Error> {
         let own = self.device.identity();
         // O filtro por identidade é no SQL: os mais recentes do banco podem ser de uma identidade que este
         // peer não aceita, e filtrar depois do limite esconderia o que ele deveria receber.
@@ -3714,20 +3736,20 @@ impl Chat {
         let own_eligible = identities.as_ref().is_none_or(|ids| ids.contains(own));
         let mut found = if own_eligible {
             self.device
-                .revocations(Some(std::slice::from_ref(own)), REVOCATIONS_RESEND_MAX)?
+                .revocations(Some(std::slice::from_ref(own)), limit)?
         } else {
             Vec::new()
         };
-        if found.len() < REVOCATIONS_RESEND_MAX {
+        if found.len() < limit {
             let rest: Option<Vec<IdentityId>> =
                 identities.map(|ids| ids.into_iter().filter(|id| id != own).collect());
             let others = match rest.as_deref() {
                 Some([]) => Vec::new(),
-                other => self.device.revocations(other, REVOCATIONS_RESEND_MAX)?,
+                other => self.device.revocations(other, limit)?,
             };
             // Sem filtro (irmão) as da minha identidade voltam na consulta: saem aqui. Como `found` tem
             // todas as minhas (são menos que o limite), sobram vagas suficientes entre as demais.
-            let room = REVOCATIONS_RESEND_MAX - found.len();
+            let room = limit - found.len();
             found.extend(
                 others
                     .into_iter()
@@ -3738,9 +3760,19 @@ impl Chat {
         Ok(found)
     }
 
-    /// Reenvia ao `peer` até [`REVOCATIONS_RESEND_MAX`] tombstones gravados, os mais recentes entre os que ele
-    /// aceita (3c-ii-b, ADR 0026), no máximo uma vez por janela por peer: a cota do receptor não zera ao
-    /// reconectar, e reenviar a cada conexão a esgotaria. Idempotente no receptor (não repassa o repetido).
+    /// Reenvia ao `peer` um lote de até [`REVOCATIONS_RESEND_MAX`] tombstones gravados dos que ele aceita
+    /// (3c-ii-b, ADR 0026), no máximo uma vez por janela por peer: a cota do receptor não zera ao reconectar,
+    /// e reenviar a cada conexão a esgotaria. Idempotente no receptor (não repassa o repetido).
+    ///
+    /// **Cursor por peer (P41 l, só em memória):** o 1º reenvio manda os 4 primeiros da lista (os da minha
+    /// identidade primeiro, cada grupo do mais novo ao mais velho); quem tem mais recebe os 4 seguintes no
+    /// reenvio seguinte, e ao esgotar a lista o cursor some e ela recomeça. Se o primeiro da lista mudou desde
+    /// o último reenvio (tombstone novo no topo), o cursor volta ao início: um tombstone novo da minha
+    /// identidade não espera uma volta inteira atrás dele (auditoria 3c-ii-b, I1). Um tombstone novo que
+    /// entra atrás do primeiro (de outra identidade, com os da minha na frente) desloca os seguintes: repete
+    /// um item já enviado, nunca pula um dos que já estavam na lista (o store só insere, e o filtro do peer é o
+    /// mesmo), e o novo só sai na volta seguinte. O cursor avança ao enviar, sem ack: um lote perdido só volta
+    /// na volta seguinte.
     fn announce_revocations(&mut self, peer: PeerId) {
         if !self.connected.contains(&peer) {
             return;
@@ -3761,15 +3793,33 @@ impl Chat {
         if self.revocations_sent.contains_key(&peer) {
             return;
         }
-        let found = match self.revocations_to_resend(&who) {
-            Ok(found) => found,
+        // O store não tem deslocamento: pede o que o cursor já passou, o lote e mais um (para saber se ainda
+        // sobra algo depois do lote) e pula o que já saiu.
+        let done = self.revocations_cursor.get(&peer).map_or(0, |c| c.next);
+        let list = match self.revocations_to_resend(&who, done + REVOCATIONS_RESEND_MAX + 1) {
+            Ok(list) => list,
             Err(e) => return self.drop_message(peer, e),
         };
-        if found.is_empty() {
+        let Some(head) = list.first() else {
             return;
+        };
+        // O cursor só vale se a lista ainda começa no mesmo tombstone e ainda tem o que mandar a partir dele.
+        let skip = match self.revocations_cursor.get(&peer) {
+            Some(cursor) if cursor.head == *head && cursor.next < list.len() => cursor.next,
+            _ => 0,
+        };
+        let batch = &list[skip..list.len().min(skip + REVOCATIONS_RESEND_MAX)];
+        if list.len() > skip + REVOCATIONS_RESEND_MAX {
+            let cursor = ResendCursor {
+                next: skip + batch.len(),
+                head: head.clone(),
+            };
+            self.revocations_cursor.insert(peer, cursor);
+        } else {
+            self.revocations_cursor.remove(&peer);
         }
         self.revocations_sent.insert(peer, now);
-        for revocation in &found {
+        for revocation in batch {
             self.send_revocation(peer, revocation);
         }
     }
@@ -3843,8 +3893,9 @@ impl Chat {
         self.emitted_freshness = Some(proof.clone());
         let now = Instant::now();
         for target in self.revocation_targets(proof.identity(), None) {
-            self.send_freshness(target, proof);
-            self.freshness_sent.insert(target, now);
+            if self.send_freshness(target, proof) {
+                self.freshness_sent.insert(target, now);
+            }
         }
         Ok(FreshnessBroadcast::Stored)
     }
@@ -3897,23 +3948,30 @@ impl Chat {
         if self.freshness_sent.contains_key(&peer) {
             return;
         }
-        self.freshness_sent.insert(peer, now);
-        self.send_freshness(peer, &proof);
+        if self.send_freshness(peer, &proof) {
+            self.freshness_sent.insert(peer, now);
+        }
     }
 
-    /// Cifra a prova para `peer` e a transmite (como `send_revocation`: fora da outbox, sem ack).
-    fn send_freshness(&mut self, peer: PeerId, proof: &Freshness) {
+    /// Cifra a prova para `peer` e a transmite (como `send_revocation`: fora da outbox, sem ack). Devolve se
+    /// **enviou**: se a cifra falha, o `Chat` descarta (`Dropped`) e devolve `false`, e quem chama não pode
+    /// marcar o destino em `freshness_sent` (a marca barraria o reenvio por `revocation_resend_gap`, P41 m).
+    fn send_freshness(&mut self, peer: PeerId, proof: &Freshness) -> bool {
         let payload = Payload::Freshness(Box::new(proof.clone())).encode();
         let Some(conversation) = self.conversations.get_mut(&peer) else {
             // `revocation_targets` e `announce_freshness` só chegam aqui com peer que tem conversa.
             debug_assert!(false, "destino da prova de frescor sem conversa");
-            return;
+            return false;
         };
         match conversation.encrypt(&payload) {
             Ok(wire) => {
                 self.transmit(peer, &Envelope::Mls(wire));
+                true
             }
-            Err(e) => self.drop_message(peer, e.into()),
+            Err(e) => {
+                self.drop_message(peer, e.into());
+                false
+            }
         }
     }
 
@@ -4146,6 +4204,7 @@ impl Chat {
         self.lists_acted.remove(&peer);
         self.last_sibling_announce.remove(&peer);
         self.revocations_checked.remove(&peer);
+        self.revocations_cursor.remove(&peer);
         self.freshness_checked.remove(&peer);
         self.sibling_pending.remove(&peer);
         self.history_requested.remove(&peer);
@@ -12040,7 +12099,9 @@ mod tests {
         let sibling = bia.device.identity().clone();
 
         // Irmão (sem filtro): as 2 minhas primeiro (a mais nova antes), depois as 2 mais novas da Ana.
-        let got = bia.revocations_to_resend(&sibling).unwrap();
+        let got = bia
+            .revocations_to_resend(&sibling, REVOCATIONS_RESEND_MAX)
+            .unwrap();
 
         let expected = vec![
             own_new.clone(),
@@ -12050,7 +12111,9 @@ mod tests {
         ];
         assert_eq!(got, expected);
         // Contato aceito (a Ana): as minhas primeiro e depois as DELA; nenhuma de terceira.
-        let for_ana = bia.revocations_to_resend(&ana_key.id()).unwrap();
+        let for_ana = bia
+            .revocations_to_resend(&ana_key.id(), REVOCATIONS_RESEND_MAX)
+            .unwrap();
         assert_eq!(for_ana[..2], [own_new, own_old]);
         assert!(for_ana[2..].iter().all(|r| r.identity() == &ana_key.id()));
         assert_eq!(for_ana.len(), 4);
@@ -12065,7 +12128,11 @@ mod tests {
             .unwrap();
         let stranger = StandaloneIdentity::generate().id();
 
-        assert!(bia.revocations_to_resend(&stranger).unwrap().is_empty());
+        assert!(
+            bia.revocations_to_resend(&stranger, REVOCATIONS_RESEND_MAX)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     // ---- P41 (l): o cursor do reenvio de tombstones ----
