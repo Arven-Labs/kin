@@ -168,9 +168,7 @@ impl Emitter {
     ) -> Result<String, String> {
         chat.broadcast_revocation(revocation)
             .map_err(|e| e.to_string())?;
-        if let Ok(Some(report)) = chat.freshness_of(&identity.id())
-            && report.matches
-        {
+        if let Ok(Some(_)) = chat.freshness_of(&identity.id()) {
             return Ok(ALREADY_RECORDED.to_string());
         }
         Ok(self.reemit_after_revoke(chat, identity, now))
