@@ -4061,12 +4061,14 @@ impl Chat {
     /// ao usuário é da 4e. A prova vencida continua aqui (`expired`). Relógio que falhou (`now_secs() == 0`)
     /// é **erro**, não "não vencida" (auditoria da 4c, I2). Erro de leitura é erro, não "sem prova".
     ///
-    /// **Identidade que não é confiável** (nunca foi aceita, ou passou por `untrust`; a minha própria é
-    /// sempre confiável): devolve `None` mesmo com prova guardada (P41 d). O `untrust` não apaga a prova nem
-    /// os tombstones dela; só deixam de ser reportados, e confiar de novo os traz de volta. **Assimetria
-    /// aceita:** o tombstone dessa identidade continua gravado e valendo (`untrust` não o apaga), então
-    /// "sem relatório" não quer dizer "sem revogações". A checagem vem **depois** do relógio: relógio
-    /// quebrado é erro para qualquer identidade.
+    /// **Identidade que não é confiável** (a minha própria é sempre confiável): devolve `None` mesmo com
+    /// prova guardada (P41 d). Só o `untrust` deixa prova guardada de uma identidade assim: a recepção
+    /// recusa a de quem nunca foi aceita. O `untrust` não apaga a prova nem os tombstones dela; só deixam de
+    /// ser reportados, e confiar de novo os traz de volta. **Assimetria aceita:** o tombstone dessa
+    /// identidade continua gravado e `is_revoked` segue dando `true` para o certificado dele (o `untrust` não
+    /// o apaga), então "sem relatório" não quer dizer "sem revogações". Que a conversa com o device revogado
+    /// continue sendo derrubada depois do `untrust` não é verificado por teste. A checagem de confiança vem
+    /// **depois** do relógio: relógio quebrado é erro para qualquer identidade.
     pub fn freshness_of(&self, identity: &IdentityId) -> Result<Option<FreshnessReport>, Error> {
         self.freshness_at(identity, now_secs())
     }
@@ -11566,7 +11568,8 @@ mod tests {
 
     /// Relógio que falhou (`now == 0`): o relatório recusa em vez de dizer "não vencida" (auditoria da 4c,
     /// I2), como o store. Com o relógio certo o mesmo estado responde. A recusa vem antes de ler o store: a
-    /// identidade sem prova também recebe o erro.
+    /// identidade sem prova também recebe o erro. Vem também antes do filtro de confiança: a `Some(..)` da
+    /// Ana confiável vira erro com o relógio 0, e a estranha (não confiável) recebe o erro, não `None`.
     #[tokio::test]
     async fn a_broken_clock_makes_the_report_refuse_instead_of_saying_not_expired() {
         let Household {
@@ -11657,6 +11660,22 @@ mod tests {
 
         assert!(broken.is_err(), "{broken:?}");
         assert_eq!(working.unwrap(), None);
+    }
+
+    /// P41 (d): `untrust` não apaga o tombstone: o certificado revogado continua revogado (a assimetria que o
+    /// doc de `freshness_of` descreve). Começa por confiar e gravar, para o efeito existir.
+    #[tokio::test]
+    async fn a_tombstone_stays_recorded_after_untrust() {
+        let Household { mut bia, .. } = household();
+        let carol = StandaloneIdentity::generate();
+        bia.trust(carol.id()).unwrap();
+        let (revocation, certificate) = revocation_by(&carol);
+        bia.device.store_revocation(&revocation).unwrap();
+        assert!(bia.is_revoked(&certificate).unwrap(), "o efeito existe");
+
+        bia.untrust(&carol.id()).unwrap();
+
+        assert!(bia.is_revoked(&certificate).unwrap());
     }
 
     // ---- P30 3c-i: tombstone de device recebido pelo canal MLS ----
