@@ -36,7 +36,9 @@
 //! No primário (diretório com `authority.key`): `kin pair answer` registra cada certificado emitido em
 //! `issued/`; `/devices` lista esses devices (ativo, revogado, conectado) e `/revoke PREFIXO` mostra qual
 //! é, e `/revoke PREFIXO confirmo` o revoga (tombstone assinado pela autoridade, enviado a quem aceita a
-//! identidade; ADR 0034). Não revoga o device do próprio primário.
+//! identidade; ADR 0034). Não revoga o device do próprio primário. O primário também emite a **prova de
+//! frescor** da identidade (ADR 0048): ao subir e a cada 24 h, válida por 7 dias, com o resumo dos
+//! tombstones; `/freshness` a reemite na hora. Só o primário emite (nos demais, `/freshness` diz isso).
 //! Device pareado sem copiar a mestra: `kin pair request/answer/accept` (ADR 0020) e depois `kin --data-dir DIR`
 //! normal; o diretório com `primary.id` abre como device da identidade do primário (ADR 0021).
 //! O `/pair` antigo (copiar a chave mestra por `kin://pair/...` e `--pair`) foi **removido** (ADR 0035): a CLI no modo
@@ -670,10 +672,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut met: Vec<(PeerId, IdentityId)> = Vec::new();
     let own = identity.id();
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    // Prova de frescor (P30 4d): só o primário emite, ao subir (o 1º tique é imediato) e a cada 24 h. Com
+    // `Skip`, os tiques perdidos numa suspensão da máquina não viram uma rajada de provas.
+    let is_primary = matches!(identity, keys::LocalIdentity::Primary(_));
+    let mut emitter = freshness::Emitter::default();
+    let mut daily = tokio::time::interval(freshness::INTERVAL);
+    daily.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
             event = chat.next_event() => on_event(event, &mut current, &mut seen, &mut met, &own),
+            _ = daily.tick(), if is_primary => {
+                println!("{}", emitter.emit(&mut chat, &identity, now_secs()));
+            }
             line = lines.next_line() => {
                 let Some(line) = line? else { break };
                 let line = line.trim();
@@ -742,6 +753,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &args.data_dir,
                         line.strip_prefix("/revoke").unwrap_or("").trim(),
                     );
+                    continue;
+                }
+                if line == "/freshness" {
+                    println!("{}", emitter.emit(&mut chat, &identity, now_secs()));
                     continue;
                 }
                 if line == "/untrust" || line.starts_with("/untrust ") {
@@ -998,7 +1013,7 @@ fn is_pair_link(line: &str) -> bool {
     line.contains("kin://pair/")
 }
 
-const NOT_PRIMARY: &str = "(só o primário lista e revoga devices: rode a CLI no diretório com authority.key; no modo antigo da mestra, revogar não adianta, pois cada device tem a mestra)";
+const NOT_PRIMARY: &str = "(só o primário lista e revoga devices e emite a prova de frescor: rode a CLI no diretório com authority.key; no modo antigo da mestra, revogar não adianta, pois cada device tem a mestra)";
 
 /// `/devices`: os devices que este primário emitiu (`issued/`), com estado e se estão conectados.
 fn show_devices(chat: &Chat, identity: &keys::LocalIdentity, data_dir: &Path) {

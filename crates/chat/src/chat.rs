@@ -681,12 +681,16 @@ pub struct Chat {
     /// Provas de frescor recebidas de cada peer na janela (P30, 4c; teto `FRESHNESS_PER_WINDOW`): início e
     /// contagem. A janela é `revocation_window`.
     freshness_seen: HashMap<PeerId, (Instant, u32)>,
-    // Esqueleto da 4d (commit só de testes): os três campos abaixo ainda não são lidos.
-    #[allow(dead_code)]
+    /// A última prova que **este** device emitiu e o store aceitou (P30, 4d; `broadcast_freshness`). Só em
+    /// memória, de propósito: é a única que `announce_freshness` reenvia. Uma prova recebida de outro device
+    /// fica no store, mas não sai daqui (sem repasse, decisão do dono, ADR 0048). Quem emite (a CLI do
+    /// primário) a reemite ao subir, então não precisa sobreviver a um reinício.
     emitted_freshness: Option<Freshness>,
-    #[allow(dead_code)]
+    /// Quando reenviei a prova a cada peer (4d): no máximo um reenvio por `revocation_resend_gap` por peer.
+    /// Separado de `revocations_sent`: a cota do receptor para prova é própria (`FRESHNESS_PER_WINDOW`).
     freshness_sent: HashMap<PeerId, Instant>,
-    #[allow(dead_code)]
+    /// Peers cujo reenvio da prova já foi avaliado **nesta conexão** (mesmo sem prova a enviar). Zera ao
+    /// desconectar. Separado de `revocations_checked`, que o `announce_revocations` insere antes.
     freshness_checked: std::collections::HashSet<PeerId>,
     /// Irmãos cujo re-anúncio caiu dentro do intervalo mínimo; saem no próximo evento depois do prazo.
     sibling_pending: std::collections::HashSet<PeerId>,
@@ -1920,6 +1924,7 @@ impl Chat {
                 self.announce_relays(peer);
                 self.announce_devices(peer);
                 self.announce_revocations(peer);
+                self.announce_freshness(peer);
                 // Com conversa, a fila só sai depois do `Hello` do peer (P16): ele pode ter perdido o estado.
                 if self.conversations.contains_key(&peer) {
                     self.hello_pending.insert(peer);
@@ -1954,6 +1959,7 @@ impl Chat {
                 self.lists_acted.remove(&peer);
                 self.last_sibling_announce.remove(&peer);
                 self.revocations_checked.remove(&peer);
+                self.freshness_checked.remove(&peer);
                 self.sibling_pending.remove(&peer);
                 self.history_requested.remove(&peer);
                 self.history_sessions.remove(&peer);
@@ -2552,6 +2558,7 @@ impl Chat {
         self.announce_relays(peer);
         self.announce_devices(peer);
         self.announce_revocations(peer);
+        self.announce_freshness(peer);
         Ok(())
     }
 
@@ -3349,6 +3356,7 @@ impl Chat {
                 self.announce_relays(peer);
                 self.announce_devices(peer);
                 self.announce_revocations(peer);
+                self.announce_freshness(peer);
                 match payload {
                     Payload::Message(message) => {
                         // Nova tentativa do remetente = outros bytes cifrados, o MLS não vê
@@ -3557,6 +3565,7 @@ impl Chat {
         self.lists_acted.remove(&peer);
         self.last_sibling_announce.remove(&peer);
         self.revocations_checked.remove(&peer);
+        self.freshness_checked.remove(&peer);
         self.sibling_pending.remove(&peer);
         self.history_requested.remove(&peer);
         self.history_sessions.remove(&peer);
@@ -3785,20 +3794,87 @@ impl Chat {
         Ok(())
     }
 
-    /// Esqueleto da 4d (commit só de testes): só grava; não confere admissão nem envia.
+    /// Emite uma prova de frescor **já assinada** (a CLI do primário a monta; o `Chat` nunca tem a chave de
+    /// autoridade): grava aqui (o store confere assinatura, cadeia e validade) e a envia a todos os destinos,
+    /// os mesmos do tombstone (`revocation_targets`). Só de identidade aceita (a minha, ou `trust`), como na
+    /// recepção.
+    ///
+    /// **Só envia o que o store aceitou como a prova guardada.** Uma prova igual à guardada, ou de rank menor
+    /// (autoridade mais velha, ou `issued_at` menor), volta `Ok(())` **sem enviar**: o receptor usa a mesma
+    /// regra de rank e, se já tem uma igual ou melhor, a descarta em silêncio depois de gastar uma das 4
+    /// provas da janela dele. Diferente do tombstone, não há "reenvio explícito" por aqui: a mesma prova só
+    /// volta a sair pelo reenvio ao conectar. O chamador não recebe sinal de que nada saiu (P41 a, o mesmo
+    /// silêncio de `on_freshness`).
     pub fn broadcast_freshness(&mut self, proof: &Freshness) -> Result<(), Error> {
-        self.device.store_freshness(proof, now_secs())?;
+        if !self.is_trusted(proof.identity()) {
+            return Err(Error::UnauthorizedFreshness);
+        }
+        if !self.device.store_freshness(proof, now_secs())? {
+            return Ok(());
+        }
+        self.emitted_freshness = Some(proof.clone());
+        for target in self.revocation_targets(proof.identity(), None) {
+            self.send_freshness(target, proof);
+        }
         Ok(())
     }
 
-    /// Esqueleto da 4d (commit só de testes): não devolve nada.
+    /// Os tombstones gravados da **minha** identidade (os que o resumo da prova de frescor cobre): a CLI os
+    /// lê para montar a prova, sem ver o store inteiro. Uma linha ilegível é erro, nunca pulada.
     pub fn own_revocations(&self) -> Result<Vec<DeviceRevocation>, Error> {
-        Ok(Vec::new())
+        Ok(self.device.revocations(
+            Some(std::slice::from_ref(self.device.identity())),
+            usize::MAX,
+        )?)
     }
 
-    /// Esqueleto da 4d (commit só de testes): não envia nada.
-    #[allow(dead_code)]
-    fn announce_freshness(&mut self, _peer: PeerId) {}
+    /// Reenvia ao `peer`, ao conectar, a prova que **este device emitiu** (`emitted_freshness`), se ele aceita
+    /// a identidade dela (`accepts_identity`, a mesma regra de destino do tombstone). Uma avaliação por
+    /// conexão, mesmo sem prova, e no máximo um envio por `revocation_resend_gap` por peer: a cota do receptor
+    /// (`FRESHNESS_PER_WINDOW`) não zera ao reconectar. Não reenvia prova recebida de outro device (sem
+    /// repasse). Fora da outbox e sem ack: uma entrega perdida só se repete na próxima conexão.
+    fn announce_freshness(&mut self, peer: PeerId) {
+        if !self.connected.contains(&peer) {
+            return;
+        }
+        let Some(who) = self.conversation_identity(&peer) else {
+            return;
+        };
+        if !self.freshness_checked.insert(peer) {
+            return;
+        }
+        let Some(proof) = self.emitted_freshness.clone() else {
+            return;
+        };
+        if !self.accepts_identity(&who, proof.identity()) {
+            return;
+        }
+        let now = Instant::now();
+        let gap = self.revocation_resend_gap;
+        self.freshness_sent
+            .retain(|_, last| now.duration_since(*last) < gap);
+        if self.freshness_sent.contains_key(&peer) {
+            return;
+        }
+        self.freshness_sent.insert(peer, now);
+        self.send_freshness(peer, &proof);
+    }
+
+    /// Cifra a prova para `peer` e a transmite (como `send_revocation`: fora da outbox, sem ack).
+    fn send_freshness(&mut self, peer: PeerId, proof: &Freshness) {
+        let payload = Payload::Freshness(Box::new(proof.clone())).encode();
+        let Some(conversation) = self.conversations.get_mut(&peer) else {
+            // `revocation_targets` e `announce_freshness` só chegam aqui com peer que tem conversa.
+            debug_assert!(false, "destino da prova de frescor sem conversa");
+            return;
+        };
+        match conversation.encrypt(&payload) {
+            Ok(wire) => {
+                self.transmit(peer, &Envelope::Mls(wire));
+            }
+            Err(e) => self.drop_message(peer, e.into()),
+        }
+    }
 
     /// O device deste certificado tem tombstone gravado? **Pré-condição:** o certificado já foi verificado.
     /// A consulta que derruba o par é a 3d; isto só lê o store (CLI e testes).
@@ -4029,6 +4105,7 @@ impl Chat {
         self.lists_acted.remove(&peer);
         self.last_sibling_announce.remove(&peer);
         self.revocations_checked.remove(&peer);
+        self.freshness_checked.remove(&peer);
         self.sibling_pending.remove(&peer);
         self.history_requested.remove(&peer);
         self.history_sessions.remove(&peer);

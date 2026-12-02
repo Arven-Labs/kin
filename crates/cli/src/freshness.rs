@@ -1,11 +1,14 @@
 //! Emissão da prova de frescor pelo primário (P30 fatia 4d, ADR 0048).
 //!
-//! Esqueleto (commit só de testes): as funções compilam com comportamento neutro.
-#![allow(dead_code)]
+//! Só o primário tem a chave de autoridade, então só ele assina; o `Chat` grava e entrega, nunca assina.
+//! O primário emite ao subir e a cada 24 h (o braço de intervalo do laço do `main`) e à mão com
+//! `/freshness`. Quando emitir e com que `issued_at` é a função pura [`decide`]; [`Emitter`] guarda o
+//! último `issued_at` emitido e faz o efeito (monta o resumo, assina e entrega ao `Chat`).
 
 use std::time::Duration;
 
 use kin_chat::Chat;
+use kin_identity::{AuthorityIdentity, Freshness};
 
 use crate::keys::LocalIdentity;
 
@@ -26,22 +29,74 @@ pub enum Decision {
     ClockFailed,
 }
 
-/// Esqueleto: nunca emite.
-pub fn decide(_is_primary: bool, _last_issued: Option<u64>, _now: u64) -> Decision {
-    Decision::NotPrimary
+/// Decide a emissão a partir do estado (o último `issued_at` emitido) e do relógio `now`. O `issued_at` é
+/// estritamente crescente: `max(now, último + 1)`. Sem isso, duas provas no mesmo segundo, ou uma com o
+/// relógio para trás, empatariam no rank do store e a segunda seria descartada (P41 f).
+pub fn decide(is_primary: bool, last_issued: Option<u64>, now: u64) -> Decision {
+    if !is_primary {
+        return Decision::NotPrimary;
+    }
+    if now == 0 {
+        return Decision::ClockFailed;
+    }
+    let issued_at = last_issued.map_or(now, |last| now.max(last.saturating_add(1)));
+    Decision::Emit { issued_at }
 }
 
-/// Estado da emissão: o último `issued_at` emitido.
+/// Estado da emissão: o último `issued_at` emitido (só em memória).
 #[derive(Default)]
 pub struct Emitter {
     last_issued: Option<u64>,
 }
 
 impl Emitter {
-    /// Esqueleto: não emite nada.
-    pub fn emit(&mut self, _chat: &mut Chat, _identity: &LocalIdentity, _now: u64) -> String {
-        String::new()
+    /// Emite uma prova agora, se `identity` for o primário, e devolve a linha para o usuário (sucesso ou
+    /// motivo de não ter emitido). Serve ao timer e ao `/freshness`.
+    pub fn emit(&mut self, chat: &mut Chat, identity: &LocalIdentity, now: u64) -> String {
+        let authority = match identity {
+            LocalIdentity::Primary(authority) => Some(authority.as_ref()),
+            LocalIdentity::Master(_) | LocalIdentity::Paired(_) => None,
+        };
+        match (
+            decide(authority.is_some(), self.last_issued, now),
+            authority,
+        ) {
+            (Decision::Emit { issued_at }, Some(authority)) => {
+                match issue(chat, authority, issued_at) {
+                    Ok(proof) => {
+                        self.last_issued = Some(issued_at);
+                        format!(
+                            "(prova de frescor emitida: resumo de {} tombstone(s), válida por {} dias; enviada a quem \
+                             está conectado e aceita esta identidade, e a quem conectar depois)",
+                            proof.revocations.count,
+                            TTL_SECS / (24 * 60 * 60),
+                        )
+                    }
+                    Err(e) => format!("(não emiti a prova de frescor: {e})"),
+                }
+            }
+            (Decision::ClockFailed, _) => {
+                "(não emiti a prova de frescor: o relógio do sistema falhou (devolveu 0))"
+                    .to_string()
+            }
+            _ => crate::NOT_PRIMARY.to_string(),
+        }
     }
+}
+
+/// Monta o resumo dos tombstones da PRÓPRIA identidade, assina com a autoridade e entrega ao `Chat`.
+fn issue(
+    chat: &mut Chat,
+    authority: &AuthorityIdentity,
+    issued_at: u64,
+) -> Result<Freshness, String> {
+    let revocations = chat.own_revocations().map_err(|e| e.to_string())?;
+    let proof = authority
+        .issue_freshness(issued_at, TTL_SECS, &revocations)
+        .map_err(|e| e.to_string())?;
+    chat.broadcast_freshness(&proof)
+        .map_err(|e| e.to_string())?;
+    Ok(proof)
 }
 
 #[cfg(test)]
