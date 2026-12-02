@@ -4250,7 +4250,6 @@ impl Chat {
         self.lists_acted.remove(&peer);
         self.last_sibling_announce.remove(&peer);
         self.revocations_checked.remove(&peer);
-        self.revocations_cursor.remove(&peer);
         self.freshness_checked.remove(&peer);
         self.sibling_pending.remove(&peer);
         self.history_requested.remove(&peer);
