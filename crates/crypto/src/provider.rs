@@ -235,7 +235,7 @@ impl Provider {
         // identidade: a prova nova já passou por `verify_at`, então substitui a ilegível. Um erro ao **ler** o
         // banco continua erro (`?`): gravar por cima de uma linha que não se conseguiu olhar reabriria o
         // fail-open. A leitura pública (`freshness`) segue falhando fechada na mesma linha.
-        if kept_is_at_least(&tx, identity, rank)? {
+        if kept_is_at_least(&tx, identity, (u64::MAX, u64::MAX))? {
             return Ok(false);
         }
         #[cfg(test)]
