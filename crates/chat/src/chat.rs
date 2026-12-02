@@ -3629,10 +3629,7 @@ impl Chat {
                     });
                 }
             }
-            WrittenOverUnreadable => self.queue.push_back(ChatEvent::FreshnessRowReplaced {
-                peer,
-                identity: identity.clone(),
-            }),
+            WrittenOverUnreadable => {}
             Written | KeptEqual => {}
         }
     }
