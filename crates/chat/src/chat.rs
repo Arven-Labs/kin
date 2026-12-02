@@ -3722,8 +3722,8 @@ impl Chat {
     /// Os `limit` primeiros tombstones da lista de um peer da identidade `who`: **os da minha identidade
     /// primeiro** e só então os das demais (auditoria 3c-ii-b, I1: um contato não pode empurrar para fora a
     /// revogação do meu device roubado), cada grupo do mais recente ao mais antigo. O store não tem
-    /// deslocamento (`revocations(identities, limit)`): o cursor (P41 l) pede `limit = cursor + lote` e pula o
-    /// que já saiu.
+    /// deslocamento (`revocations(identities, limit)`): o cursor (P41 l) pede `limit = cursor + lote + 1` (o
+    /// `+ 1` diz se ainda sobra algo depois do lote) e pula o que já saiu.
     fn revocations_to_resend(
         &self,
         who: &IdentityId,
@@ -3770,9 +3770,13 @@ impl Chat {
     /// o último reenvio (tombstone novo no topo), o cursor volta ao início: um tombstone novo da minha
     /// identidade não espera uma volta inteira atrás dele (auditoria 3c-ii-b, I1). Um tombstone novo que
     /// entra atrás do primeiro (de outra identidade, com os da minha na frente) desloca os seguintes: repete
-    /// um item já enviado, nunca pula um dos que já estavam na lista (o store só insere, e o filtro do peer é o
-    /// mesmo), e o novo só sai na volta seguinte. O cursor avança ao enviar, sem ack: um lote perdido só volta
-    /// na volta seguinte.
+    /// um item já enviado e o novo só sai na volta seguinte; enquanto o filtro do peer é o mesmo (o store só
+    /// insere) nenhum item que já estava na lista é pulado. **Ressalva:** `trust`/`untrust` do peer muda o
+    /// filtro, e aí o cursor pode repetir ou pular itens até a volta seguinte.
+    ///
+    /// O cursor avança pelo número de itens **enviados**, em ordem, parando na primeira cifra que falha
+    /// (auditoria I-1): se nenhum saiu, o cursor e `revocations_sent` ficam como estavam. Sem ack, um lote
+    /// que foi cifrado mas se perdeu na rede só volta na volta seguinte.
     fn announce_revocations(&mut self, peer: PeerId) {
         if !self.connected.contains(&peer) {
             return;
@@ -3809,18 +3813,27 @@ impl Chat {
             _ => 0,
         };
         let batch = &list[skip..list.len().min(skip + REVOCATIONS_RESEND_MAX)];
-        if list.len() > skip + REVOCATIONS_RESEND_MAX {
+        // Em ordem, parando na primeira cifra que falha: o cursor e o intervalo só andam pelo que saiu
+        // (auditoria I-1). Se nada saiu, ficam como estavam e a próxima conexão tenta o mesmo lote.
+        let mut sent = 0;
+        for revocation in batch {
+            if !self.send_revocation(peer, revocation) {
+                break;
+            }
+            sent += 1;
+        }
+        if sent == 0 {
+            return;
+        }
+        self.revocations_sent.insert(peer, now);
+        if sent == batch.len() && list.len() <= skip + REVOCATIONS_RESEND_MAX {
+            self.revocations_cursor.remove(&peer);
+        } else {
             let cursor = ResendCursor {
-                next: skip + batch.len(),
+                next: skip + sent,
                 head: head.clone(),
             };
             self.revocations_cursor.insert(peer, cursor);
-        } else {
-            self.revocations_cursor.remove(&peer);
-        }
-        self.revocations_sent.insert(peer, now);
-        for revocation in batch {
-            self.send_revocation(peer, revocation);
         }
     }
 
@@ -3835,18 +3848,24 @@ impl Chat {
 
     /// Cifra o tombstone para `peer` e o transmite (como `announce_relays`: fora da outbox, sem ack, então
     /// uma entrega perdida não volta ao `Chat`; o reenvio ao conectar é a 3c-ii-b).
-    fn send_revocation(&mut self, peer: PeerId, revocation: &DeviceRevocation) {
+    /// Devolve se **enviou**: se a cifra falha, o `Chat` descarta (`Dropped`) e devolve `false`, e o reenvio ao
+    /// conectar não avança o cursor nem gasta o intervalo por esse item (P41 l, auditoria I-1).
+    fn send_revocation(&mut self, peer: PeerId, revocation: &DeviceRevocation) -> bool {
         let payload = Payload::Revocation(Box::new(revocation.clone())).encode();
         let Some(conversation) = self.conversations.get_mut(&peer) else {
             // `revocation_targets` só devolve peers com conversa: se isto rodar, o filtro mudou.
             debug_assert!(false, "destino do tombstone sem conversa");
-            return;
+            return false;
         };
         match conversation.encrypt(&payload) {
             Ok(wire) => {
                 self.transmit(peer, &Envelope::Mls(wire));
+                true
             }
-            Err(e) => self.drop_message(peer, e.into()),
+            Err(e) => {
+                self.drop_message(peer, e.into());
+                false
+            }
         }
     }
 
