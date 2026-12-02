@@ -172,7 +172,7 @@ fn freshness_not_kept_notice(peer: &str, identity: &str) -> String {
 fn freshness_row_replaced_notice(peer: &str, identity: &str) -> String {
     format!(
         "(prova de frescor de {identity} recebida de {peer} gravada por cima de uma linha ilegível do banco; \
-         não dá para saber se a anterior era mais nova)"
+         a anterior era mais velha)"
     )
 }
 
