@@ -406,31 +406,28 @@ pub struct FreshnessReport {
 }
 
 /// Para que lado o resumo da prova e os tombstones daqui divergem (P41 g). Só diz o que as **contagens**
-/// permitem dizer; sem direção possível, é `Unknown`, não um palpite.
+/// permitem dizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Divergence {
     /// O resumo bate: nada a dizer.
-    None,
+    InSync,
     /// A prova conta mais tombstones do que tenho: estou atrasado.
     LocalBehind,
-    /// Tenho mais tombstones do que a prova conta: ela é mais velha que um tombstone que recebi (até 24 h)
-    /// ou quem a emitiu ainda não o tinha.
-    ProofOlder,
-    /// As contagens são iguais e o resumo difere (tombstones diferentes): sem direção.
+    /// Tenho mais tombstones do que a prova conta.
+    LocalAhead,
+    /// Esqueleto: some na correção (as contagens iguais passam a ser `LocalBehind`).
     Unknown,
 }
 
 impl FreshnessReport {
     /// Direção da divergência, derivada de `matches`, `proof_count` e `local_count` (pura: não lê o store).
-    /// Compara só as **contagens**; com o mesmo número de tombstones e resumo diferente não há direção a
-    /// afirmar, e o resultado é `Unknown`.
     pub fn divergence(&self) -> Divergence {
         if self.matches {
-            return Divergence::None;
+            return Divergence::InSync;
         }
         match self.proof_count.cmp(&self.local_count) {
             std::cmp::Ordering::Greater => Divergence::LocalBehind,
-            std::cmp::Ordering::Less => Divergence::ProofOlder,
+            std::cmp::Ordering::Less => Divergence::LocalAhead,
             std::cmp::Ordering::Equal => Divergence::Unknown,
         }
     }
@@ -11306,9 +11303,13 @@ mod tests {
         assert!(FreshnessReport::of(&proof, &[], PROOF_AT + 3600).expired);
     }
 
-    /// P41 (g): a direção sai só das contagens. Cada caso monta a prova e os tombstones locais a partir de
-    /// 4 tombstones verdadeiros (`t0..t3`); o `assert` acumula os casos errados. 2 contra 3 nos dois
-    /// sentidos e 2 contra 1 com conjuntos disjuntos não coincidem com o 1/1 das outras fixtures.
+    /// P41 (g): `LocalBehind` é certo (falta ao menos um tombstone aqui) sempre que a prova tem o mesmo número
+    /// ou mais tombstones e o resumo difere: o resumo deduplica por tripla, então com a mesma cardinalidade e
+    /// conjuntos diferentes cada lado tem algo que o outro não tem. `LocalAhead` (a prova tem menos) é
+    /// ambíguo: o local pode ser superconjunto, ou a prova ser velha E faltar algo aqui (prova {X}, local
+    /// {A, B}). Cada caso monta a prova e os tombstones locais a partir de 4 tombstones verdadeiros
+    /// (`t0..t3`); o `assert` acumula os casos errados. Há 2/3 nos dois sentidos e 2/2 e 1/1 com um tombstone
+    /// diferente, que não coincidem com o 1/1 igual das outras fixtures.
     #[test]
     fn the_divergence_says_which_side_is_behind_by_the_counts() {
         let authority = authority_for(&StandaloneIdentity::generate());
@@ -11317,8 +11318,8 @@ mod tests {
             indexes.iter().map(|&i| t[i].clone()).collect()
         };
         // (nome, tombstones na prova, tombstones daqui, esperado)
-        let cases: [(&str, &[usize], &[usize], Divergence); 8] = [
-            ("2/2 iguais", &[0, 1], &[0, 1], Divergence::None),
+        let cases: [(&str, &[usize], &[usize], Divergence); 10] = [
+            ("2/2 iguais", &[0, 1], &[0, 1], Divergence::InSync),
             (
                 "3/2, local contido",
                 &[0, 1, 2],
@@ -11329,18 +11330,25 @@ mod tests {
                 "2/3, prova contida",
                 &[0, 1],
                 &[0, 1, 2],
-                Divergence::ProofOlder,
+                Divergence::LocalAhead,
+            ),
+            (
+                "1/2 com local superconjunto",
+                &[0],
+                &[0, 1],
+                Divergence::LocalAhead,
             ),
             (
                 "2/2 com um diferente",
                 &[0, 1],
                 &[0, 3],
-                Divergence::Unknown,
+                Divergence::LocalBehind,
             ),
+            ("1/1 com um diferente", &[0], &[1], Divergence::LocalBehind),
             ("1/0", &[0], &[], Divergence::LocalBehind),
-            ("0/1", &[], &[0], Divergence::ProofOlder),
+            ("0/1", &[], &[0], Divergence::LocalAhead),
             ("2/1 disjuntos", &[0, 1], &[2], Divergence::LocalBehind),
-            ("1/2 disjuntos", &[2], &[0, 1], Divergence::ProofOlder),
+            ("1/2 disjuntos", &[2], &[0, 1], Divergence::LocalAhead),
         ];
 
         let wrong: Vec<String> = cases
