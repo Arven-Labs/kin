@@ -92,6 +92,24 @@ pub enum ChatEvent {
     NotAdmitted {
         peer: PeerId,
     },
+    /// P41 (a): `peer` mandou uma prova de frescor de `identity` e eu **a ignorei** porque já guardo uma de rank
+    /// **estritamente melhor** (rank `(created_at da autoridade, issued_at)` maior: autoridade com `created_at`
+    /// maior, ou emitida depois). Não é a mesma prova de novo (o reenvio normal do primário não avisa nada).
+    /// Uma vez por conexão e por peer (a marca é por peer, não por identidade, e só some ao desconectar), com
+    /// teto; só local. **Limites:** um contato que reenvia uma prova antiga e ainda válida também o dispara
+    /// (até ~4 por minuto por peer, a cota de `FRESHNESS_PER_WINDOW`); com a admissão aberta, 64 peers com
+    /// prova antiga válida enchem o teto. Nada no app faz o aviso parar.
+    FreshnessNotKept {
+        peer: PeerId,
+        identity: IdentityId,
+    },
+    /// P41 (s): a prova de `identity` recebida de `peer` foi gravada **por cima de uma linha ilegível** do
+    /// banco (corrompida, ou de um formato que este binário não lê). Não diz se a prova que havia era melhor
+    /// ou pior: não deu para ler. Só local.
+    FreshnessRowReplaced {
+        peer: PeerId,
+        identity: IdentityId,
+    },
     /// P18 (d): `peer` chegou com um token vivo de um convite meu e a aprovação
     /// ([`Chat::set_require_approval`]) está ligada: a conversa **não** abre até [`Chat::approve`] (ou
     /// morre em [`Chat::deny`]). `identity` é a do certificado que o peer apresentou no `Hello`. Uma vez
@@ -477,6 +495,9 @@ const REPLAY_MAX_AGE: Duration = Duration::from_secs(120);
 /// Quantos peers recusados podem estar avisados ao mesmo tempo (P34). Acima disso, recusa sem aviso: o teto
 /// só limita a visibilidade, nunca a admissão (auditoria do PR #257, baixo 2).
 const MAX_NOT_ADMITTED_NOTIFIED: usize = 64;
+/// Quantos peers podem estar avisados de uma prova de frescor ignorada ao mesmo tempo (P41 a). Acima disso,
+/// ignora sem aviso: o teto só limita a visibilidade, nunca a gravação.
+const MAX_FRESHNESS_IGNORED_NOTIFIED: usize = 64;
 
 /// Quantos pedidos de entrada (P18 d) podem esperar `approve`/`deny` ao mesmo tempo. Acima disso o peer cai
 /// no `NotAdmitted` de sempre: o teto limita a fila de decisões, não a admissão (que segue fechada).
@@ -685,6 +706,9 @@ pub struct Chat {
     /// Peers que o portão recusou e que já avisei nesta conexão (P34): um `NotAdmitted` por conexão, com
     /// teto. Em memória; some com a conexão.
     not_admitted_notified: HashSet<PeerId>,
+    /// Peers de quem já avisei nesta conexão que ignorei uma prova de frescor de rank menor (P41 a): um
+    /// `FreshnessNotKept` por conexão, com teto. Em memória; some com a conexão.
+    freshness_ignored_notified: HashSet<PeerId>,
     /// P18 (d): com a aprovação ligada, o token vivo não basta: o convidante confirma cada entrada.
     require_approval: bool,
     /// Pedidos aguardando `approve`/`deny` (peer e identidade do `Hello`), com teto. Em memória; some com a
@@ -1007,6 +1031,7 @@ impl Chat {
             replayed: HashSet::new(),
             late_ack: HashSet::new(),
             not_admitted_notified: HashSet::new(),
+            freshness_ignored_notified: HashSet::new(),
             require_approval: false,
             pending_approval: HashMap::new(),
             approved: HashSet::new(),
@@ -2036,6 +2061,7 @@ impl Chat {
                 self.replay.remove(&peer);
                 self.late_ack.retain(|(p, _)| *p != peer);
                 self.not_admitted_notified.remove(&peer);
+                self.freshness_ignored_notified.remove(&peer);
                 self.forget_approval(&peer);
                 self.retry.remove(&peer);
                 // O token apresentado vale por conexão: o `Hello` seguinte o apresenta de novo.
@@ -3557,8 +3583,10 @@ impl Chat {
     /// Uma prova de frescor chegou de `peer` (P30, 4c; ADR 0048). Ordem, como no tombstone: cota do peer
     /// (conta toda tentativa, também a recusada: a verificação custa CPU), admissão pela identidade da
     /// **cadeia assinada** (a minha ou uma que aceitei) e só então a gravação, que confere assinatura,
-    /// cadeia e validade. Só grava: **não repassa** (decisão do dono; a emissão é da 4d) e não avisa a
-    /// aplicação (4e).
+    /// cadeia e validade. Só grava: **não repassa** (decisão do dono; a emissão é da 4d). Avisa a aplicação do
+    /// que o store fez só nos dois casos de [`Self::note_freshness_outcome`] (P41 a e s). Prova de identidade
+    /// que eu não aceito é recusada **em silêncio** (`Ok`, P41 h): a cota já foi gasta, nada é gravado e nada
+    /// vai à tela nem ao peer.
     fn on_freshness(&mut self, peer: PeerId, proof: &Freshness) -> Result<(), Error> {
         let now = Instant::now();
         let window = self.revocation_window;
@@ -3571,10 +3599,42 @@ impl Chat {
         }
         seen.1 += 1;
         if !self.is_trusted(proof.identity()) {
-            return Err(Error::UnauthorizedFreshness);
+            return Ok(());
         }
-        self.device.store_freshness(proof, now_secs())?;
+        let outcome = self.device.store_freshness(proof, now_secs())?;
+        self.note_freshness_outcome(peer, proof.identity(), outcome);
         Ok(())
+    }
+
+    /// O que a pessoa fica sabendo do resultado do store para a prova de `identity` recebida de `peer` (P41 a e
+    /// s). Só dois resultados viram evento: `KeptBetter` (rank estritamente menor ignorado: `FreshnessNotKept`,
+    /// uma vez por conexão e por peer, com teto) e `WrittenOverUnreadable` (`FreshnessRowReplaced`, sem trava: a
+    /// linha passa a ser legível). `Written` e `KeptEqual` (o reenvio normal do primário) não dizem nada.
+    fn note_freshness_outcome(
+        &mut self,
+        peer: PeerId,
+        identity: &IdentityId,
+        outcome: kin_crypto::StoreOutcome,
+    ) {
+        use kin_crypto::StoreOutcome::{KeptBetter, KeptEqual, Written, WrittenOverUnreadable};
+        match outcome {
+            KeptBetter => {
+                if !self.freshness_ignored_notified.contains(&peer)
+                    && self.freshness_ignored_notified.len() < MAX_FRESHNESS_IGNORED_NOTIFIED
+                {
+                    self.freshness_ignored_notified.insert(peer);
+                    self.queue.push_back(ChatEvent::FreshnessNotKept {
+                        peer,
+                        identity: identity.clone(),
+                    });
+                }
+            }
+            WrittenOverUnreadable => self.queue.push_back(ChatEvent::FreshnessRowReplaced {
+                peer,
+                identity: identity.clone(),
+            }),
+            Written | KeptEqual => {}
+        }
     }
 
     /// Derruba toda conversa com um device que o store marca como revogado (P30, 3d-ii-b2; ADR 0029) ou que é
@@ -3970,7 +4030,7 @@ impl Chat {
         }
         if matches!(
             self.device.store_freshness(proof, now_secs())?,
-            kin_crypto::StoreOutcome::KeptBetter
+            kin_crypto::StoreOutcome::KeptBetter | kin_crypto::StoreOutcome::KeptEqual
         ) {
             return Ok(FreshnessBroadcast::NotKept);
         }
@@ -11436,9 +11496,12 @@ mod tests {
         assert!(bia.freshness_of(&bia_key.id()).unwrap().is_some());
     }
 
-    /// Ter conversa não basta (como no tombstone): a Ana tem conversa, mas a Bia não a aceitou.
+    /// Ter conversa não basta (como no tombstone): a Ana tem conversa, mas a Bia não a aceitou. P41 (h): a
+    /// recusa é **silenciosa** (`Ok`, sem `Dropped` nem evento): quem eu não aceito não vira ruído na tela. A
+    /// prova NÃO é gravada (lido no store, não por `freshness_of`, que já devolve `None` para quem não é
+    /// confiável: a leitura pelo relatório não distinguiria "não gravou" de "não reporta").
     #[tokio::test]
-    async fn a_proof_of_an_identity_i_only_have_a_conversation_with_is_refused() {
+    async fn a_proof_of_an_identity_i_only_have_a_conversation_with_is_refused_silently() {
         let Household {
             mut bia,
             ana_key,
@@ -11446,13 +11509,199 @@ mod tests {
             ..
         } = household();
         let proof = fresh_proof(&authority_for(&ana_key), 0, &[]);
+        let _ = events(&mut bia);
 
-        let err = bia
-            .on_mls(ana_peer, &freshness_wire(&mut ana_raw, &proof))
-            .unwrap_err();
+        bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &proof))
+            .unwrap();
 
-        assert!(matches!(err, Error::UnauthorizedFreshness), "{err:?}");
-        assert!(bia.freshness_of(&ana_key.id()).unwrap().is_none());
+        assert!(bia.device.freshness(&ana_key.id()).unwrap().is_none());
+        assert!(freshness_notices(&events(&mut bia)).is_empty());
+    }
+
+    /// Eventos de frescor (P41 a e s) numa lista de eventos.
+    fn freshness_notices(events: &[ChatEvent]) -> Vec<&ChatEvent> {
+        events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    ChatEvent::FreshnessNotKept { .. } | ChatEvent::FreshnessRowReplaced { .. }
+                )
+            })
+            .collect()
+    }
+
+    /// P41 (a): uma prova de rank **estritamente menor** que a guardada é ignorada e **diz isso**: um
+    /// `FreshnessNotKept` por conexão e por peer. Ela não substitui a guardada. A prova de `issued_at` maior que
+    /// vem antes (`Written`) não avisa nada (o efeito "avisa" existe depois da menor). Ao desconectar o peer, a
+    /// marca some (conexão nova, aviso novo).
+    #[tokio::test]
+    async fn a_lower_rank_proof_is_ignored_and_says_so_once_per_connection() {
+        let Household {
+            mut bia,
+            bia_key,
+            sibling: (sibling_peer, mut sibling_raw),
+            ..
+        } = household();
+        let authority = authority_for(&bia_key);
+        let (high, low, lower_still) = (
+            fresh_proof(&authority, 10, &[]),
+            fresh_proof(&authority, 0, &[]),
+            fresh_proof(&authority, 1, &[]),
+        );
+        let _ = events(&mut bia);
+
+        let mut notices = Vec::new();
+        for proof in [&high, &low, &lower_still] {
+            bia.on_mls(sibling_peer, &freshness_wire(&mut sibling_raw, proof))
+                .unwrap();
+            notices.push(events(&mut bia));
+        }
+
+        let expected = ChatEvent::FreshnessNotKept {
+            peer: sibling_peer,
+            identity: bia_key.id(),
+        };
+        assert_eq!(
+            [
+                freshness_notices(&notices[0]),
+                freshness_notices(&notices[1]),
+                freshness_notices(&notices[2]),
+            ],
+            [vec![], vec![&expected], vec![]],
+            "a melhor não avisa, a 1ª menor avisa, a 2ª menor (mesma conexão) não repete"
+        );
+        assert_eq!(
+            bia.device
+                .freshness(&bia_key.id())
+                .unwrap()
+                .map(|p| p.issued_at),
+            Some(high.issued_at),
+            "a melhor continua guardada"
+        );
+        bia.handle(NodeEvent::PeerDisconnected(sibling_peer));
+        assert!(
+            !bia.freshness_ignored_notified.contains(&sibling_peer),
+            "conexão nova, aviso novo"
+        );
+    }
+
+    /// P41 (a): a prova **igual** (a mesma de novo, que o primário reenvia a cada conexão, ou outra do mesmo
+    /// rank) não avisa nada. O controle no fim: uma de rank menor depois delas avisa, então o "nada" não é
+    /// um evento que nunca sai.
+    #[tokio::test]
+    async fn an_equal_rank_proof_says_nothing_but_a_lower_one_after_it_does() {
+        let Household {
+            mut bia,
+            bia_key,
+            sibling: (sibling_peer, mut sibling_raw),
+            ..
+        } = household();
+        let authority = authority_for(&bia_key);
+        let at = now_secs() + 10;
+        let high = authority.issue_freshness(at, 3600, &[]).unwrap();
+        let same_rank = authority
+            .issue_freshness(at, 3600, &[authority_revocation(&authority)])
+            .unwrap();
+        let low = fresh_proof(&authority, 0, &[]);
+        let _ = events(&mut bia);
+
+        let mut counts = Vec::new();
+        for proof in [&high, &high, &same_rank, &low] {
+            bia.on_mls(sibling_peer, &freshness_wire(&mut sibling_raw, proof))
+                .unwrap();
+            counts.push(freshness_notices(&events(&mut bia)).len());
+        }
+
+        assert_eq!(counts, [0, 0, 0, 1], "só a de rank menor avisa");
+    }
+
+    /// P41 (a): o aviso tem teto (`MAX_FRESHNESS_IGNORED_NOTIFIED`): com o teto cheio de **outros** peers, a
+    /// prova menor é ignorada sem aviso (o teto limita a visibilidade, nunca a gravação). Com 1 vaga, avisa
+    /// (controle: o efeito existe).
+    #[tokio::test]
+    async fn the_ignored_proof_notice_has_a_ceiling() {
+        let mut problems = Vec::new();
+        for (filled, want) in [
+            (MAX_FRESHNESS_IGNORED_NOTIFIED - 1, 1),
+            (MAX_FRESHNESS_IGNORED_NOTIFIED, 0),
+        ] {
+            let Household {
+                mut bia,
+                bia_key,
+                sibling: (sibling_peer, mut sibling_raw),
+                ..
+            } = household();
+            let authority = authority_for(&bia_key);
+            let (high, low) = (
+                fresh_proof(&authority, 10, &[]),
+                fresh_proof(&authority, 0, &[]),
+            );
+            bia.on_mls(sibling_peer, &freshness_wire(&mut sibling_raw, &high))
+                .unwrap();
+            for _ in 0..filled {
+                bia.freshness_ignored_notified.insert(PeerId::random());
+            }
+            let _ = events(&mut bia);
+
+            bia.on_mls(sibling_peer, &freshness_wire(&mut sibling_raw, &low))
+                .unwrap();
+
+            let got = freshness_notices(&events(&mut bia)).len();
+            if got != want {
+                problems.push(format!("{filled} avisados: esperava {want}, veio {got}"));
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// P41 (a e s): o que cada resultado do store vira para a pessoa. Só `KeptBetter` (rank estritamente
+    /// menor ignorado) e `WrittenOverUnreadable` (linha ilegível substituída) avisam; `Written` e `KeptEqual`
+    /// (o caso normal) não. A ordem põe `KeptBetter` por último: ele é o único com trava por conexão.
+    /// (A linha ilegível não dá para fabricar daqui: o banco é do `kin_crypto`; por isso o mapeamento é testado
+    /// direto, e o `on_freshness` só é provado ponta a ponta para `KeptBetter`.)
+    #[tokio::test]
+    async fn each_store_outcome_says_what_it_should_to_the_person() {
+        use kin_crypto::StoreOutcome::{KeptBetter, KeptEqual, Written, WrittenOverUnreadable};
+        let Household {
+            mut bia,
+            bia_key,
+            sibling: (sibling_peer, _),
+            ..
+        } = household();
+        let identity = bia_key.id();
+        let _ = events(&mut bia);
+        let mut problems = Vec::new();
+
+        for (name, outcome, want) in [
+            ("Written", Written, None),
+            ("KeptEqual", KeptEqual, None),
+            (
+                "WrittenOverUnreadable",
+                WrittenOverUnreadable,
+                Some(ChatEvent::FreshnessRowReplaced {
+                    peer: sibling_peer,
+                    identity: identity.clone(),
+                }),
+            ),
+            (
+                "KeptBetter",
+                KeptBetter,
+                Some(ChatEvent::FreshnessNotKept {
+                    peer: sibling_peer,
+                    identity: identity.clone(),
+                }),
+            ),
+        ] {
+            bia.note_freshness_outcome(sibling_peer, &identity, outcome);
+
+            let got = events(&mut bia);
+            let got = freshness_notices(&got);
+            if got.as_slice() != want.iter().collect::<Vec<_>>().as_slice() {
+                problems.push(format!("{name}: esperava {want:?}, veio {got:?}"));
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
     }
 
     /// Assinatura adulterada e prova vencida chegam ao store e voltam como erro, sem gravar.
@@ -11549,10 +11798,9 @@ mod tests {
         } = household();
         let proof = fresh_proof(&authority_for(&ana_key), 0, &[]);
         for _ in 0..FRESHNESS_PER_WINDOW {
-            let err = bia
-                .on_mls(ana_peer, &freshness_wire(&mut ana_raw, &proof))
-                .unwrap_err();
-            assert!(matches!(err, Error::UnauthorizedFreshness), "{err:?}");
+            // P41 (h): a recusa de quem não aceito é silenciosa (`Ok`), mas a tentativa conta na cota.
+            bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &proof))
+                .unwrap();
         }
 
         let err = bia
