@@ -283,7 +283,7 @@ fn manual_refused_reply(remaining: u64) -> String {
 /// recusa a partir de `atraso >= limite`).
 fn clock_behind_reply(behind_secs: u64) -> String {
     let skew = kin_identity::CLOCK_SKEW_SECS;
-    let wait = behind_secs.saturating_sub(skew - 1);
+    let wait = behind_secs.saturating_sub(skew);
     format!(
         "(não emiti a prova de frescor: o relógio do sistema está {behind_secs} s atrás da última prova que emiti, e a \
          nova teria de levar uma data mais de {} min à frente do relógio, o que o store recusa. Nada foi gravado nem \
