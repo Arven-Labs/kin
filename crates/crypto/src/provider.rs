@@ -53,11 +53,11 @@ type SeamHook = Box<dyn Fn(Seam)>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Seam {
     /// Depois da leitura sem lock (caminho rápido) e antes de pedir o lock de escrita.
-    AfterFastRead,
+    UnlockedRead,
     /// Depois da releitura sob o lock e antes do `INSERT`.
-    AfterReread,
+    LockedReread,
     /// Depois do `INSERT` e antes do `COMMIT`.
-    AfterInsert,
+    Inserted,
 }
 
 impl Provider {
@@ -224,7 +224,7 @@ impl Provider {
             return Ok(false);
         }
         #[cfg(test)]
-        self.at_seam(Seam::AfterFastRead);
+        self.at_seam(Seam::UnlockedRead);
         // Caminho de gravação: o lock de escrita **antes** de reler (`BEGIN IMMEDIATE`), porque outro processo
         // pode ter gravado uma melhor depois da leitura rápida. Não encontrei nada que impeça dois processos no
         // mesmo `mls.sqlite`. Se o lock não vem dentro do `busy_timeout` da conexão, é `SQLITE_BUSY`, que sai
@@ -239,7 +239,7 @@ impl Provider {
             return Ok(false);
         }
         #[cfg(test)]
-        self.at_seam(Seam::AfterReread);
+        self.at_seam(Seam::LockedReread);
         tx.execute(
             "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)
              ON CONFLICT (identity) DO UPDATE SET proof = excluded.proof",
@@ -247,7 +247,7 @@ impl Provider {
         )
         .map_err(Error::storage)?;
         #[cfg(test)]
-        self.at_seam(Seam::AfterInsert);
+        self.at_seam(Seam::Inserted);
         tx.commit().map_err(Error::storage)?;
         Ok(true)
     }
@@ -1132,12 +1132,12 @@ mod tests {
         assert_eq!(a.freshness(&master.id()).unwrap(), Some(better));
     }
 
-    /// Leitura e escrita ficam na **mesma** transação: depois da releitura sob o lock (`AfterReread`) e depois
-    /// do `INSERT`, antes do `COMMIT` (`AfterInsert`), uma 3ª conexão (outro processo) tenta pegar o lock de
+    /// Leitura e escrita ficam na **mesma** transação: depois da releitura sob o lock (`LockedReread`) e depois
+    /// do `INSERT`, antes do `COMMIT` (`Inserted`), uma 3ª conexão (outro processo) tenta pegar o lock de
     /// escrita e tem de receber "locked" nos dois pontos. Se o código fizesse `BEGIN IMMEDIATE`, ler, `COMMIT`
-    /// e só depois gravar em autocommit, o lock já estaria solto nos dois pontos (no `AfterInsert` o `INSERT`
+    /// e só depois gravar em autocommit, o lock já estaria solto nos dois pontos (no `Inserted` o `INSERT`
     /// em autocommit já terminou) e a 3ª conexão o pegaria. Confere a premissa: cada costura foi chamada
-    /// exatamente uma vez (a `AfterFastRead` também é registrada e fica de fora destas asserções).
+    /// exatamente uma vez (a `UnlockedRead` também é registrada e fica de fora destas asserções).
     ///
     /// É uma **guarda**: passa sobre o código atual e só a mutação (commit antes do `INSERT`) o prova.
     #[test]
@@ -1168,7 +1168,7 @@ mod tests {
         assert!(a.store_freshness(&valid, NOW).unwrap());
 
         let seen = seen.borrow();
-        for wanted in [Seam::AfterReread, Seam::AfterInsert] {
+        for wanted in [Seam::LockedReread, Seam::Inserted] {
             let at_point: Vec<_> = seen.iter().filter(|(point, _)| *point == wanted).collect();
             assert_eq!(at_point.len(), 1, "{wanted:?}: {seen:?}");
             let outcome = &at_point[0].1;
@@ -1180,7 +1180,7 @@ mod tests {
     }
 
     /// O caminho rápido lê **sem** lock, então outro processo pode gravar uma prova melhor entre essa leitura
-    /// e o lock. A costura `AfterFastRead` faz isso: uma 2ª conexão grava a melhor depois da leitura rápida
+    /// e o lock. A costura `UnlockedRead` faz isso: uma 2ª conexão grava a melhor depois da leitura rápida
     /// do A, que viu "sem linha". A tem de **reler sob o lock**, ver a melhor e devolver `Ok(false)` sem a
     /// sobrescrever. Sem a releitura (decidir só pela leitura rápida) o A gravaria a pior por cima. Confere a
     /// premissa: a costura foi chamada.
@@ -1204,14 +1204,14 @@ mod tests {
         let racing = high.clone();
         a.set_seam(move |point| {
             log.borrow_mut().push(point);
-            if point == Seam::AfterFastRead {
+            if point == Seam::UnlockedRead {
                 assert!(other.store_freshness(&racing, now).unwrap());
             }
         });
 
         let result = a.store_freshness(&mid, now);
 
-        assert!(calls.borrow().contains(&Seam::AfterFastRead), "{calls:?}");
+        assert!(calls.borrow().contains(&Seam::UnlockedRead), "{calls:?}");
         assert!(matches!(result, Ok(false)), "{result:?}");
         assert_eq!(a.freshness(&master.id()).unwrap(), Some(high));
     }
