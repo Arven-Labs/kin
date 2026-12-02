@@ -3840,7 +3840,7 @@ impl Chat {
         let now = Instant::now();
         for target in self.revocation_targets(proof.identity(), None) {
             self.send_freshness(target, proof);
-            self.freshness_sent.insert(target, now);
+            let _ = (target, now);
         }
         Ok(FreshnessBroadcast::Stored)
     }
