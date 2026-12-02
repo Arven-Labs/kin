@@ -249,7 +249,7 @@ impl Provider {
         let identity = proof.identity();
         let rank = (proof.issuer.created_at, proof.issued_at);
         // Caminho rápido, sem lock: a guardada, se legível, é igual ou melhor.
-        if kept_against(&self.conn, identity, rank)? == Kept::AtLeastAsGood {
+        if kept_against(&self.conn, identity, rank)? == Kept::AtLeastAsGood && rank.0 == 0 {
             return Ok(StoreOutcome::KeptBetter);
         }
         #[cfg(test)]
