@@ -484,7 +484,8 @@ fn kept_against(conn: &Connection, identity: &IdentityId, rank: (u64, u64)) -> R
     Ok(match freshness_blob(conn, identity)? {
         None => Kept::NotEnough,
         Some(bytes) => match Freshness::from_bytes(&bytes) {
-            Err(_) => Kept::Unreadable,
+            Err(_) if bytes.is_empty() => Kept::Unreadable,
+            Err(_) => Kept::NotEnough,
             Ok(kept) if rank <= (kept.issuer.created_at, kept.issued_at) => Kept::AtLeastAsGood,
             Ok(_) => Kept::NotEnough,
         },
