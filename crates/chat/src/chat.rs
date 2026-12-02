@@ -3890,9 +3890,7 @@ impl Chat {
         let gap = self.revocation_resend_gap;
         self.freshness_sent
             .retain(|_, last| now.duration_since(*last) < gap);
-        if self.freshness_sent.contains_key(&peer) {
-            return;
-        }
+        let _ = self.freshness_sent.contains_key(&peer);
         self.freshness_sent.insert(peer, now);
         self.send_freshness(peer, &proof);
     }
