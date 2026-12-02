@@ -187,12 +187,7 @@ impl Emitter {
         if emitted {
             return line;
         }
-        // Uma frase só: a linha da falha já vem entre parênteses, e `(...) (...)` seria duplo.
-        let reason = line.strip_prefix('(').unwrap_or(&line);
-        format!(
-            "(a revogação está gravada, mas a prova de frescor NÃO foi renovada, e o resumo dela pode estar sem este \
-             tombstone até a próxima emissão; {reason}"
-        )
+        not_renewed_reply(&line)
     }
 
     /// Tenta emitir e devolve a linha e se emitiu (o store aceitou a prova).
@@ -232,6 +227,16 @@ impl Emitter {
             _ => (NOT_PRIMARY.to_string(), false),
         }
     }
+}
+
+/// O prefixo do reemit que não emitiu, numa frase só com a linha da falha (`failure`).
+fn not_renewed_reply(failure: &str) -> String {
+    // Uma frase só: a linha da falha já vem entre parênteses, e `(...) (...)` seria duplo.
+    let reason = failure.strip_prefix('(').unwrap_or(failure);
+    format!(
+        "(a revogação está gravada, mas a prova de frescor NÃO foi renovada, e o resumo dela pode estar sem este \
+         tombstone até a próxima emissão; {reason}"
+    )
 }
 
 /// A linha de um `/revoke` cujo tombstone já estava gravado: a prova não é reemitida (o resumo não mudou).
@@ -1024,6 +1029,8 @@ mod tests {
 
         assert!(second.contains("já estava gravado"), "{second}");
         assert!(second.contains("não foi reemitida"), "{second}");
+        assert!(second.contains("já cobre o resumo"), "{second}");
+        assert!(second.contains("a quem está conectado"), "{second}");
         assert!(!second.starts_with("(prova de frescor emitida"), "{second}");
         let report = chat.freshness_of(&identity.id()).unwrap().unwrap();
         assert_eq!((report.proof_count, report.local_count), (2, 2));
@@ -1039,6 +1046,111 @@ mod tests {
         let report = chat.freshness_of(&identity.id()).unwrap().unwrap();
         assert_eq!((report.proof_count, report.local_count), (3, 3));
         assert_eq!(report.issued_at, now + 2);
+    }
+
+    /// O `/revoke` cuja reemissão FALHOU (o store tinha uma prova à frente, `NotKept`) deixa a prova guardada
+    /// sem o tombstone. Com o relógio já passando da prova guardada, repetir o `/revoke` do MESMO device
+    /// (o `Chat` devolve `Ok`, a contagem de tombstones não cresce) tem de reemitir, com o resumo que conta
+    /// os 2 tombstones, e a resposta não pode dizer "já estava gravado" nem que a prova já cobre o resumo.
+    #[tokio::test]
+    async fn repeating_a_revoke_after_a_failed_reemit_emits_the_proof_with_the_tombstone() {
+        let identity = primary();
+        let LocalIdentity::Primary(authority) = &identity else {
+            panic!("só o primário assina aqui");
+        };
+        let mut chat = chat_with_the_store_ahead(&identity);
+        chat.broadcast_revocation(&revocation_by(&identity))
+            .unwrap();
+        let device = DeviceKey::generate();
+        let certificate = authority
+            .authorize_device(
+                &DeviceKey::generate().public_key(),
+                &device.public_key(),
+                &device.nostr_public_key(),
+                1,
+            )
+            .unwrap();
+        let revocation = authority.revoke_device(&certificate, 2).unwrap();
+        let mut emitter = Emitter::default();
+        let base = clock(0);
+
+        let failed = emitter
+            .revoke_and_reemit(&mut chat, &identity, &revocation, base + 20)
+            .unwrap();
+
+        assert!(failed.contains("NÃO foi renovada"), "{failed}");
+        let stale = chat.freshness_of(&identity.id()).unwrap().unwrap();
+        assert_eq!((stale.proof_count, stale.local_count), (0, 2), "premissa");
+        assert!(
+            !stale.matches,
+            "premissa: a prova guardada não tem o tombstone"
+        );
+
+        let again = emitter
+            .revoke_and_reemit(&mut chat, &identity, &revocation, base + 70)
+            .unwrap();
+
+        assert!(again.starts_with("(prova de frescor emitida"), "{again}");
+        assert!(!again.contains("já estava gravado"), "{again}");
+        let report = chat.freshness_of(&identity.id()).unwrap().unwrap();
+        assert_eq!((report.proof_count, report.local_count), (2, 2), "{again}");
+        assert!(report.matches);
+        assert_eq!(report.issued_at, base + 70);
+    }
+
+    /// Sem nenhuma prova guardada (a emissão ao subir falhou, por exemplo), um `/revoke` de um tombstone que o
+    /// store já conhecia também reemite: não há prova que "já cubra" o resumo.
+    #[tokio::test]
+    async fn a_revoke_with_no_proof_stored_emits_even_if_the_tombstone_was_already_known() {
+        let identity = primary();
+        let LocalIdentity::Primary(authority) = &identity else {
+            panic!("só o primário assina aqui");
+        };
+        let mut chat = chat_of(&identity);
+        chat.broadcast_revocation(&revocation_by(&identity))
+            .unwrap();
+        let device = DeviceKey::generate();
+        let certificate = authority
+            .authorize_device(
+                &DeviceKey::generate().public_key(),
+                &device.public_key(),
+                &device.nostr_public_key(),
+                1,
+            )
+            .unwrap();
+        let revocation = authority.revoke_device(&certificate, 2).unwrap();
+        chat.broadcast_revocation(&revocation).unwrap();
+        assert!(
+            chat.freshness_of(&identity.id()).unwrap().is_none(),
+            "premissa: nenhuma prova guardada"
+        );
+        let mut emitter = Emitter::default();
+        let now = clock(50);
+
+        let reply = emitter
+            .revoke_and_reemit(&mut chat, &identity, &revocation, now)
+            .unwrap();
+
+        assert!(reply.starts_with("(prova de frescor emitida"), "{reply}");
+        let report = chat.freshness_of(&identity.id()).unwrap().unwrap();
+        assert_eq!((report.proof_count, report.local_count), (2, 2), "{reply}");
+        assert_eq!(report.issued_at, now);
+    }
+
+    /// A linha de falha entra no prefixo sem o seu parêntese de abertura; se ela não o tiver, o prefixo fecha o
+    /// parêntese mesmo assim, e a linha final fica balanceada nos dois casos.
+    #[test]
+    fn the_not_renewed_prefix_is_balanced_whether_or_not_the_failure_line_has_parentheses() {
+        for failure in ["(com parênteses (e um aninhado))", "sem parênteses"] {
+            let reply = not_renewed_reply(failure);
+
+            let opens = reply.matches('(').count();
+            let closes = reply.matches(')').count();
+            assert_eq!(opens, closes, "{failure:?} deu {reply}");
+            assert!(reply.starts_with("(a revogação está gravada"), "{reply}");
+            assert!(reply.ends_with(')'), "{reply}");
+            assert!(!reply.contains("; ("), "{reply}");
+        }
     }
 
     /// Uma tentativa de `/freshness` que FALHA (o store já guarda uma prova à frente: `NotKept`) não começa a
