@@ -238,7 +238,7 @@ impl Emitter {
 /// vem entre parênteses (e `(...) (...)` seria duplo), então o parêntese de abertura dela é aproveitado; se
 /// ela não começar por `(`, o prefixo fecha o seu próprio parêntese no fim e a linha fica balanceada.
 fn not_renewed_reply(failure: &str) -> String {
-    let (reason, close) = match failure.strip_prefix('(') {
+    let (reason, close) = match failure.strip_prefix('[') {
         Some(reason) => (reason, ""),
         None => (failure, ")"),
     };
