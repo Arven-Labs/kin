@@ -9,7 +9,7 @@ use openmls_rust_crypto::RustCrypto;
 use openmls_sqlite_storage::{Codec, Connection, SqliteStorageProvider};
 use openmls_traits::OpenMlsProvider;
 use openmls_traits::random::OpenMlsRand as _;
-use rusqlite::{OptionalExtension as _, params};
+use rusqlite::{OptionalExtension as _, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 
 use crate::{Error, open_db};
@@ -39,6 +39,25 @@ pub(crate) struct Provider {
     crypto: RustCrypto,
     storage: SqliteStorageProvider<JsonCodec, Rc<Connection>>,
     conn: Rc<Connection>,
+    /// Só para teste: costura chamada pelo `store_freshness` em pontos fixos (ver [`Seam`]), para um teste
+    /// agir "como outro processo" entre dois passos, sem depender de tempo.
+    #[cfg(test)]
+    seam: std::cell::RefCell<Option<SeamHook>>,
+}
+
+#[cfg(test)]
+type SeamHook = Box<dyn Fn(Seam)>;
+
+/// Pontos do `store_freshness` onde a costura de teste é chamada.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seam {
+    /// Depois da leitura sem lock (caminho rápido) e antes de pedir o lock de escrita.
+    UnlockedRead,
+    /// Depois da releitura sob o lock e antes do `INSERT`.
+    LockedReread,
+    /// Depois do `INSERT` e antes do `COMMIT`.
+    Inserted,
 }
 
 impl Provider {
@@ -71,7 +90,22 @@ impl Provider {
             crypto: RustCrypto::default(),
             storage: SqliteStorageProvider::new(conn.clone()),
             conn,
+            #[cfg(test)]
+            seam: std::cell::RefCell::new(None),
         })
+    }
+
+    /// Só para teste: instala a costura (ver [`Seam`]).
+    #[cfg(test)]
+    fn set_seam(&self, hook: impl Fn(Seam) + 'static) {
+        *self.seam.borrow_mut() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn at_seam(&self, point: Seam) {
+        if let Some(hook) = self.seam.borrow().as_ref() {
+            hook(point);
+        }
     }
 
     pub(crate) fn meta(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
@@ -158,6 +192,23 @@ impl Provider {
     /// àquela autoridade (auditoria da 4c, I1). Devolve `true` se a prova passou a ser a guardada e `false`
     /// se já havia uma igual ou melhor (idempotente; **sem sinal** de que a prova foi ignorada, o que a 4d/4e
     /// precisam expor). Prova vencida é recusada ao gravar, mas a já gravada **não** é apagada ao vencer.
+    ///
+    /// **Dois caminhos** (P41 b). *Rápido, sem lock:* lê o rank guardado sem transação e, se a guardada é
+    /// legível e igual ou melhor, devolve `Ok(false)` direto. É seguro porque, por esta função, o rank guardado
+    /// só cresce: "pior ou igual" visto sem lock continua verdadeiro, e repetir uma prova (reenvio ao
+    /// conectar, replay de um contato) não toma o lock de escrita. *Com lock, só para gravar* (rank melhor,
+    /// sem linha, ou linha ilegível): `BEGIN IMMEDIATE`, **relê** dentro da transação, decide de novo e grava
+    /// na mesma transação; assim outro processo no mesmo arquivo não deixa a pior sobrescrever a melhor.
+    /// Uma linha guardada que **não decodifica** (P41 c) é substituída pela nova (nunca é "pior ou igual"); um
+    /// erro ao ler o banco, em qualquer dos caminhos, continua erro.
+    ///
+    /// **Ressalva do "rank só cresce":** vale para linhas que **este binário lê** e só para escritas feitas por
+    /// esta função. A substituição de uma linha ilegível **não compara rank**: um binário mais velho pode trocar
+    /// uma prova de formato futuro, melhor, por uma v1 mais antiga, e um binário novo veria o rank cair.
+    ///
+    /// **Custo:** o caminho de gravação pode esperar até 5 s pelo lock de outro processo (o `busy_timeout`
+    /// padrão do rusqlite 0.37, `inner_connection.rs`; o `open_db` não o muda) e depois vira `Error::Storage`
+    /// (`SQLITE_BUSY`): falha fechada, nunca um `Ok(false)` por não ter conseguido gravar.
     pub(crate) fn store_freshness(&self, proof: &Freshness, now: u64) -> Result<bool, Error> {
         if now == 0 {
             return Err(kin_identity::Error::InvalidFreshness.into());
@@ -168,36 +219,44 @@ impl Provider {
         }
         let identity = proof.identity();
         let rank = (proof.issuer.created_at, proof.issued_at);
-        // Ler e gravar sem transação: a conexão é de uma thread (`Rc`), então não há corrida dentro do
-        // processo. Dois processos no mesmo arquivo não são impedidos por nada (ver o P30 no PENDING).
-        if let Some(kept) = self.freshness(identity)?
-            && rank <= (kept.issuer.created_at, kept.issued_at)
-        {
+        // Caminho rápido, sem lock: a guardada, se legível, é igual ou melhor.
+        if kept_is_at_least(&self.conn, identity, rank)? {
             return Ok(false);
         }
-        self.conn
-            .execute(
-                "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)
-                 ON CONFLICT (identity) DO UPDATE SET proof = excluded.proof",
-                params![identity.to_base58(), proof.to_bytes()],
-            )
+        #[cfg(test)]
+        self.at_seam(Seam::UnlockedRead);
+        // Caminho de gravação: o lock de escrita **antes** de reler (`BEGIN IMMEDIATE`), porque outro processo
+        // pode ter gravado uma melhor depois da leitura rápida. Não encontrei nada que impeça dois processos no
+        // mesmo `mls.sqlite`. Se o lock não vem dentro do `busy_timeout` da conexão, é `SQLITE_BUSY`, que sai
+        // como `Error::Storage`. O descarte da transação (`Drop`) desfaz tudo em qualquer retorno antecipado.
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
             .map_err(Error::storage)?;
+        // Uma linha que não **decodifica** (corrompida, ou um `KFR` futuro que este binário não lê) não prende a
+        // identidade: a prova nova já passou por `verify_at`, então substitui a ilegível. Um erro ao **ler** o
+        // banco continua erro (`?`): gravar por cima de uma linha que não se conseguiu olhar reabriria o
+        // fail-open. A leitura pública (`freshness`) segue falhando fechada na mesma linha.
+        if kept_is_at_least(&tx, identity, rank)? {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        self.at_seam(Seam::LockedReread);
+        tx.execute(
+            "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)
+             ON CONFLICT (identity) DO UPDATE SET proof = excluded.proof",
+            params![identity.to_base58(), proof.to_bytes()],
+        )
+        .map_err(Error::storage)?;
+        #[cfg(test)]
+        self.at_seam(Seam::Inserted);
+        tx.commit().map_err(Error::storage)?;
         Ok(true)
     }
 
     /// A prova de frescor guardada para `identity`, se houver (mesmo vencida). Uma linha ilegível é **erro**,
     /// nunca "sem prova".
     pub(crate) fn freshness(&self, identity: &IdentityId) -> Result<Option<Freshness>, Error> {
-        let blob: Option<Vec<u8>> = self
-            .conn
-            .query_row(
-                "SELECT proof FROM kin_freshness WHERE identity = ?1",
-                [identity.to_base58()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(Error::storage)?;
-        blob.map(|bytes| Freshness::from_bytes(&bytes).map_err(Error::from))
+        freshness_blob(&self.conn, identity)?
+            .map(|bytes| Freshness::from_bytes(&bytes).map_err(Error::from))
             .transpose()
     }
 
@@ -358,6 +417,30 @@ impl Provider {
             .collect::<Result<_, _>>()
             .map_err(Error::storage)
     }
+}
+
+/// Os bytes da prova guardada para `identity`, sem decodificar. Erro do banco é `Error::Storage`; quem decodifica
+/// decide o que fazer com uma linha ilegível.
+fn freshness_blob(conn: &Connection, identity: &IdentityId) -> Result<Option<Vec<u8>>, Error> {
+    conn.query_row(
+        "SELECT proof FROM kin_freshness WHERE identity = ?1",
+        [identity.to_base58()],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(Error::storage)
+}
+
+/// Há, para `identity`, uma prova guardada **legível** de rank igual ou melhor que `rank`? Sem linha ou com
+/// linha que não decodifica é `false` (quem chama precisa gravar); erro ao ler o banco é erro.
+fn kept_is_at_least(
+    conn: &Connection,
+    identity: &IdentityId,
+    rank: (u64, u64),
+) -> Result<bool, Error> {
+    Ok(freshness_blob(conn, identity)?
+        .and_then(|bytes| Freshness::from_bytes(&bytes).ok())
+        .is_some_and(|kept| rank <= (kept.issuer.created_at, kept.issued_at)))
 }
 
 /// A chave de um tombstone: `(identidade, assinatura, rede, nostr)`. A identidade entra sempre: sem ela,
@@ -944,6 +1027,301 @@ mod tests {
 
         assert!(provider.store_freshness(&ana_proof, NOW).is_err());
         assert!(provider.freshness(&ana.id()).is_err());
+    }
+
+    // ---- P41 (b) e (c): dois processos no mesmo arquivo e linha ilegível ----
+
+    /// Dois `Provider` no MESMO arquivo (o que dois processos do `kin` fazem). Só a ordem do rank, em série:
+    /// **não** prova atomicidade (cada leitura já vê o que o outro gravou); prova que o rank vale entre
+    /// conexões diferentes: a pior não sobrescreve a melhor, e a melhor vence a pior, nos dois sentidos.
+    #[test]
+    fn two_providers_on_one_file_keep_the_best_proof_in_both_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mls.sqlite");
+        let (a, b) = (
+            Provider::open(Some(&path), None).unwrap(),
+            Provider::open(Some(&path), None).unwrap(),
+        );
+        let master = StandaloneIdentity::generate();
+        let authority = authority_created_at(&master, 1_000);
+        let (low, mid, high) = (
+            proof(&authority, NOW, 3600),
+            proof(&authority, NOW + 10, 3600),
+            proof(&authority, NOW + 20, 3600),
+        );
+        let now = NOW + 20;
+
+        assert!(a.store_freshness(&mid, now).unwrap());
+        assert!(!b.store_freshness(&low, now).unwrap());
+        assert_eq!(a.freshness(&master.id()).unwrap(), Some(mid.clone()));
+        assert_eq!(b.freshness(&master.id()).unwrap(), Some(mid));
+
+        assert!(b.store_freshness(&high, now).unwrap());
+        assert!(!a.store_freshness(&low, now).unwrap());
+        assert_eq!(a.freshness(&master.id()).unwrap(), Some(high.clone()));
+        assert_eq!(b.freshness(&master.id()).unwrap(), Some(high));
+        assert_eq!(freshness_rows(&a), 1);
+    }
+
+    /// Caminho rápido x caminho com lock. O outro processo é simulado por uma conexão que já segura o lock de
+    /// escrita (`BEGIN IMMEDIATE`) no mesmo arquivo; o `busy_timeout` do B é zerado, então "sem esperar" e
+    /// "falha fechada" não dependem de tempo:
+    /// - prova **pior ou igual** à guardada: `Ok(false)` sem erro (o rank só cresce, então ler sem lock que ela
+    ///   não melhora continua verdadeiro; repetir uma prova não deve tomar o lock de escrita);
+    /// - prova **melhor**, identidade **sem linha** e linha **ilegível** (as que precisariam gravar): falha
+    ///   fechada com "database is locked", nunca `Ok(false)`; depois que o outro solta o lock, a melhor grava
+    ///   (o `SQLITE_BUSY` não deixou estado para trás).
+    ///
+    /// Não prova um entrelaçamento real de dois processos nem que, com o lock nas mãos, a leitura do B enxerga o
+    /// que o A acabou de gravar (garantia do SQLite em WAL, exercitada só parcialmente: o teste da corrida
+    /// mostra que a releitura posterior vê o commit de outra conexão, não que a releitura sob lock vê o último
+    /// commit sob contenção).
+    #[test]
+    fn a_proof_that_is_not_better_needs_no_lock_but_one_that_must_write_fails_closed_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mls.sqlite");
+        let (a, b) = (
+            Provider::open(Some(&path), None).unwrap(),
+            Provider::open(Some(&path), None).unwrap(),
+        );
+        b.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let master = StandaloneIdentity::generate();
+        let authority = authority_created_at(&master, 1_000);
+        let (worse, kept, better) = (
+            proof(&authority, NOW, 3600),
+            proof(&authority, NOW + 10, 3600),
+            proof(&authority, NOW + 20, 3600),
+        );
+        let now = NOW + 20;
+        assert!(a.store_freshness(&kept, now).unwrap());
+        // Outra identidade, sem linha; e uma terceira, com linha ilegível.
+        let empty = proof(&authority_of(&StandaloneIdentity::generate()), NOW, 3600);
+        let broken_owner = StandaloneIdentity::generate();
+        let broken = proof(&authority_of(&broken_owner), NOW, 3600);
+        a.conn
+            .execute(
+                "INSERT INTO kin_freshness (identity, proof) VALUES (?1, x'00')",
+                [broken_owner.id().to_base58()],
+            )
+            .unwrap();
+
+        a.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut problems = Vec::new();
+        for (name, attempt) in [("worse", &worse), ("equal", &kept)] {
+            let got = b.store_freshness(attempt, now);
+            if !matches!(got, Ok(false)) {
+                problems.push(format!("{name}: esperava Ok(false), veio {got:?}"));
+            }
+        }
+        for (name, attempt) in [
+            ("better", &better),
+            ("no row", &empty),
+            ("unreadable", &broken),
+        ] {
+            let got = b.store_freshness(attempt, now);
+            if !matches!(&got, Err(Error::Storage(msg)) if msg.contains("locked")) {
+                problems.push(format!("{name}: esperava Storage(locked), veio {got:?}"));
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+        assert_eq!(a.freshness(&master.id()).unwrap(), Some(kept));
+        a.conn.execute_batch("ROLLBACK").unwrap();
+
+        assert!(b.store_freshness(&better, now).unwrap());
+        assert!(!b.store_freshness(&worse, now).unwrap());
+        assert_eq!(a.freshness(&master.id()).unwrap(), Some(better));
+    }
+
+    /// Leitura e escrita ficam na **mesma** transação: depois da releitura sob o lock (`LockedReread`) e depois
+    /// do `INSERT`, antes do `COMMIT` (`Inserted`), uma 3ª conexão (outro processo) tenta pegar o lock de
+    /// escrita e tem de receber "locked" nos dois pontos. Se o código fizesse `BEGIN IMMEDIATE`, ler, `COMMIT`
+    /// e só depois gravar em autocommit, o lock já estaria solto nos dois pontos (no `Inserted` o `INSERT`
+    /// em autocommit já terminou) e a 3ª conexão o pegaria. Confere a premissa: cada costura foi chamada
+    /// exatamente uma vez (a `UnlockedRead` também é registrada e fica de fora destas asserções).
+    ///
+    /// É uma **guarda**: passa sobre o código atual e só a mutação (commit antes do `INSERT`) o prova.
+    #[test]
+    fn the_reread_and_the_insert_share_one_write_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mls.sqlite");
+        let (a, c) = (
+            Provider::open(Some(&path), None).unwrap(),
+            Provider::open(Some(&path), None).unwrap(),
+        );
+        c.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        type Log = Rc<std::cell::RefCell<Vec<(Seam, Result<(), String>)>>>;
+        let seen: Log = Rc::default();
+        let log = seen.clone();
+        a.set_seam(move |point| {
+            let outcome = c
+                .conn
+                .execute_batch("BEGIN IMMEDIATE")
+                .map_err(|e| e.to_string());
+            if outcome.is_ok() {
+                c.conn.execute_batch("ROLLBACK").unwrap();
+            }
+            log.borrow_mut().push((point, outcome));
+        });
+        let master = StandaloneIdentity::generate();
+        let valid = proof(&authority_created_at(&master, 1_000), NOW, 3600);
+
+        assert!(a.store_freshness(&valid, NOW).unwrap());
+
+        let seen = seen.borrow();
+        for wanted in [Seam::LockedReread, Seam::Inserted] {
+            let at_point: Vec<_> = seen.iter().filter(|(point, _)| *point == wanted).collect();
+            assert_eq!(at_point.len(), 1, "{wanted:?}: {seen:?}");
+            let outcome = &at_point[0].1;
+            assert!(
+                matches!(outcome, Err(msg) if msg.contains("locked")),
+                "{wanted:?}: {outcome:?}"
+            );
+        }
+    }
+
+    /// O caminho rápido lê **sem** lock, então outro processo pode gravar uma prova melhor entre essa leitura
+    /// e o lock. A costura `UnlockedRead` faz isso: uma 2ª conexão grava a melhor depois da leitura rápida
+    /// do A, que viu "sem linha". A tem de **reler sob o lock**, ver a melhor e devolver `Ok(false)` sem a
+    /// sobrescrever. Sem a releitura (decidir só pela leitura rápida) o A gravaria a pior por cima. Confere a
+    /// premissa: a costura foi chamada.
+    #[test]
+    fn a_better_proof_written_after_the_unlocked_read_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mls.sqlite");
+        let (a, other) = (
+            Provider::open(Some(&path), None).unwrap(),
+            Provider::open(Some(&path), None).unwrap(),
+        );
+        let master = StandaloneIdentity::generate();
+        let authority = authority_created_at(&master, 1_000);
+        let (mid, high) = (
+            proof(&authority, NOW + 10, 3600),
+            proof(&authority, NOW + 20, 3600),
+        );
+        let now = NOW + 20;
+        let calls: Rc<std::cell::RefCell<Vec<Seam>>> = Rc::default();
+        let log = calls.clone();
+        let racing = high.clone();
+        a.set_seam(move |point| {
+            log.borrow_mut().push(point);
+            if point == Seam::UnlockedRead {
+                assert!(other.store_freshness(&racing, now).unwrap());
+            }
+        });
+
+        let result = a.store_freshness(&mid, now);
+
+        assert!(calls.borrow().contains(&Seam::UnlockedRead), "{calls:?}");
+        assert!(matches!(result, Ok(false)), "{result:?}");
+        assert_eq!(a.freshness(&master.id()).unwrap(), Some(high));
+    }
+
+    /// P41 (c): uma linha que não decodifica (lixo, vazia, truncada, `KFR` de versão futura que este binário
+    /// não lê) não trava a identidade: a prova nova, que já passou por `verify_at`, a substitui. A leitura
+    /// pública continua falhando fechada para a mesma linha **antes** de gravar. Uma fixture limpa por caso, e
+    /// a linha de outra identidade não é tocada.
+    #[test]
+    fn an_undecodable_row_is_replaced_by_a_valid_proof_but_the_public_read_still_fails() {
+        let master = StandaloneIdentity::generate();
+        let authority = authority_created_at(&master, 1_000);
+        let valid = proof(&authority, NOW, 3600);
+        let encoded = valid.to_bytes();
+        let mut future_version = encoded.clone();
+        future_version[3] = 2; // depois do magic `KFR` (3 bytes) vem a versão
+        let cases = [
+            ("garbage", vec![0u8]),
+            ("empty", Vec::new()),
+            ("truncated", encoded[..encoded.len() - 1].to_vec()),
+            ("future version", future_version),
+        ];
+        // As falhas de todos os casos acumulam e há UM assert no fim: o log mostra quais casos caíram.
+        let mut problems: Vec<String> = Vec::new();
+        for (name, bytes) in cases {
+            let provider = Provider::open(None, None).unwrap();
+            let other = StandaloneIdentity::generate();
+            let other_proof = proof(&authority_of(&other), NOW, 3600);
+            assert!(provider.store_freshness(&other_proof, NOW).unwrap());
+            provider
+                .conn
+                .execute(
+                    "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)",
+                    params![master.id().to_base58(), bytes],
+                )
+                .unwrap();
+            let read = provider.freshness(&master.id());
+            if !matches!(
+                read,
+                Err(Error::Identity(kin_identity::Error::InvalidFreshness))
+            ) {
+                problems.push(format!("{name}: leitura pública antes de gravar: {read:?}"));
+            }
+
+            let stored = provider.store_freshness(&valid, NOW);
+            if !matches!(stored, Ok(true)) {
+                problems.push(format!("{name}: store_freshness: {stored:?}"));
+            }
+            if provider.freshness(&master.id()).ok().flatten().as_ref() != Some(&valid) {
+                problems.push(format!("{name}: a linha não virou a prova nova"));
+            }
+            if freshness_rows(&provider) != 2 {
+                problems.push(format!("{name}: número de linhas != 2"));
+            }
+            if provider.freshness(&other.id()).ok().flatten().as_ref() != Some(&other_proof) {
+                problems.push(format!("{name}: a linha de outra identidade mudou"));
+            }
+            // Com a linha boa de volta, o rank volta a valer: uma prova pior não a desloca.
+            let worse = provider.store_freshness(&proof(&authority, NOW - 10, 3600), NOW);
+            if !matches!(worse, Ok(false)) {
+                problems.push(format!("{name}: prova pior depois da troca: {worse:?}"));
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// P41 (c), o outro lado: "ilegível substitui" vale só para erro de **decodificação**. Erro ao **ler** o
+    /// banco continua erro e não grava (senão volta o fail-open: gravar por cima de uma linha que não se
+    /// conseguiu olhar). Confere a causa do erro, mas **só o caso 2 prova a fronteira**:
+    /// 1. tabela ausente ("no such table"): só mostra que tabela ausente é erro. O `INSERT` também falharia,
+    ///    então este caso NÃO distingue "erro de leitura vira erro" de "erro de leitura vira substitui";
+    /// 2. linha com `TEXT` no lugar do blob (erro de tipo do rusqlite ao extrair a coluna, não de
+    ///    `Freshness::from_bytes`): o `INSERT ... ON CONFLICT` teria funcionado, então só a classificação do
+    ///    erro de leitura o segura. (Se `TEXT` deve contar como "ilegível" é decisão do dono; aqui fica fixado
+    ///    o comportamento conservador.)
+    #[test]
+    fn a_read_error_is_not_a_decode_error_and_replaces_nothing() {
+        let master = StandaloneIdentity::generate();
+        let valid = proof(&authority_of(&master), NOW, 3600);
+
+        let provider = Provider::open(None, None).unwrap();
+        provider
+            .conn
+            .execute("DROP TABLE kin_freshness", [])
+            .unwrap();
+        let err = provider.store_freshness(&valid, NOW).unwrap_err();
+        assert!(
+            matches!(&err, Error::Storage(msg) if msg.contains("no such table")),
+            "{err:?}"
+        );
+
+        let provider = Provider::open(None, None).unwrap();
+        provider
+            .conn
+            .execute(
+                "INSERT INTO kin_freshness (identity, proof) VALUES (?1, 'not a blob')",
+                [master.id().to_base58()],
+            )
+            .unwrap();
+        let err = provider.store_freshness(&valid, NOW).unwrap_err();
+        assert!(
+            matches!(&err, Error::Storage(msg) if msg.contains("Invalid column type")),
+            "{err:?}"
+        );
+        let still: String = provider
+            .conn
+            .query_row("SELECT proof FROM kin_freshness", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(still, "not a blob");
+        assert_eq!(freshness_rows(&provider), 1);
     }
 
     // ---- regime v4 por identidade (P30 3e-ii-a, ADR 0031) ----
