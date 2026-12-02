@@ -3994,9 +3994,8 @@ impl Chat {
         if self.freshness_sent.contains_key(&peer) {
             return;
         }
-        if self.send_freshness(peer, &proof) {
-            self.freshness_sent.insert(peer, now);
-        }
+        let _sent = self.send_freshness(peer, &proof);
+        self.freshness_sent.insert(peer, now);
     }
 
     /// Cifra a prova para `peer` e a transmite (como `send_revocation`: fora da outbox, sem ack). Devolve se
