@@ -3832,11 +3832,10 @@ impl Chat {
         if proof.identity() != self.device.identity() {
             return Err(Error::UnauthorizedFreshness);
         }
+        self.emitted_freshness = Some(proof.clone());
         if !self.device.store_freshness(proof, now_secs())? {
             return Ok(FreshnessBroadcast::NotKept);
         }
-        // Só depois de o store aceitar: uma prova `NotKept` nunca vira a emitida que o reenvio manda.
-        self.emitted_freshness = Some(proof.clone());
         let now = Instant::now();
         for target in self.revocation_targets(proof.identity(), None) {
             self.send_freshness(target, proof);
