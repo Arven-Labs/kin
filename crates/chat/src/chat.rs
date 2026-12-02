@@ -3599,7 +3599,7 @@ impl Chat {
         }
         seen.1 += 1;
         if !self.is_trusted(proof.identity()) {
-            return Ok(());
+            return Err(Error::UnauthorizedFreshness);
         }
         let outcome = self.device.store_freshness(proof, now_secs())?;
         self.note_freshness_outcome(peer, proof.identity(), outcome);
