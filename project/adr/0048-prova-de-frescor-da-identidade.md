@@ -46,3 +46,16 @@ O ADR 0011 tornou o frescor **obrigatório**: revogação só por push faz "não
 - Uma prova repassada por um device roubado é válida até `not_after`: o desenho limita a exposição, não a elimina.
 - A privacidade não muda: a prova só circula entre quem já conversa com a identidade.
 - **Não validado por mim**: se o resumo por tripla ordenada cobre todo caso de tombstone reemitido (o previsto é colapsar na tripla) e o comportamento com relógios muito diferentes.
+
+## Atualização 4c (Sessão 63, 2026-12-02; PR #462)
+
+A fatia 4c foi implementada. O que ficou diferente do texto acima, e por quê:
+
+- **Sem repasse** (decisão do dono, 2026-12-01). A decisão da fatia 4c dizia "repassável como o tombstone". O repasse não tem consumidor antes da emissão (4d), e repassar a última prova boa é exatamente o que um device roubado faz até ela vencer; a 4c só recebe e grava. O repasse (e a cota global que ele pede, P41 (e)) entra na 4d.
+- **Ordem do store: `(created_at da autoridade, issued_at)`**, não só `issued_at` (decisão do dono). Isto **antecipa** um pedaço da regra "a autoridade mais nova vence" que o texto reservava à 4f: sem ele, uma autoridade já substituída, com a chave ainda em mãos, deslocaria a prova da nova com um `issued_at` maior. Só vale para quem **já guarda** a prova da autoridade nova; quem só viu a velha guarda a velha.
+- **`created_at` da autoridade tem teto no futuro** (mudança minha, fora do plano, reversível; auditoria da 4c, I1): `store_freshness` recusa `created_at > now + 5 min`. O certificado `KAUT` não tem validade e o valor vem do relógio da máquina fria; sem o teto, um `created_at` enorme prenderia o frescor da identidade àquela autoridade. **Não cobre o relógio atrasado**: a rotação com relógio atrasado perde no rank em silêncio (P41 (a)).
+- **Relógio quebrado falha fechado nos dois lados**: `store_freshness` recusa `now == 0` (como a decisão 6) e `Chat::freshness_of` devolve erro em vez de "não vencida" (auditoria, I2).
+- **`Chat::freshness_of(identity)`** devolve `FreshnessReport` (`issued_at`, `not_after`, `expired`, `proof_count`, `local_count`, `matches`) sem evento nem aviso. `matches == false` **não diz a direção**: faltar um tombstone aqui e ter recebido um depois da emissão dão o mesmo resultado (P41 (g)).
+- **Cota de recebimento** própria, de 4 por peer na janela de 60 s, contando toda tentativa (também as recusadas), com a verificação custando 2 Ed25519 (a da mestra sobre a autoridade e a da autoridade sobre a prova), não 3. Valor **escolhido, não medido**.
+- **Prova vencida** é recusada ao gravar; a já gravada **não** é apagada ao vencer, e `freshness_of` a devolve com `expired`.
+- **Limites herdados** para a 4d/4e: P41 (a) a (g).
