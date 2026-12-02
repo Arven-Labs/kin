@@ -13,7 +13,7 @@ mod outbox;
 mod payload;
 mod wire;
 
-pub use chat::{Chat, ChatEvent, FreshnessBroadcast, FreshnessReport};
+pub use chat::{Chat, ChatEvent, Divergence, FreshnessBroadcast, FreshnessReport};
 pub use error::Error;
 pub use invite::{DEFAULT_INVITE_TTL, Invite, LiveInvite, MAX_INVITE_TTL};
 pub use mailbox::{Deposit, DepositId, Mailbox, MailboxEvent, MemoryMailbox, MemoryRelay};
