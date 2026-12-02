@@ -1083,19 +1083,15 @@ fn revoke_device(
                         .map_err(|e| e.to_string())
                 })
                 .and_then(|revocation| {
-                    chat.broadcast_revocation(&revocation)
-                        .map_err(|e| e.to_string())
+                    emitter.revoke_and_reemit(chat, identity, &revocation, now_secs())
                 });
             match result {
-                Ok(()) => {
+                Ok(reemit_line) => {
                     println!(
                         "(device {} revogado: tombstone gravado e enviado a quem está conectado; quem estiver offline só saberá quando reconectar)",
                         certificate.network_peer_id()
                     );
-                    println!(
-                        "{}",
-                        emitter.reemit_after_revoke(chat, identity, now_secs())
-                    );
+                    println!("{reemit_line}");
                 }
                 Err(e) => println!("(não revoguei: {e})"),
             }

@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use kin_chat::{Chat, FreshnessBroadcast};
-use kin_identity::{AuthorityIdentity, Freshness};
+use kin_identity::{AuthorityIdentity, DeviceRevocation, Freshness};
 
 use crate::keys::LocalIdentity;
 
@@ -141,6 +141,20 @@ impl Emitter {
             self.last_manual = Some(now);
         }
         line
+    }
+
+    /// O `/revoke` de ponta a ponta: grava e envia o `revocation` e reemite a prova (P41 i). Erro do `Chat` ao
+    /// gravar ou enviar vira `Err` (o chamador diz "não revoguei"); o `Ok` é a linha da reemissão.
+    pub fn revoke_and_reemit(
+        &mut self,
+        chat: &mut Chat,
+        identity: &LocalIdentity,
+        revocation: &DeviceRevocation,
+        now: u64,
+    ) -> Result<String, String> {
+        chat.broadcast_revocation(revocation)
+            .map_err(|e| e.to_string())?;
+        Ok(self.reemit_after_revoke(chat, identity, now))
     }
 
     /// Depois de um `/revoke` que gravou e enviou o tombstone: reemite a prova para o resumo contar o tombstone
@@ -842,6 +856,10 @@ mod tests {
         assert!(reply.contains("NÃO foi renovada"), "{reply}");
         assert!(reply.contains("o store já guarda"), "{reply}");
         assert!(!reply.contains("emitida"), "{reply}");
+        assert!(
+            !reply.contains(") ("),
+            "um parêntese só, sem '(...) (...)': {reply}"
+        );
         assert_eq!(emitter.last_issued, None);
         let report = chat.freshness_of(&identity.id()).unwrap().unwrap();
         assert_eq!(report.issued_at, ahead);
@@ -926,5 +944,147 @@ mod tests {
         let at_15 = emitter.emit_manual(&mut chat, &identity, now + 15);
         assert!(at_15.contains("emitida"), "{at_15}");
         assert_eq!(stored_issued_at(&chat, &identity), now + 15);
+    }
+
+    /// `/revoke` do MESMO device duas vezes (o `Chat` devolve `Ok` também para tombstone já gravado): a 1ª
+    /// reemite (2 tombstones: um de outro device e este), a 2ª NÃO reemite e o texto diz por quê, e a prova
+    /// guardada e o `last_issued` seguem os da 1ª. Um `/revoke` de um device NOVO depois volta a reemitir
+    /// (o resumo passa a 3), o que prova que a comparação é por contagem e não "nunca reemite".
+    #[tokio::test]
+    async fn a_repeated_revoke_of_the_same_device_emits_one_proof_only() {
+        let identity = primary();
+        let LocalIdentity::Primary(authority) = &identity else {
+            panic!("só o primário assina aqui");
+        };
+        let mut chat = chat_of(&identity);
+        let mut emitter = Emitter::default();
+        chat.broadcast_revocation(&revocation_by(&identity))
+            .unwrap();
+        let device = DeviceKey::generate();
+        let certificate = authority
+            .authorize_device(
+                &DeviceKey::generate().public_key(),
+                &device.public_key(),
+                &device.nostr_public_key(),
+                1,
+            )
+            .unwrap();
+        let revocation = authority.revoke_device(&certificate, 2).unwrap();
+        let now = clock(50);
+
+        let first = emitter
+            .revoke_and_reemit(&mut chat, &identity, &revocation, now)
+            .unwrap();
+
+        assert!(first.starts_with("(prova de frescor emitida"), "{first}");
+        let report = chat.freshness_of(&identity.id()).unwrap().unwrap();
+        assert_eq!((report.proof_count, report.local_count), (2, 2));
+        assert_eq!(report.issued_at, now);
+
+        let second = emitter
+            .revoke_and_reemit(&mut chat, &identity, &revocation, now + 1)
+            .unwrap();
+
+        assert!(second.contains("já estava gravado"), "{second}");
+        assert!(second.contains("não foi reemitida"), "{second}");
+        assert!(!second.starts_with("(prova de frescor emitida"), "{second}");
+        let report = chat.freshness_of(&identity.id()).unwrap().unwrap();
+        assert_eq!((report.proof_count, report.local_count), (2, 2));
+        assert_eq!(report.issued_at, now, "nenhuma prova nova");
+        assert_eq!(emitter.last_issued, Some(now));
+
+        let third = emitter
+            .revoke_and_reemit(&mut chat, &identity, &revocation_by(&identity), now + 2)
+            .unwrap();
+
+        assert!(third.starts_with("(prova de frescor emitida"), "{third}");
+        assert!(third.contains("resumo de 3 tombstone(s)"), "{third}");
+        let report = chat.freshness_of(&identity.id()).unwrap().unwrap();
+        assert_eq!((report.proof_count, report.local_count), (3, 3));
+        assert_eq!(report.issued_at, now + 2);
+    }
+
+    /// Uma tentativa de `/freshness` que FALHA (o store já guarda uma prova à frente: `NotKept`) não começa a
+    /// contar o intervalo: 11 s depois, uma que emite de verdade não é recusada. Com o relógio do cenário
+    /// fixo em `base`, a falha é em `base + 90` (a prova guardada é de `base + 100`) e a emissão em
+    /// `base + 101`.
+    #[tokio::test]
+    async fn a_manual_attempt_that_fails_does_not_start_the_gap() {
+        let identity = primary();
+        let mut chat = chat_of(&identity);
+        let base = clock(0);
+        let ahead = Emitter::default().emit(&mut chat, &identity, base + 100);
+        assert!(ahead.contains("emitida"), "controle: {ahead}");
+        let mut emitter = Emitter::default();
+
+        let failed = emitter.emit_manual(&mut chat, &identity, base + 90);
+
+        assert!(failed.starts_with("(não emiti"), "{failed}");
+        assert_eq!(emitter.last_issued, None);
+        let ok = emitter.emit_manual(&mut chat, &identity, base + 101);
+        assert!(ok.contains("emitida"), "{ok}");
+        assert!(!ok.contains("recusado"), "{ok}");
+        assert_eq!(stored_issued_at(&chat, &identity), base + 101);
+    }
+
+    /// O texto do relógio atrás com um atraso grande (a função pura): o atraso e quanto esperar
+    /// (`atraso - 299`), e não só o caso de 300 s.
+    #[test]
+    fn the_clock_behind_text_says_how_long_to_wait_for_a_big_lag() {
+        let reply = clock_behind_reply(3_600);
+
+        assert!(reply.contains("3600 s atrás da última prova"), "{reply}");
+        assert!(reply.contains("espere 3301 s"), "{reply}");
+    }
+
+    /// A reemissão depois do `/revoke` que NÃO emitiu guarda a linha da falha: o tique do timer, com a mesma
+    /// falha, não a repete.
+    #[tokio::test]
+    async fn a_reemit_that_did_not_emit_remembers_the_failure_so_the_timer_does_not_repeat_it() {
+        let identity = primary();
+        let mut chat = chat_with_the_store_ahead(&identity);
+        chat.broadcast_revocation(&revocation_by(&identity))
+            .unwrap();
+        let mut emitter = Emitter::default();
+        let now = clock(20);
+
+        let reply = emitter.reemit_after_revoke(&mut chat, &identity, now);
+
+        assert!(reply.contains("NÃO foi renovada"), "{reply}");
+        let remembered = emitter.last_message.clone().expect("a falha foi lembrada");
+        assert!(remembered.starts_with("(não emiti"), "{remembered}");
+        assert_eq!(emitter.emit_if_due(&mut chat, &identity, now + 1), None);
+    }
+
+    /// O texto do `NotKept` só promete a tentativa sozinha a cada 10 min quando nada foi emitido nesta
+    /// execução (`last_issued == None`: `due` é sempre verdadeiro). Com um `last_issued`, o `due` só vale 24 h
+    /// depois dele, e o texto diz isso em vez de prometer os 10 min.
+    #[tokio::test]
+    async fn the_not_kept_text_promises_the_automatic_retry_only_when_nothing_was_emitted() {
+        let identity = primary();
+        let mut chat = chat_of(&identity);
+        let base = clock(0);
+        let mut emitter = Emitter::default();
+        let first = emitter.emit(&mut chat, &identity, base - 1_000);
+        assert!(first.contains("emitida"), "controle: {first}");
+        let ahead = Emitter::default().emit(&mut chat, &identity, base + 60);
+        assert!(ahead.contains("emitida"), "controle: {ahead}");
+
+        let with_last = emitter.emit(&mut chat, &identity, base - 500);
+
+        assert!(with_last.starts_with("(não emiti"), "{with_last}");
+        assert_eq!(emitter.last_issued, Some(base - 1_000));
+        assert!(
+            with_last.contains("24 h depois da última prova"),
+            "{with_last}"
+        );
+        assert!(!with_last.contains("a cada 10 min"), "{with_last}");
+        assert!(with_last.contains("/freshness"), "{with_last}");
+
+        let without_last = Emitter::default().emit(&mut chat, &identity, base - 500);
+        assert!(
+            without_last.contains("tenta de novo sozinho a cada 10 min"),
+            "{without_last}"
+        );
     }
 }
