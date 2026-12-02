@@ -3854,11 +3854,12 @@ impl Chat {
         )?)
     }
 
-    /// Reenvia ao `peer`, ao conectar, a prova que **este device emitiu** (`emitted_freshness`), se ele aceita
-    /// a identidade dela (`accepts_identity`, a mesma regra de destino do tombstone). Uma avaliação por
-    /// conexão, mesmo sem prova, e no máximo um envio por `revocation_resend_gap` por peer: a cota do receptor
-    /// (`FRESHNESS_PER_WINDOW`) não zera ao reconectar. Não reenvia prova recebida de outro device (sem
-    /// repasse). Fora da outbox e sem ack: uma entrega perdida só se repete na próxima conexão.
+    /// Reenvia ao `peer`, ao conectar, a prova que **este device emitiu** (`emitted_freshness`), se
+    /// `accepts_identity` (a regra de destino do tombstone: irmão, ou contato que **eu** aceitei). Uma
+    /// avaliação por conexão, mesmo sem prova, e no máximo um envio por `revocation_resend_gap` por peer: a
+    /// cota do receptor (`FRESHNESS_PER_WINDOW`) não zera ao reconectar. Não reenvia prova recebida de outro
+    /// device (sem repasse). Fora da outbox e sem ack: uma entrega perdida só se repete numa conexão depois do
+    /// intervalo, ou na próxima emissão.
     fn announce_freshness(&mut self, peer: PeerId) {
         self.announce_freshness_at(peer, now_secs());
     }

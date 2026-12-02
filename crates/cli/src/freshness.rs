@@ -63,29 +63,51 @@ pub fn decide(is_primary: bool, last_issued: Option<u64>, now: u64) -> Decision 
     Decision::Emit { issued_at }
 }
 
-/// Estado da emissão: o último `issued_at` emitido (só em memória).
+/// Estado da emissão (só em memória): o último `issued_at` emitido e a última linha de falha mostrada.
 #[derive(Default)]
 pub struct Emitter {
     last_issued: Option<u64>,
-    // Esqueleto do lote 2 (commit só de testes): ainda não é lido nem escrito fora dos testes.
-    #[allow(dead_code)]
+    /// A última linha de FALHA que o usuário viu; um sucesso a zera. O tique do timer só imprime uma falha
+    /// que difere dela: sem isso, uma falha que persiste (relógio atrás do guardado) imprimiria uma linha a
+    /// cada tentativa de 10 min, 144 por dia no meio da conversa.
     last_message: Option<String>,
 }
 
 impl Emitter {
-    /// O braço do timer: emite só se [`due`] e devolve a linha; `None` se ainda não é a hora.
+    /// O braço do timer: tenta emitir se [`due`] e devolve a linha a imprimir. `None` se ainda não é a hora
+    /// ou se a falha é a mesma já mostrada. A tentativa continua a cada tique (é a recuperação automática
+    /// quando o relógio alcança o guardado); só a **linha** é suprimida. Um sucesso sempre imprime.
     pub fn emit_if_due(
         &mut self,
         chat: &mut Chat,
         identity: &LocalIdentity,
         now: u64,
     ) -> Option<String> {
-        due(self.last_issued, now).then(|| self.emit(chat, identity, now))
+        if !due(self.last_issued, now) {
+            return None;
+        }
+        let (line, emitted) = self.run(chat, identity, now);
+        if emitted {
+            self.last_message = None;
+            return Some(line);
+        }
+        if self.last_message.as_deref() == Some(line.as_str()) {
+            return None;
+        }
+        self.last_message = Some(line.clone());
+        Some(line)
     }
 
-    /// Emite uma prova agora, se `identity` for o primário, e devolve a linha para o usuário (sucesso ou
-    /// motivo de não ter emitido). Serve ao timer e ao `/freshness`.
+    /// `/freshness`: emite uma prova agora, se `identity` for o primário, e devolve a linha para o usuário
+    /// (sucesso ou motivo de não ter emitido). **Sempre** devolve a linha, repetida ou não.
     pub fn emit(&mut self, chat: &mut Chat, identity: &LocalIdentity, now: u64) -> String {
+        let (line, emitted) = self.run(chat, identity, now);
+        self.last_message = (!emitted).then(|| line.clone());
+        line
+    }
+
+    /// Tenta emitir e devolve a linha e se emitiu (o store aceitou a prova).
+    fn run(&mut self, chat: &mut Chat, identity: &LocalIdentity, now: u64) -> (String, bool) {
         let authority = match identity {
             LocalIdentity::Primary(authority) => Some(authority.as_ref()),
             LocalIdentity::Master(_) | LocalIdentity::Paired(_) => None,
@@ -98,30 +120,33 @@ impl Emitter {
                 match issue(chat, authority, issued_at) {
                     Ok(Some(proof)) => {
                         self.last_issued = Some(issued_at);
-                        format!(
+                        let line = format!(
                             "(prova de frescor emitida: resumo de {} tombstone(s), válida por {} dias; enviada aos contatos \
-                             que aceitam esta identidade, os conectados agora e os que conectarem depois, enquanto o kin \
-                             estiver aberto)",
+                             que aceitei, os conectados agora e os que conectarem depois (no máximo uma vez a cada 2 min \
+                             por contato; o reenvio para quando a prova vence), enquanto o kin estiver aberto)",
                             proof.revocations.count,
                             TTL_SECS / (24 * 60 * 60),
-                        )
+                        );
+                        (line, true)
                     }
                     // `last_issued` não anda: não houve emissão.
-                    Ok(None) => not_kept_reply(chat, identity),
-                    Err(e) => format!("(não emiti a prova de frescor: {e})"),
+                    Ok(None) => (not_kept_reply(chat, identity), false),
+                    Err(e) => (format!("(não emiti a prova de frescor: {e})"), false),
                 }
             }
-            (Decision::ClockFailed, _) => {
+            (Decision::ClockFailed, _) => (
                 "(não emiti a prova de frescor: o relógio do sistema falhou (devolveu 0))"
-                    .to_string()
-            }
-            _ => NOT_PRIMARY.to_string(),
+                    .to_string(),
+                false,
+            ),
+            _ => (NOT_PRIMARY.to_string(), false),
         }
     }
 }
 
 /// O texto de quando o store já guarda uma prova igual ou melhor: não emitiu, e (se der para ler) qual
-/// `issued_at` está guardado. O relógio atrás do guardado é a causa provável depois de um reinício.
+/// `issued_at` está guardado. O relógio atrás do guardado é a causa provável depois de um reinício. O texto diz
+/// que o kin tenta de novo sozinho (o tique do timer) e que `/freshness` força na hora.
 fn not_kept_reply(chat: &Chat, identity: &LocalIdentity) -> String {
     let kept = match chat.freshness_of(&identity.id()) {
         Ok(Some(report)) => format!(" (issued_at {})", report.issued_at),
@@ -129,7 +154,8 @@ fn not_kept_reply(chat: &Chat, identity: &LocalIdentity) -> String {
     };
     format!(
         "(não emiti a prova de frescor: o store já guarda uma prova igual ou melhor{kept}; nada foi gravado nem \
-         enviado. Se o relógio do sistema está atrás da última prova, acerte-o e use /freshness)"
+         enviado. O kin tenta de novo sozinho a cada 10 min; se o relógio do sistema está atrás da última prova, \
+         acerte-o, e /freshness tenta na hora)"
     )
 }
 
