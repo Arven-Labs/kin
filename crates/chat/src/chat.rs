@@ -3855,9 +3855,7 @@ impl Chat {
             Some(cursor) => {
                 self.revocations_cursor.insert(peer, cursor);
             }
-            None => {
-                self.revocations_cursor.remove(&peer);
-            }
+            None => {}
         }
     }
 
