@@ -1294,6 +1294,94 @@ mod tests {
         assert_eq!(a.freshness(&master.id()).unwrap(), Some(high));
     }
 
+    /// O resultado (`Written` x `WrittenOverUnreadable`) vem da releitura **sob o lock**, não da leitura rápida:
+    /// outra conexão pode mudar a linha entre as duas (costura `UnlockedRead`, dentro do gancho). Dois casos,
+    /// cada um com o que a leitura rápida viu diferente do que a releitura vê, então decidir pela rápida daria
+    /// o outro resultado:
+    /// - rápida sem linha, a outra conexão grava lixo (`x'00'`): sob o lock a linha é ilegível, resultado
+    ///   `WrittenOverUnreadable` (e não `Written`);
+    /// - rápida com lixo, a outra conexão troca a linha por uma prova **legível de rank menor**: sob o lock a
+    ///   linha é legível, resultado `Written` (e não `WrittenOverUnreadable`).
+    ///
+    /// Confere a premissa: a costura foi chamada em cada caso. Uma fixture limpa por caso.
+    #[test]
+    fn the_result_comes_from_the_reread_under_the_lock_not_from_the_unlocked_read() {
+        let master = StandaloneIdentity::generate();
+        let authority = authority_created_at(&master, 1_000);
+        let (low, valid) = (
+            proof(&authority, NOW, 3600),
+            proof(&authority, NOW + 10, 3600),
+        );
+        let now = NOW + 10;
+        let identity = master.id().to_base58();
+        // (nome, linha na leitura rápida, linha que o gancho deixa, resultado esperado)
+        let cases = [
+            (
+                "no row, then garbage",
+                None,
+                vec![0u8],
+                Stored::WrittenOverUnreadable,
+            ),
+            (
+                "garbage, then a readable lower rank",
+                Some(vec![0u8]),
+                low.to_bytes(),
+                Stored::Written,
+            ),
+        ];
+        let mut problems: Vec<String> = Vec::new();
+        for (name, at_unlocked_read, after_hook, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mls.sqlite");
+            let (a, other) = (
+                Provider::open(Some(&path), None).unwrap(),
+                Provider::open(Some(&path), None).unwrap(),
+            );
+            if let Some(bytes) = &at_unlocked_read {
+                a.conn
+                    .execute(
+                        "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)",
+                        params![identity, bytes],
+                    )
+                    .unwrap();
+            }
+            let calls: Rc<std::cell::RefCell<Vec<Seam>>> = Rc::default();
+            let log = calls.clone();
+            let racing_identity = identity.clone();
+            a.set_seam(move |point| {
+                log.borrow_mut().push(point);
+                if point == Seam::UnlockedRead {
+                    other
+                        .conn
+                        .execute(
+                            "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)
+                             ON CONFLICT (identity) DO UPDATE SET proof = excluded.proof",
+                            params![racing_identity, after_hook],
+                        )
+                        .unwrap();
+                }
+            });
+
+            let result = a.store_freshness(&valid, now);
+
+            if !calls.borrow().contains(&Seam::UnlockedRead) {
+                problems.push(format!("{name}: a costura não foi chamada: {calls:?}"));
+            }
+            if !matches!(&result, Ok(got) if *got == expected) {
+                problems.push(format!(
+                    "{name}: esperava Ok({expected:?}), veio {result:?}"
+                ));
+            }
+            if a.freshness(&master.id()).ok().flatten().as_ref() != Some(&valid) {
+                problems.push(format!("{name}: a linha não virou a prova nova"));
+            }
+            if freshness_rows(&a) != 1 {
+                problems.push(format!("{name}: número de linhas != 1"));
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
     /// P41 (c): uma linha que não decodifica (lixo, vazia, truncada, `KFR` de versão futura que este binário
     /// não lê) não trava a identidade: a prova nova, que já passou por `verify_at`, a substitui. A leitura
     /// pública continua falhando fechada para a mesma linha **antes** de gravar. Uma fixture limpa por caso, e
