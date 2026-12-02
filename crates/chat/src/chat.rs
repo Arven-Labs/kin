@@ -3824,7 +3824,7 @@ impl Chat {
         // O store não tem deslocamento: pede o que o cursor já passou, o lote e mais um (para saber se ainda
         // sobra algo depois do lote) e pula o que já saiu.
         let done = self.revocations_cursor.get(&peer).map_or(0, |c| c.next);
-        let list = match self.revocations_to_resend(&who, done + REVOCATIONS_RESEND_MAX + 1) {
+        let list = match self.revocations_to_resend(&who, done + REVOCATIONS_RESEND_MAX) {
             Ok(list) => list,
             Err(e) => return self.drop_message(peer, e),
         };
