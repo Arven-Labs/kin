@@ -35,7 +35,7 @@ pub const NOT_PRIMARY: &str = "(só o primário emite a prova de frescor: rode a
 /// `último + 24 h`. Relógio **atrás** do último emitido (ou em 0) não está devida, e a soma satura (não
 /// estoura).
 pub fn due(last_issued: Option<u64>, now: u64) -> bool {
-    last_issued.is_none_or(|last| now >= last.saturating_add(REISSUE_SECS))
+    last_issued.is_none_or(|last| now > last.saturating_add(REISSUE_SECS))
 }
 
 /// O que fazer num evento de emissão (o relógio do timer ou o `/freshness`).
