@@ -2061,7 +2061,6 @@ impl Chat {
                 self.replay.remove(&peer);
                 self.late_ack.retain(|(p, _)| *p != peer);
                 self.not_admitted_notified.remove(&peer);
-                self.freshness_ignored_notified.remove(&peer);
                 self.forget_approval(&peer);
                 self.retry.remove(&peer);
                 // O token apresentado vale por conexão: o `Hello` seguinte o apresenta de novo.
