@@ -509,8 +509,8 @@ fn kept_against(conn: &Connection, identity: &IdentityId, rank: (u64, u64)) -> R
             Err(_) => Kept::Unreadable,
             Ok(kept) => match rank.cmp(&(kept.issuer.created_at, kept.issued_at)) {
                 std::cmp::Ordering::Equal => Kept::Same,
-                std::cmp::Ordering::Less => Kept::Better,
-                std::cmp::Ordering::Greater => Kept::NotEnough,
+                std::cmp::Ordering::Less => Kept::NotEnough,
+                std::cmp::Ordering::Greater => Kept::Better,
             },
         },
     })
