@@ -3932,7 +3932,10 @@ impl Chat {
         if proof.identity() != self.device.identity() {
             return Err(Error::UnauthorizedFreshness);
         }
-        if !self.device.store_freshness(proof, now_secs())? {
+        if matches!(
+            self.device.store_freshness(proof, now_secs())?,
+            kin_crypto::StoreOutcome::KeptBetter
+        ) {
             return Ok(FreshnessBroadcast::NotKept);
         }
         // Só depois de o store aceitar: uma prova `NotKept` nunca vira a emitida que o reenvio manda.

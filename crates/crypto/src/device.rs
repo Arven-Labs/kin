@@ -12,7 +12,7 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider as _;
 
 use crate::Error;
-use crate::provider::Provider;
+use crate::provider::{Provider, StoreOutcome};
 
 pub(crate) const CIPHERSUITE: Ciphersuite =
     Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
@@ -200,9 +200,10 @@ impl CryptoDevice {
     }
 
     /// Grava a prova de frescor de uma identidade recebida (P30, 4c; ADR 0048). `now` (segundos Unix) vem
-    /// do chamador. Devolve `true` se a prova passou a ser a guardada e `false` se já havia uma igual ou
-    /// melhor (ver `Provider::store_freshness`).
-    pub fn store_freshness(&self, proof: &Freshness, now: u64) -> Result<bool, Error> {
+    /// do chamador. Devolve [`StoreOutcome`]: `Written` (passou a ser a guardada), `WrittenOverUnreadable` (idem,
+    /// por cima de uma linha ilegível, sem comparar rank) ou `KeptBetter` (já havia uma igual ou melhor);
+    /// ver `Provider::store_freshness`.
+    pub fn store_freshness(&self, proof: &Freshness, now: u64) -> Result<StoreOutcome, Error> {
         self.0.provider.store_freshness(proof, now)
     }
 

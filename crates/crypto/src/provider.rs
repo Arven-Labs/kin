@@ -33,6 +33,27 @@ impl Codec for JsonCodec {
     }
 }
 
+/// O que `store_freshness` fez com a prova que recebeu (P41 a/s). Só descreve o resultado; quem decide o que
+/// fazer com ele (avisar o usuário, repassar) é o chamador.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreOutcome {
+    /// A prova passou a ser a guardada: não havia linha, ou a linha legível era de rank menor.
+    Written,
+    /// A prova passou a ser a guardada **por cima de uma linha que não decodificava** (corrompida, vazia ou
+    /// de formato que este binário não lê). Só falha de **decodificação** (`Freshness::from_bytes`) conta:
+    /// erro ao ler o banco, inclusive coluna de tipo errado, continua erro e não grava. Essa substituição
+    /// **não compara rank**: o que havia não pôde ser lido, então não se sabe se era melhor (ver a ressalva em
+    /// `Provider::store_freshness`).
+    ///
+    /// O resultado **não distingue** "ilegível e pior" de "ilegível e melhor": quem avisar o usuário a partir
+    /// dele não pode afirmar "perdi uma prova melhor" nem "nada se perdeu".
+    WrittenOverUnreadable,
+    /// Nada foi gravado: já havia, legível, uma prova de rank igual ou melhor (a mesma prova de novo, uma de
+    /// `issued_at` menor ou de autoridade mais velha). Vale para o caminho rápido, sem lock, e para a
+    /// releitura sob o lock de escrita.
+    KeptBetter,
+}
+
 /// Provider do `openmls`: criptografia em Rust + estado MLS no SQLite. Os metadados do Kin
 /// (chave do device, conversas conhecidas) ficam no mesmo banco, em tabelas próprias.
 pub(crate) struct Provider {
@@ -189,27 +210,35 @@ impl Provider {
     /// autoridade já substituída, mas com a chave ainda em mãos, não a desloca; quem só viu a velha guarda a
     /// velha. O `created_at` da autoridade (assinado pela mestra, sem teto no certificado) também não pode
     /// passar de `now` mais a folga de 5 minutos: sem isso um valor enorme prenderia o frescor da identidade
-    /// àquela autoridade (auditoria da 4c, I1). Devolve `true` se a prova passou a ser a guardada e `false`
-    /// se já havia uma igual ou melhor (idempotente; **sem sinal** de que a prova foi ignorada, o que a 4d/4e
-    /// precisam expor). Prova vencida é recusada ao gravar, mas a já gravada **não** é apagada ao vencer.
+    /// àquela autoridade (auditoria da 4c, I1). Devolve [`StoreOutcome::Written`] se a prova passou a ser a guardada,
+    /// [`StoreOutcome::WrittenOverUnreadable`] se passou a ser a guardada **por cima de uma linha ilegível** e
+    /// [`StoreOutcome::KeptBetter`] se já havia uma igual ou melhor (idempotente; o chamador, e não esta função,
+    /// decide o que fazer com o sinal). Prova vencida é recusada ao gravar, mas a já gravada **não** é apagada
+    /// ao vencer.
     ///
     /// **Dois caminhos** (P41 b). *Rápido, sem lock:* lê o rank guardado sem transação e, se a guardada é
-    /// legível e igual ou melhor, devolve `Ok(false)` direto. É seguro porque, por esta função, o rank guardado
+    /// legível e igual ou melhor, devolve `Ok(KeptBetter)` direto. É seguro porque, por esta função, o rank guardado
     /// só cresce: "pior ou igual" visto sem lock continua verdadeiro, e repetir uma prova (reenvio ao
     /// conectar, replay de um contato) não toma o lock de escrita. *Com lock, só para gravar* (rank melhor,
     /// sem linha, ou linha ilegível): `BEGIN IMMEDIATE`, **relê** dentro da transação, decide de novo e grava
     /// na mesma transação; assim outro processo no mesmo arquivo não deixa a pior sobrescrever a melhor.
-    /// Uma linha guardada que **não decodifica** (P41 c) é substituída pela nova (nunca é "pior ou igual"); um
-    /// erro ao ler o banco, em qualquer dos caminhos, continua erro.
+    /// Uma linha guardada que **não decodifica** (P41 c) é substituída pela nova (nunca é "pior ou igual") e o
+    /// resultado é `WrittenOverUnreadable`, decidido pela releitura **sob o lock**; um erro ao ler o banco, em
+    /// qualquer dos caminhos, continua erro.
     ///
     /// **Ressalva do "rank só cresce":** vale para linhas que **este binário lê** e só para escritas feitas por
-    /// esta função. A substituição de uma linha ilegível **não compara rank**: um binário mais velho pode trocar
-    /// uma prova de formato futuro, melhor, por uma v1 mais antiga, e um binário novo veria o rank cair.
+    /// esta função. A substituição de uma linha ilegível **não compara rank** (é o que `WrittenOverUnreadable`
+    /// sinaliza): um binário mais velho pode trocar uma prova de formato futuro, melhor, por uma v1 mais
+    /// antiga, e um binário novo veria o rank cair.
     ///
     /// **Custo:** o caminho de gravação pode esperar até 5 s pelo lock de outro processo (o `busy_timeout`
     /// padrão do rusqlite 0.37, `inner_connection.rs`; o `open_db` não o muda) e depois vira `Error::Storage`
-    /// (`SQLITE_BUSY`): falha fechada, nunca um `Ok(false)` por não ter conseguido gravar.
-    pub(crate) fn store_freshness(&self, proof: &Freshness, now: u64) -> Result<bool, Error> {
+    /// (`SQLITE_BUSY`): falha fechada, nunca um `Ok(KeptBetter)` por não ter conseguido gravar.
+    pub(crate) fn store_freshness(
+        &self,
+        proof: &Freshness,
+        now: u64,
+    ) -> Result<StoreOutcome, Error> {
         if now == 0 {
             return Err(kin_identity::Error::InvalidFreshness.into());
         }
@@ -220,8 +249,8 @@ impl Provider {
         let identity = proof.identity();
         let rank = (proof.issuer.created_at, proof.issued_at);
         // Caminho rápido, sem lock: a guardada, se legível, é igual ou melhor.
-        if kept_is_at_least(&self.conn, identity, rank)? {
-            return Ok(false);
+        if kept_against(&self.conn, identity, rank)? == Kept::AtLeastAsGood {
+            return Ok(StoreOutcome::KeptBetter);
         }
         #[cfg(test)]
         self.at_seam(Seam::UnlockedRead);
@@ -235,8 +264,11 @@ impl Provider {
         // identidade: a prova nova já passou por `verify_at`, então substitui a ilegível. Um erro ao **ler** o
         // banco continua erro (`?`): gravar por cima de uma linha que não se conseguiu olhar reabriria o
         // fail-open. A leitura pública (`freshness`) segue falhando fechada na mesma linha.
-        if kept_is_at_least(&tx, identity, rank)? {
-            return Ok(false);
+        // A classificação do resultado vem **desta** leitura, sob o lock, e não da rápida: outra conexão pode ter
+        // mudado a linha entre as duas.
+        let kept = kept_against(&tx, identity, rank)?;
+        if kept == Kept::AtLeastAsGood {
+            return Ok(StoreOutcome::KeptBetter);
         }
         #[cfg(test)]
         self.at_seam(Seam::LockedReread);
@@ -249,7 +281,11 @@ impl Provider {
         #[cfg(test)]
         self.at_seam(Seam::Inserted);
         tx.commit().map_err(Error::storage)?;
-        Ok(true)
+        Ok(if kept == Kept::Unreadable {
+            StoreOutcome::WrittenOverUnreadable
+        } else {
+            StoreOutcome::Written
+        })
     }
 
     /// A prova de frescor guardada para `identity`, se houver (mesmo vencida). Uma linha ilegível é **erro**,
@@ -431,16 +467,28 @@ fn freshness_blob(conn: &Connection, identity: &IdentityId) -> Result<Option<Vec
     .map_err(Error::storage)
 }
 
-/// Há, para `identity`, uma prova guardada **legível** de rank igual ou melhor que `rank`? Sem linha ou com
-/// linha que não decodifica é `false` (quem chama precisa gravar); erro ao ler o banco é erro.
-fn kept_is_at_least(
-    conn: &Connection,
-    identity: &IdentityId,
-    rank: (u64, u64),
-) -> Result<bool, Error> {
-    Ok(freshness_blob(conn, identity)?
-        .and_then(|bytes| Freshness::from_bytes(&bytes).ok())
-        .is_some_and(|kept| rank <= (kept.issuer.created_at, kept.issued_at)))
+/// O que há guardado para uma identidade, visto contra o rank de uma prova nova.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kept {
+    /// Há uma prova **legível** de rank igual ou melhor: não se grava.
+    AtLeastAsGood,
+    /// Sem linha, ou linha legível de rank menor: grava.
+    NotEnough,
+    /// Há uma linha que **não decodifica**: grava, sem comparar rank (não há o que comparar).
+    Unreadable,
+}
+
+/// Classifica o que está guardado para `identity` contra `rank` (ver [`Kept`]). Só a **decodificação** que
+/// falha vira [`Kept::Unreadable`]; erro ao ler o banco é erro.
+fn kept_against(conn: &Connection, identity: &IdentityId, rank: (u64, u64)) -> Result<Kept, Error> {
+    Ok(match freshness_blob(conn, identity)? {
+        None => Kept::NotEnough,
+        Some(bytes) => match Freshness::from_bytes(&bytes) {
+            Err(_) => Kept::Unreadable,
+            Ok(kept) if rank <= (kept.issuer.created_at, kept.issued_at) => Kept::AtLeastAsGood,
+            Ok(_) => Kept::NotEnough,
+        },
+    })
 }
 
 /// A chave de um tombstone: `(identidade, assinatura, rede, nostr)`. A identidade entra sempre: sem ela,
@@ -823,7 +871,10 @@ mod tests {
         let ana_proof = proof(&authority_of(&ana), NOW, 3600);
 
         assert!(provider.freshness(&ana.id()).unwrap().is_none());
-        assert!(provider.store_freshness(&ana_proof, NOW).unwrap());
+        assert_eq!(
+            provider.store_freshness(&ana_proof, NOW).unwrap(),
+            StoreOutcome::Written
+        );
 
         assert_eq!(provider.freshness(&ana.id()).unwrap(), Some(ana_proof));
         assert!(provider.freshness(&bia.id()).unwrap().is_none());
@@ -834,9 +885,15 @@ mod tests {
         let provider = Provider::open(None, None).unwrap();
         let ana = StandaloneIdentity::generate();
         let ana_proof = proof(&authority_of(&ana), NOW, 3600);
-        assert!(provider.store_freshness(&ana_proof, NOW).unwrap());
+        assert_eq!(
+            provider.store_freshness(&ana_proof, NOW).unwrap(),
+            StoreOutcome::Written
+        );
 
-        assert!(!provider.store_freshness(&ana_proof, NOW).unwrap());
+        assert_eq!(
+            provider.store_freshness(&ana_proof, NOW).unwrap(),
+            StoreOutcome::KeptBetter
+        );
 
         assert_eq!(freshness_rows(&provider), 1);
     }
@@ -873,10 +930,11 @@ mod tests {
         );
         assert_eq!(freshness_rows(&provider), 0);
 
-        assert!(
+        assert_eq!(
             provider
                 .store_freshness(&proof(&ana, NOW - 100, 101), NOW)
-                .unwrap()
+                .unwrap(),
+            StoreOutcome::Written
         );
     }
 
@@ -896,10 +954,11 @@ mod tests {
         );
         assert_eq!(freshness_rows(&provider), 0);
 
-        assert!(
+        assert_eq!(
             provider
                 .store_freshness(&proof(&ana, NOW + 300, 3600), NOW)
-                .unwrap()
+                .unwrap(),
+            StoreOutcome::Written
         );
     }
 
@@ -925,10 +984,11 @@ mod tests {
         }
 
         let edge = authority_created_at(&master, NOW + 300);
-        assert!(
+        assert_eq!(
             provider
                 .store_freshness(&proof(&edge, NOW, 3600), NOW)
-                .unwrap()
+                .unwrap(),
+            StoreOutcome::Written
         );
     }
 
@@ -961,8 +1021,14 @@ mod tests {
         let from_old = proof(&old, NOW + 100, 3600);
 
         let provider = Provider::open(None, None).unwrap();
-        assert!(provider.store_freshness(&from_new, NOW + 100).unwrap());
-        assert!(!provider.store_freshness(&from_old, NOW + 100).unwrap());
+        assert_eq!(
+            provider.store_freshness(&from_new, NOW + 100).unwrap(),
+            StoreOutcome::Written
+        );
+        assert_eq!(
+            provider.store_freshness(&from_old, NOW + 100).unwrap(),
+            StoreOutcome::KeptBetter
+        );
         assert_eq!(
             provider.freshness(&master.id()).unwrap(),
             Some(from_new.clone())
@@ -970,8 +1036,14 @@ mod tests {
 
         // E na ordem inversa: a da autoridade nova substitui a velha.
         let provider = Provider::open(None, None).unwrap();
-        assert!(provider.store_freshness(&from_old, NOW + 100).unwrap());
-        assert!(provider.store_freshness(&from_new, NOW + 100).unwrap());
+        assert_eq!(
+            provider.store_freshness(&from_old, NOW + 100).unwrap(),
+            StoreOutcome::Written
+        );
+        assert_eq!(
+            provider.store_freshness(&from_new, NOW + 100).unwrap(),
+            StoreOutcome::Written
+        );
         assert_eq!(provider.freshness(&master.id()).unwrap(), Some(from_new));
         assert_eq!(freshness_rows(&provider), 1);
     }
@@ -987,14 +1059,23 @@ mod tests {
             proof(&authority, NOW, 3600),
             proof(&authority, NOW + 20, 3600),
         );
-        assert!(provider.store_freshness(&first, NOW + 20).unwrap());
+        assert_eq!(
+            provider.store_freshness(&first, NOW + 20).unwrap(),
+            StoreOutcome::Written
+        );
 
-        assert!(!provider.store_freshness(&older, NOW + 20).unwrap());
+        assert_eq!(
+            provider.store_freshness(&older, NOW + 20).unwrap(),
+            StoreOutcome::KeptBetter
+        );
         assert_eq!(
             provider.freshness(&master.id()).unwrap(),
             Some(first.clone())
         );
-        assert!(provider.store_freshness(&later, NOW + 20).unwrap());
+        assert_eq!(
+            provider.store_freshness(&later, NOW + 20).unwrap(),
+            StoreOutcome::Written
+        );
         assert_eq!(provider.freshness(&master.id()).unwrap(), Some(later));
         assert_eq!(freshness_rows(&provider), 1);
     }
@@ -1007,7 +1088,10 @@ mod tests {
         let ana_proof = proof(&authority_of(&ana), NOW, 3600);
         {
             let provider = Provider::open(Some(&path), None).unwrap();
-            assert!(provider.store_freshness(&ana_proof, NOW).unwrap());
+            assert_eq!(
+                provider.store_freshness(&ana_proof, NOW).unwrap(),
+                StoreOutcome::Written
+            );
         }
 
         let reopened = Provider::open(Some(&path), None).unwrap();
@@ -1051,13 +1135,22 @@ mod tests {
         );
         let now = NOW + 20;
 
-        assert!(a.store_freshness(&mid, now).unwrap());
-        assert!(!b.store_freshness(&low, now).unwrap());
+        assert_eq!(a.store_freshness(&mid, now).unwrap(), StoreOutcome::Written);
+        assert_eq!(
+            b.store_freshness(&low, now).unwrap(),
+            StoreOutcome::KeptBetter
+        );
         assert_eq!(a.freshness(&master.id()).unwrap(), Some(mid.clone()));
         assert_eq!(b.freshness(&master.id()).unwrap(), Some(mid));
 
-        assert!(b.store_freshness(&high, now).unwrap());
-        assert!(!a.store_freshness(&low, now).unwrap());
+        assert_eq!(
+            b.store_freshness(&high, now).unwrap(),
+            StoreOutcome::Written
+        );
+        assert_eq!(
+            a.store_freshness(&low, now).unwrap(),
+            StoreOutcome::KeptBetter
+        );
         assert_eq!(a.freshness(&master.id()).unwrap(), Some(high.clone()));
         assert_eq!(b.freshness(&master.id()).unwrap(), Some(high));
         assert_eq!(freshness_rows(&a), 1);
@@ -1066,10 +1159,10 @@ mod tests {
     /// Caminho rápido x caminho com lock. O outro processo é simulado por uma conexão que já segura o lock de
     /// escrita (`BEGIN IMMEDIATE`) no mesmo arquivo; o `busy_timeout` do B é zerado, então "sem esperar" e
     /// "falha fechada" não dependem de tempo:
-    /// - prova **pior ou igual** à guardada: `Ok(false)` sem erro (o rank só cresce, então ler sem lock que ela
+    /// - prova **pior ou igual** à guardada: `Ok(KeptBetter)` sem erro (o rank só cresce, então ler sem lock que ela
     ///   não melhora continua verdadeiro; repetir uma prova não deve tomar o lock de escrita);
     /// - prova **melhor**, identidade **sem linha** e linha **ilegível** (as que precisariam gravar): falha
-    ///   fechada com "database is locked", nunca `Ok(false)`; depois que o outro solta o lock, a melhor grava
+    ///   fechada com "database is locked", nunca `Ok(KeptBetter)`; depois que o outro solta o lock, a melhor grava
     ///   (o `SQLITE_BUSY` não deixou estado para trás).
     ///
     /// Não prova um entrelaçamento real de dois processos nem que, com o lock nas mãos, a leitura do B enxerga o
@@ -1093,7 +1186,10 @@ mod tests {
             proof(&authority, NOW + 20, 3600),
         );
         let now = NOW + 20;
-        assert!(a.store_freshness(&kept, now).unwrap());
+        assert_eq!(
+            a.store_freshness(&kept, now).unwrap(),
+            StoreOutcome::Written
+        );
         // Outra identidade, sem linha; e uma terceira, com linha ilegível.
         let empty = proof(&authority_of(&StandaloneIdentity::generate()), NOW, 3600);
         let broken_owner = StandaloneIdentity::generate();
@@ -1109,8 +1205,8 @@ mod tests {
         let mut problems = Vec::new();
         for (name, attempt) in [("worse", &worse), ("equal", &kept)] {
             let got = b.store_freshness(attempt, now);
-            if !matches!(got, Ok(false)) {
-                problems.push(format!("{name}: esperava Ok(false), veio {got:?}"));
+            if !matches!(got, Ok(StoreOutcome::KeptBetter)) {
+                problems.push(format!("{name}: esperava Ok(KeptBetter), veio {got:?}"));
             }
         }
         for (name, attempt) in [
@@ -1127,8 +1223,14 @@ mod tests {
         assert_eq!(a.freshness(&master.id()).unwrap(), Some(kept));
         a.conn.execute_batch("ROLLBACK").unwrap();
 
-        assert!(b.store_freshness(&better, now).unwrap());
-        assert!(!b.store_freshness(&worse, now).unwrap());
+        assert_eq!(
+            b.store_freshness(&better, now).unwrap(),
+            StoreOutcome::Written
+        );
+        assert_eq!(
+            b.store_freshness(&worse, now).unwrap(),
+            StoreOutcome::KeptBetter
+        );
         assert_eq!(a.freshness(&master.id()).unwrap(), Some(better));
     }
 
@@ -1165,7 +1267,10 @@ mod tests {
         let master = StandaloneIdentity::generate();
         let valid = proof(&authority_created_at(&master, 1_000), NOW, 3600);
 
-        assert!(a.store_freshness(&valid, NOW).unwrap());
+        assert_eq!(
+            a.store_freshness(&valid, NOW).unwrap(),
+            StoreOutcome::Written
+        );
 
         let seen = seen.borrow();
         for wanted in [Seam::LockedReread, Seam::Inserted] {
@@ -1181,7 +1286,7 @@ mod tests {
 
     /// O caminho rápido lê **sem** lock, então outro processo pode gravar uma prova melhor entre essa leitura
     /// e o lock. A costura `UnlockedRead` faz isso: uma 2ª conexão grava a melhor depois da leitura rápida
-    /// do A, que viu "sem linha". A tem de **reler sob o lock**, ver a melhor e devolver `Ok(false)` sem a
+    /// do A, que viu "sem linha". A tem de **reler sob o lock**, ver a melhor e devolver `Ok(KeptBetter)` sem a
     /// sobrescrever. Sem a releitura (decidir só pela leitura rápida) o A gravaria a pior por cima. Confere a
     /// premissa: a costura foi chamada.
     #[test]
@@ -1205,15 +1310,106 @@ mod tests {
         a.set_seam(move |point| {
             log.borrow_mut().push(point);
             if point == Seam::UnlockedRead {
-                assert!(other.store_freshness(&racing, now).unwrap());
+                assert_eq!(
+                    other.store_freshness(&racing, now).unwrap(),
+                    StoreOutcome::Written
+                );
             }
         });
 
         let result = a.store_freshness(&mid, now);
 
         assert!(calls.borrow().contains(&Seam::UnlockedRead), "{calls:?}");
-        assert!(matches!(result, Ok(false)), "{result:?}");
+        assert!(matches!(result, Ok(StoreOutcome::KeptBetter)), "{result:?}");
         assert_eq!(a.freshness(&master.id()).unwrap(), Some(high));
+    }
+
+    /// O resultado (`Written` x `WrittenOverUnreadable`) vem da releitura **sob o lock**, não da leitura rápida:
+    /// outra conexão pode mudar a linha entre as duas (costura `UnlockedRead`, dentro do gancho). Dois casos,
+    /// cada um com o que a leitura rápida viu diferente do que a releitura vê, então decidir pela rápida daria
+    /// o outro resultado:
+    /// - rápida sem linha, a outra conexão grava lixo (`x'00'`): sob o lock a linha é ilegível, resultado
+    ///   `WrittenOverUnreadable` (e não `Written`);
+    /// - rápida com lixo, a outra conexão troca a linha por uma prova **legível de rank menor**: sob o lock a
+    ///   linha é legível, resultado `Written` (e não `WrittenOverUnreadable`).
+    ///
+    /// Confere a premissa: a costura foi chamada em cada caso. Uma fixture limpa por caso.
+    #[test]
+    fn the_result_comes_from_the_reread_under_the_lock_not_from_the_unlocked_read() {
+        let master = StandaloneIdentity::generate();
+        let authority = authority_created_at(&master, 1_000);
+        let (low, valid) = (
+            proof(&authority, NOW, 3600),
+            proof(&authority, NOW + 10, 3600),
+        );
+        let now = NOW + 10;
+        let identity = master.id().to_base58();
+        // (nome, linha na leitura rápida, linha que o gancho deixa, resultado esperado)
+        let cases = [
+            (
+                "no row, then garbage",
+                None,
+                vec![0u8],
+                StoreOutcome::WrittenOverUnreadable,
+            ),
+            (
+                "garbage, then a readable lower rank",
+                Some(vec![0u8]),
+                low.to_bytes(),
+                StoreOutcome::Written,
+            ),
+        ];
+        let mut problems: Vec<String> = Vec::new();
+        for (name, at_unlocked_read, after_hook, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mls.sqlite");
+            let (a, other) = (
+                Provider::open(Some(&path), None).unwrap(),
+                Provider::open(Some(&path), None).unwrap(),
+            );
+            if let Some(bytes) = &at_unlocked_read {
+                a.conn
+                    .execute(
+                        "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)",
+                        params![identity, bytes],
+                    )
+                    .unwrap();
+            }
+            let calls: Rc<std::cell::RefCell<Vec<Seam>>> = Rc::default();
+            let log = calls.clone();
+            let racing_identity = identity.clone();
+            a.set_seam(move |point| {
+                log.borrow_mut().push(point);
+                if point == Seam::UnlockedRead {
+                    other
+                        .conn
+                        .execute(
+                            "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)
+                             ON CONFLICT (identity) DO UPDATE SET proof = excluded.proof",
+                            params![racing_identity, after_hook],
+                        )
+                        .unwrap();
+                }
+            });
+
+            let result = a.store_freshness(&valid, now);
+
+            if !calls.borrow().contains(&Seam::UnlockedRead) {
+                problems.push(format!("{name}: a costura não foi chamada: {calls:?}"));
+            }
+            if !matches!(&result, Ok(got) if *got == expected) {
+                problems.push(format!(
+                    "{name}: esperava Ok({expected:?}), veio {result:?}"
+                ));
+            }
+            if a.freshness(&master.id()).ok().flatten().as_ref() != Some(&valid) {
+                problems.push(format!("{name}: a linha não virou a prova nova"));
+            }
+            if freshness_rows(&a) != 1 {
+                problems.push(format!("{name}: número de linhas != 1"));
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
     }
 
     /// P41 (c): uma linha que não decodifica (lixo, vazia, truncada, `KFR` de versão futura que este binário
@@ -1240,7 +1436,10 @@ mod tests {
             let provider = Provider::open(None, None).unwrap();
             let other = StandaloneIdentity::generate();
             let other_proof = proof(&authority_of(&other), NOW, 3600);
-            assert!(provider.store_freshness(&other_proof, NOW).unwrap());
+            assert_eq!(
+                provider.store_freshness(&other_proof, NOW).unwrap(),
+                StoreOutcome::Written
+            );
             provider
                 .conn
                 .execute(
@@ -1257,7 +1456,7 @@ mod tests {
             }
 
             let stored = provider.store_freshness(&valid, NOW);
-            if !matches!(stored, Ok(true)) {
+            if !matches!(stored, Ok(StoreOutcome::WrittenOverUnreadable)) {
                 problems.push(format!("{name}: store_freshness: {stored:?}"));
             }
             if provider.freshness(&master.id()).ok().flatten().as_ref() != Some(&valid) {
@@ -1271,7 +1470,7 @@ mod tests {
             }
             // Com a linha boa de volta, o rank volta a valer: uma prova pior não a desloca.
             let worse = provider.store_freshness(&proof(&authority, NOW - 10, 3600), NOW);
-            if !matches!(worse, Ok(false)) {
+            if !matches!(worse, Ok(StoreOutcome::KeptBetter)) {
                 problems.push(format!("{name}: prova pior depois da troca: {worse:?}"));
             }
         }
