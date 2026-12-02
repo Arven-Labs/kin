@@ -494,7 +494,7 @@ enum Kept {
 /// O resultado de quem **não grava** (`Same` e `Better`); `None` para quem grava.
 fn kept_outcome(kept: Kept) -> Option<StoreOutcome> {
     match kept {
-        Kept::Same => Some(StoreOutcome::KeptEqual),
+        Kept::Same => Some(StoreOutcome::KeptBetter),
         Kept::Better => Some(StoreOutcome::KeptBetter),
         Kept::NotEnough | Kept::Unreadable => None,
     }
