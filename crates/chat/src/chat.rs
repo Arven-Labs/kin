@@ -400,35 +400,38 @@ pub struct FreshnessReport {
     /// Quantos este device tem (por tripla de chaves).
     pub local_count: u32,
     /// O resumo da prova é igual ao dos tombstones daqui. `false` não diz a direção: tanto faltar um
-    /// tombstone aqui quanto ter recebido um **depois** da emissão da prova (até 24 h) dão `false`. A
-    /// direção, quando as contagens a dão, vem de [`FreshnessReport::divergence`].
+    /// tombstone aqui quanto ter recebido um **depois** da emissão da prova (tipicamente 24 h, até a
+    /// validade da prova, `MAX_TTL_SECS`, se o primário não reemite) dão `false`. O que as contagens
+    /// permitem afirmar vem de [`FreshnessReport::divergence`].
     pub matches: bool,
 }
 
 /// Para que lado o resumo da prova e os tombstones daqui divergem (P41 g). Só diz o que as **contagens**
-/// permitem dizer.
+/// permitem dizer, e as duas divergências não têm o mesmo grau de certeza.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Divergence {
     /// O resumo bate: nada a dizer.
     InSync,
-    /// A prova conta mais tombstones do que tenho: estou atrasado.
+    /// **Certo:** falta ao menos um tombstone aqui. Vale quando o resumo difere e a prova conta tantos
+    /// tombstones quanto eu, ou mais. O resumo deduplica por tripla de chaves, então com a mesma
+    /// cardinalidade e conjuntos diferentes cada lado tem algo que o outro não tem; com a prova contando
+    /// mais, ela tem algo que eu não tenho.
     LocalBehind,
-    /// Tenho mais tombstones do que a prova conta.
+    /// A prova conta **menos** tombstones do que tenho. É ambíguo: pode ser só a prova velha (recebi um
+    /// tombstone depois da emissão dela), mas **não exclui** que eu também esteja atrasado (prova {X} e
+    /// local {A, B}: falta X aqui). Quem avisar não pode tratar isto como "só a prova está velha".
     LocalAhead,
-    /// Esqueleto: some na correção (as contagens iguais passam a ser `LocalBehind`).
-    Unknown,
 }
 
 impl FreshnessReport {
     /// Direção da divergência, derivada de `matches`, `proof_count` e `local_count` (pura: não lê o store).
     pub fn divergence(&self) -> Divergence {
         if self.matches {
-            return Divergence::InSync;
-        }
-        match self.proof_count.cmp(&self.local_count) {
-            std::cmp::Ordering::Greater => Divergence::LocalBehind,
-            std::cmp::Ordering::Less => Divergence::LocalAhead,
-            std::cmp::Ordering::Equal => Divergence::Unknown,
+            Divergence::InSync
+        } else if self.proof_count >= self.local_count {
+            Divergence::LocalBehind
+        } else {
+            Divergence::LocalAhead
         }
     }
 
