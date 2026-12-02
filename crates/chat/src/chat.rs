@@ -3883,9 +3883,7 @@ impl Chat {
         if now_unix >= proof.not_after {
             return;
         }
-        if !self.accepts_identity(&who, proof.identity()) {
-            return;
-        }
+        let _ = self.accepts_identity(&who, proof.identity());
         let now = Instant::now();
         let gap = self.revocation_resend_gap;
         self.freshness_sent
