@@ -40,8 +40,13 @@ pub enum Stored {
     /// A prova passou a ser a guardada: não havia linha, ou a linha legível era de rank menor.
     Written,
     /// A prova passou a ser a guardada **por cima de uma linha que não decodificava** (corrompida, vazia ou
-    /// de formato que este binário não lê). Essa substituição **não compara rank**: o que havia não pôde ser
-    /// lido, então não se sabe se era melhor (ver a ressalva em `Provider::store_freshness`).
+    /// de formato que este binário não lê). Só falha de **decodificação** (`Freshness::from_bytes`) conta:
+    /// erro ao ler o banco, inclusive coluna de tipo errado, continua erro e não grava. Essa substituição
+    /// **não compara rank**: o que havia não pôde ser lido, então não se sabe se era melhor (ver a ressalva em
+    /// `Provider::store_freshness`).
+    ///
+    /// O resultado **não distingue** "ilegível e pior" de "ilegível e melhor": quem avisar o usuário a partir
+    /// dele não pode afirmar "perdi uma prova melhor" nem "nada se perdeu".
     WrittenOverUnreadable,
     /// Nada foi gravado: já havia, legível, uma prova de rank igual ou melhor (a mesma prova de novo, uma de
     /// `issued_at` menor ou de autoridade mais velha). Vale para o caminho rápido, sem lock, e para a
@@ -223,8 +228,8 @@ impl Provider {
     ///
     /// **Ressalva do "rank só cresce":** vale para linhas que **este binário lê** e só para escritas feitas por
     /// esta função. A substituição de uma linha ilegível **não compara rank** (é o que `WrittenOverUnreadable`
-    /// sinaliza): um binário mais velho pode trocar
-    /// uma prova de formato futuro, melhor, por uma v1 mais antiga, e um binário novo veria o rank cair.
+    /// sinaliza): um binário mais velho pode trocar uma prova de formato futuro, melhor, por uma v1 mais
+    /// antiga, e um binário novo veria o rank cair.
     ///
     /// **Custo:** o caminho de gravação pode esperar até 5 s pelo lock de outro processo (o `busy_timeout`
     /// padrão do rusqlite 0.37, `inner_connection.rs`; o `open_db` não o muda) e depois vira `Error::Storage`
@@ -1141,10 +1146,10 @@ mod tests {
     /// Caminho rápido x caminho com lock. O outro processo é simulado por uma conexão que já segura o lock de
     /// escrita (`BEGIN IMMEDIATE`) no mesmo arquivo; o `busy_timeout` do B é zerado, então "sem esperar" e
     /// "falha fechada" não dependem de tempo:
-    /// - prova **pior ou igual** à guardada: `Ok(false)` sem erro (o rank só cresce, então ler sem lock que ela
+    /// - prova **pior ou igual** à guardada: `Ok(KeptBetter)` sem erro (o rank só cresce, então ler sem lock que ela
     ///   não melhora continua verdadeiro; repetir uma prova não deve tomar o lock de escrita);
     /// - prova **melhor**, identidade **sem linha** e linha **ilegível** (as que precisariam gravar): falha
-    ///   fechada com "database is locked", nunca `Ok(false)`; depois que o outro solta o lock, a melhor grava
+    ///   fechada com "database is locked", nunca `Ok(KeptBetter)`; depois que o outro solta o lock, a melhor grava
     ///   (o `SQLITE_BUSY` não deixou estado para trás).
     ///
     /// Não prova um entrelaçamento real de dois processos nem que, com o lock nas mãos, a leitura do B enxerga o
@@ -1256,7 +1261,7 @@ mod tests {
 
     /// O caminho rápido lê **sem** lock, então outro processo pode gravar uma prova melhor entre essa leitura
     /// e o lock. A costura `UnlockedRead` faz isso: uma 2ª conexão grava a melhor depois da leitura rápida
-    /// do A, que viu "sem linha". A tem de **reler sob o lock**, ver a melhor e devolver `Ok(false)` sem a
+    /// do A, que viu "sem linha". A tem de **reler sob o lock**, ver a melhor e devolver `Ok(KeptBetter)` sem a
     /// sobrescrever. Sem a releitura (decidir só pela leitura rápida) o A gravaria a pior por cima. Confere a
     /// premissa: a costura foi chamada.
     #[test]
