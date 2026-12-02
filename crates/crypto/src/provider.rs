@@ -42,8 +42,11 @@ pub(crate) struct Provider {
     /// Só para teste: costura chamada pelo `store_freshness` em pontos fixos (ver [`Seam`]), para um teste
     /// agir "como outro processo" entre dois passos, sem depender de tempo.
     #[cfg(test)]
-    seam: std::cell::RefCell<Option<Box<dyn Fn(Seam)>>>,
+    seam: std::cell::RefCell<Option<SeamHook>>,
 }
+
+#[cfg(test)]
+type SeamHook = Box<dyn Fn(Seam)>;
 
 /// Pontos do `store_freshness` onde a costura de teste é chamada.
 #[cfg(test)]
