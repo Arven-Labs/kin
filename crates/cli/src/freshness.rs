@@ -893,6 +893,10 @@ mod tests {
             !reply.contains(") ("),
             "um parêntese só, sem '(...) (...)': {reply}"
         );
+        assert!(
+            !reply.contains("; ("),
+            "a linha da falha entra sem o seu parêntese de abertura: {reply}"
+        );
         assert_eq!(emitter.last_issued, None);
         let report = chat.freshness_of(&identity.id()).unwrap().unwrap();
         assert_eq!(report.issued_at, ahead);
