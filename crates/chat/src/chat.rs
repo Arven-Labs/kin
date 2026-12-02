@@ -3620,7 +3620,7 @@ impl Chat {
         match outcome {
             KeptBetter => {
                 if !self.freshness_ignored_notified.contains(&peer)
-                    && self.freshness_ignored_notified.len() < MAX_FRESHNESS_IGNORED_NOTIFIED
+                    && self.freshness_ignored_notified.len() <= MAX_FRESHNESS_IGNORED_NOTIFIED
                 {
                     self.freshness_ignored_notified.insert(peer);
                     self.queue.push_back(ChatEvent::FreshnessNotKept {
