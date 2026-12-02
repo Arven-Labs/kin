@@ -153,6 +153,20 @@ fn not_admitted_notice(peer: &str) -> String {
     )
 }
 
+/// P41 (a): uma prova de frescor de `identity` recebida de `peer` foi ignorada por ter rank menor que a
+/// guardada. **Esqueleto:** o texto vem no commit seguinte.
+fn freshness_not_kept_notice(peer: &str, identity: &str) -> String {
+    let _ = (peer, identity);
+    String::new()
+}
+
+/// P41 (s): a prova de `identity` recebida de `peer` foi gravada por cima de uma linha ilegível do banco.
+/// **Esqueleto:** o texto vem no commit seguinte.
+fn freshness_row_replaced_notice(peer: &str, identity: &str) -> String {
+    let _ = (peer, identity);
+    String::new()
+}
+
 /// Em que modo de admissão o kin subiu (auditoria do PR 3b, baixo 1): o portão fechado recusa estranhos
 /// em silêncio, então o usuário precisa saber que ele está ligado, ou desligado.
 fn admission_notice(open_admission: bool) -> &'static str {
@@ -1269,6 +1283,18 @@ fn on_event(
         ChatEvent::NotAdmitted { peer } => {
             println!("{}", not_admitted_notice(&peer.to_string()));
         }
+        ChatEvent::FreshnessNotKept { peer, identity } => {
+            println!(
+                "{}",
+                freshness_not_kept_notice(&peer.to_string(), &identity.to_base58())
+            );
+        }
+        ChatEvent::FreshnessRowReplaced { peer, identity } => {
+            println!(
+                "{}",
+                freshness_row_replaced_notice(&peer.to_string(), &identity.to_base58())
+            );
+        }
         // O evento só existe com `--require-approval` (`set_require_approval`).
         ChatEvent::AdmissionRequested { peer, identity } => {
             println!(
@@ -1918,6 +1944,34 @@ mod tests {
         assert!(notice.contains("--dial"), "{notice}");
         // `/trust` não abre o portão para estranho (o `Hello` dele não traz certificado): fora do aviso.
         assert!(!notice.contains("/trust"), "{notice}");
+    }
+
+    /// P41 (a): o aviso de prova ignorada diz quem mandou, de quem é a prova e o fato (já há uma mais nova).
+    /// Só o fato: nenhum conselho, porque como corrigir a causa provável (rotação com o relógio atrasado) não
+    /// foi verificado no código (`cold.rs` não trata o relógio).
+    #[test]
+    fn the_ignored_proof_notice_states_the_fact_and_gives_no_advice() {
+        let notice = freshness_not_kept_notice("12D3KooWPeer", "IdBase58");
+        assert!(notice.contains("12D3KooWPeer"), "{notice}");
+        assert!(notice.contains("IdBase58"), "{notice}");
+        assert!(notice.contains("ignorada"), "{notice}");
+        assert!(notice.contains("já guardo uma prova mais nova"), "{notice}");
+        assert!(!notice.contains("rotat"), "{notice}");
+        assert!(!notice.contains("rode"), "{notice}");
+    }
+
+    /// P41 (s): o aviso de linha ilegível substituída diz quem mandou, de quem é a prova e o limite: não dá
+    /// para saber se a que havia era mais nova.
+    #[test]
+    fn the_replaced_row_notice_says_it_cannot_tell_if_the_old_proof_was_newer() {
+        let notice = freshness_row_replaced_notice("12D3KooWPeer", "IdBase58");
+        assert!(notice.contains("12D3KooWPeer"), "{notice}");
+        assert!(notice.contains("IdBase58"), "{notice}");
+        assert!(notice.contains("ilegível"), "{notice}");
+        assert!(
+            notice.contains("não dá para saber se a anterior era mais nova"),
+            "{notice}"
+        );
     }
 
     /// O modo de admissão aparece na partida: aberto como aviso, fechado como informação.

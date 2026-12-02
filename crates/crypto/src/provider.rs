@@ -48,10 +48,14 @@ pub enum StoreOutcome {
     /// O resultado **não distingue** "ilegível e pior" de "ilegível e melhor": quem avisar o usuário a partir
     /// dele não pode afirmar "perdi uma prova melhor" nem "nada se perdeu".
     WrittenOverUnreadable,
-    /// Nada foi gravado: já havia, legível, uma prova de rank igual ou melhor (a mesma prova de novo, uma de
-    /// `issued_at` menor ou de autoridade mais velha). Vale para o caminho rápido, sem lock, e para a
-    /// releitura sob o lock de escrita.
+    /// Nada foi gravado: já havia, legível, uma prova de rank **estritamente melhor** (a recebida tem
+    /// `issued_at` menor ou autoridade mais velha). É o caso que a aplicação pode querer dizer à pessoa (P41 a).
+    /// Vale para o caminho rápido, sem lock, e para a releitura sob o lock de escrita.
     KeptBetter,
+    /// Nada foi gravado: já havia, legível, uma prova de rank **igual** (a mesma prova de novo, ou outra do
+    /// mesmo `created_at` e `issued_at`). É o caso normal: o primário reenvia a mesma prova a cada conexão
+    /// (`announce_freshness`), e a aplicação não deve avisar nada.
+    KeptEqual,
 }
 
 /// Provider do `openmls`: criptografia em Rust + estado MLS no SQLite. Os metadados do Kin
@@ -892,10 +896,82 @@ mod tests {
 
         assert_eq!(
             provider.store_freshness(&ana_proof, NOW).unwrap(),
-            StoreOutcome::KeptBetter
+            StoreOutcome::KeptEqual
         );
 
         assert_eq!(freshness_rows(&provider), 1);
+    }
+
+    /// Rank igual não é "melhor": outra prova com o mesmo `created_at` da autoridade e o mesmo `issued_at`
+    /// (só a validade difere, então os bytes são outros) devolve `KeptEqual`, não `KeptBetter`, e não substitui
+    /// a guardada. Uma de `issued_at` maior substitui, e a de `issued_at` menor é `KeptBetter` (estritamente
+    /// melhor guardada).
+    #[test]
+    fn the_same_rank_with_other_bytes_is_equal_and_a_lower_rank_is_better() {
+        let provider = Provider::open(None, None).unwrap();
+        let authority = authority_created_at(&StandaloneIdentity::generate(), 1_000);
+        let (first, same_rank, lower) = (
+            proof(&authority, NOW, 3600),
+            proof(&authority, NOW, 7200),
+            proof(&authority, NOW - 5, 3600),
+        );
+        assert_ne!(
+            first.to_bytes(),
+            same_rank.to_bytes(),
+            "premissa: bytes diferentes"
+        );
+
+        let results = [
+            provider.store_freshness(&first, NOW).unwrap(),
+            provider.store_freshness(&same_rank, NOW).unwrap(),
+            provider.store_freshness(&lower, NOW).unwrap(),
+        ];
+
+        assert_eq!(
+            results,
+            [
+                StoreOutcome::Written,
+                StoreOutcome::KeptEqual,
+                StoreOutcome::KeptBetter
+            ]
+        );
+        assert_eq!(
+            provider.freshness(first.identity()).unwrap(),
+            Some(first),
+            "a de rank igual não substitui"
+        );
+    }
+
+    /// Como `the_result_comes_from_the_reread_under_the_lock...`, para o rank **igual**: a leitura rápida não vê
+    /// linha, a outra conexão grava a MESMA prova no gancho, e sob o lock o resultado é `KeptEqual` (não
+    /// `Written`, que sairia se a releitura não classificasse, e não `KeptBetter`).
+    #[test]
+    fn an_equal_proof_written_after_the_unlocked_read_is_equal_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mls.sqlite");
+        let (a, other) = (
+            Provider::open(Some(&path), None).unwrap(),
+            Provider::open(Some(&path), None).unwrap(),
+        );
+        let authority = authority_created_at(&StandaloneIdentity::generate(), 1_000);
+        let mine = proof(&authority, NOW + 10, 3600);
+        let racing = mine.clone();
+        let calls: Rc<std::cell::RefCell<Vec<Seam>>> = Rc::default();
+        let log = calls.clone();
+        a.set_seam(move |point| {
+            log.borrow_mut().push(point);
+            if point == Seam::UnlockedRead {
+                assert_eq!(
+                    other.store_freshness(&racing, NOW + 10).unwrap(),
+                    StoreOutcome::Written
+                );
+            }
+        });
+
+        let result = a.store_freshness(&mine, NOW + 10);
+
+        assert!(calls.borrow().contains(&Seam::UnlockedRead), "{calls:?}");
+        assert!(matches!(result, Ok(StoreOutcome::KeptEqual)), "{result:?}");
     }
 
     #[test]
@@ -1203,10 +1279,13 @@ mod tests {
 
         a.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
         let mut problems = Vec::new();
-        for (name, attempt) in [("worse", &worse), ("equal", &kept)] {
+        for (name, attempt, want) in [
+            ("worse", &worse, StoreOutcome::KeptBetter),
+            ("equal", &kept, StoreOutcome::KeptEqual),
+        ] {
             let got = b.store_freshness(attempt, now);
-            if !matches!(got, Ok(StoreOutcome::KeptBetter)) {
-                problems.push(format!("{name}: esperava Ok(KeptBetter), veio {got:?}"));
+            if !matches!(&got, Ok(outcome) if *outcome == want) {
+                problems.push(format!("{name}: esperava Ok({want:?}), veio {got:?}"));
             }
         }
         for (name, attempt) in [
