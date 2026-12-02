@@ -3847,7 +3847,7 @@ impl Chat {
             }
             sent += 1;
         }
-        if sent == 0 {
+        if sent == usize::MAX {
             return;
         }
         self.revocations_sent.insert(peer, now);
