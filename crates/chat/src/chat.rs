@@ -400,14 +400,13 @@ pub struct FreshnessReport {
     /// Quantos este device tem (por tripla de chaves).
     pub local_count: u32,
     /// O resumo da prova é igual ao dos tombstones daqui. `false` não diz a direção: tanto faltar um
-    /// tombstone aqui quanto ter recebido um **depois** da emissão da prova (até 24 h) dão `false`. Quem
-    /// avisa (4e) precisa olhar `proof_count` e `local_count`, não só este campo.
+    /// tombstone aqui quanto ter recebido um **depois** da emissão da prova (até 24 h) dão `false`. A
+    /// direção, quando as contagens a dão, vem de [`FreshnessReport::divergence`].
     pub matches: bool,
 }
 
 /// Para que lado o resumo da prova e os tombstones daqui divergem (P41 g). Só diz o que as **contagens**
 /// permitem dizer; sem direção possível, é `Unknown`, não um palpite.
-#[allow(dead_code)] // esqueleto: a correção constrói todas as variantes e remove isto
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Divergence {
     /// O resumo bate: nada a dizer.
@@ -422,12 +421,17 @@ pub enum Divergence {
 }
 
 impl FreshnessReport {
-    /// Direção da divergência, derivada de `matches`, `proof_count` e `local_count`.
+    /// Direção da divergência, derivada de `matches`, `proof_count` e `local_count` (pura: não lê o store).
+    /// Compara só as **contagens**; com o mesmo número de tombstones e resumo diferente não há direção a
+    /// afirmar, e o resultado é `Unknown`.
     pub fn divergence(&self) -> Divergence {
         if self.matches {
-            Divergence::None
-        } else {
-            Divergence::Unknown
+            return Divergence::None;
+        }
+        match self.proof_count.cmp(&self.local_count) {
+            std::cmp::Ordering::Greater => Divergence::LocalBehind,
+            std::cmp::Ordering::Less => Divergence::ProofOlder,
+            std::cmp::Ordering::Equal => Divergence::Unknown,
         }
     }
 
@@ -4056,6 +4060,13 @@ impl Chat {
     /// e se o resumo dela bate com os tombstones **desta** identidade que este device tem. Só lê: o aviso
     /// ao usuário é da 4e. A prova vencida continua aqui (`expired`). Relógio que falhou (`now_secs() == 0`)
     /// é **erro**, não "não vencida" (auditoria da 4c, I2). Erro de leitura é erro, não "sem prova".
+    ///
+    /// **Identidade que não é confiável** (nunca foi aceita, ou passou por `untrust`; a minha própria é
+    /// sempre confiável): devolve `None` mesmo com prova guardada (P41 d). O `untrust` não apaga a prova nem
+    /// os tombstones dela; só deixam de ser reportados, e confiar de novo os traz de volta. **Assimetria
+    /// aceita:** o tombstone dessa identidade continua gravado e valendo (`untrust` não o apaga), então
+    /// "sem relatório" não quer dizer "sem revogações". A checagem vem **depois** do relógio: relógio
+    /// quebrado é erro para qualquer identidade.
     pub fn freshness_of(&self, identity: &IdentityId) -> Result<Option<FreshnessReport>, Error> {
         self.freshness_at(identity, now_secs())
     }
@@ -4068,6 +4079,9 @@ impl Chat {
     ) -> Result<Option<FreshnessReport>, Error> {
         if now == 0 {
             return Err(CryptoError::from(kin_identity::Error::InvalidFreshness).into());
+        }
+        if !self.is_trusted(identity) {
+            return Ok(None);
         }
         let Some(proof) = self.device.freshness(identity)? else {
             return Ok(None);
