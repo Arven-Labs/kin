@@ -212,7 +212,7 @@ fn cursor_after(
     list_len: usize,
     head: &DeviceRevocation,
 ) -> Option<ResendCursor> {
-    if sent == batch_len && list_len <= skip + REVOCATIONS_RESEND_MAX {
+    if sent == batch_len && list_len < skip + REVOCATIONS_RESEND_MAX {
         return None;
     }
     Some(ResendCursor {
