@@ -73,7 +73,7 @@ pub fn decide(is_primary: bool, last_issued: Option<u64>, now: u64) -> Decision 
         return Decision::ClockFailed;
     }
     if let Some(last) = last_issued
-        && last.saturating_add(1) > now.saturating_add(kin_identity::CLOCK_SKEW_SECS)
+        && last > now.saturating_add(kin_identity::CLOCK_SKEW_SECS)
     {
         return Decision::ClockBehind {
             behind_secs: last.saturating_sub(now),
