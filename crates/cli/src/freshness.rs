@@ -44,7 +44,7 @@ pub fn due(last_issued: Option<u64>, now: u64) -> bool {
 /// **não garante** ficar abaixo dela: a 5ª prova no limite da janela cai ou não conforme a latência, e a cota
 /// também é gasta pelo reenvio ao conectar e pela emissão ao subir. Vale só para o `/freshness` digitado: o
 /// timer e a reemissão depois de um `/revoke` não passam por aqui.
-pub const MANUAL_GAP_SECS: u64 = 15;
+pub const MANUAL_GAP_SECS: u64 = 16;
 
 /// O que fazer num evento de emissão (o relógio do timer ou o `/freshness`).
 #[derive(Debug, PartialEq, Eq)]
