@@ -249,7 +249,8 @@ impl Provider {
         let identity = proof.identity();
         let rank = (proof.issuer.created_at, proof.issued_at);
         // Caminho rápido, sem lock: a guardada, se legível, é igual ou melhor.
-        if kept_against(&self.conn, identity, rank)? == Kept::AtLeastAsGood {
+        let fast = kept_against(&self.conn, identity, rank)?;
+        if fast == Kept::AtLeastAsGood {
             return Ok(StoreOutcome::KeptBetter);
         }
         #[cfg(test)]
@@ -281,7 +282,7 @@ impl Provider {
         #[cfg(test)]
         self.at_seam(Seam::Inserted);
         tx.commit().map_err(Error::storage)?;
-        Ok(if kept == Kept::Unreadable {
+        Ok(if fast == Kept::Unreadable {
             StoreOutcome::WrittenOverUnreadable
         } else {
             StoreOutcome::Written
