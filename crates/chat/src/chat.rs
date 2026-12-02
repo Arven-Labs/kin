@@ -405,7 +405,32 @@ pub struct FreshnessReport {
     pub matches: bool,
 }
 
+/// Para que lado o resumo da prova e os tombstones daqui divergem (P41 g). Só diz o que as **contagens**
+/// permitem dizer; sem direção possível, é `Unknown`, não um palpite.
+#[allow(dead_code)] // esqueleto: a correção constrói todas as variantes e remove isto
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Divergence {
+    /// O resumo bate: nada a dizer.
+    None,
+    /// A prova conta mais tombstones do que tenho: estou atrasado.
+    LocalBehind,
+    /// Tenho mais tombstones do que a prova conta: ela é mais velha que um tombstone que recebi (até 24 h)
+    /// ou quem a emitiu ainda não o tinha.
+    ProofOlder,
+    /// As contagens são iguais e o resumo difere (tombstones diferentes): sem direção.
+    Unknown,
+}
+
 impl FreshnessReport {
+    /// Direção da divergência, derivada de `matches`, `proof_count` e `local_count`.
+    pub fn divergence(&self) -> Divergence {
+        if self.matches {
+            Divergence::None
+        } else {
+            Divergence::Unknown
+        }
+    }
+
     /// Compara `proof` com os tombstones `local` (**já verificados e da mesma identidade**, como no
     /// `RevocationSummary::of`) e com o relógio `now` (segundos Unix).
     pub(crate) fn of(proof: &Freshness, local: &[DeviceRevocation], now: u64) -> Self {
@@ -11267,6 +11292,60 @@ mod tests {
         assert!(FreshnessReport::of(&proof, &[], PROOF_AT + 3600).expired);
     }
 
+    /// P41 (g): a direção sai só das contagens. Cada caso monta a prova e os tombstones locais a partir de
+    /// 4 tombstones verdadeiros (`t0..t3`); o `assert` acumula os casos errados. 2 contra 3 nos dois
+    /// sentidos e 2 contra 1 com conjuntos disjuntos não coincidem com o 1/1 das outras fixtures.
+    #[test]
+    fn the_divergence_says_which_side_is_behind_by_the_counts() {
+        let authority = authority_for(&StandaloneIdentity::generate());
+        let t: Vec<DeviceRevocation> = (0..4).map(|_| authority_revocation(&authority)).collect();
+        let pick = |indexes: &[usize]| -> Vec<DeviceRevocation> {
+            indexes.iter().map(|&i| t[i].clone()).collect()
+        };
+        // (nome, tombstones na prova, tombstones daqui, esperado)
+        let cases: [(&str, &[usize], &[usize], Divergence); 8] = [
+            ("2/2 iguais", &[0, 1], &[0, 1], Divergence::None),
+            (
+                "3/2, local contido",
+                &[0, 1, 2],
+                &[0, 1],
+                Divergence::LocalBehind,
+            ),
+            (
+                "2/3, prova contida",
+                &[0, 1],
+                &[0, 1, 2],
+                Divergence::ProofOlder,
+            ),
+            (
+                "2/2 com um diferente",
+                &[0, 1],
+                &[0, 3],
+                Divergence::Unknown,
+            ),
+            ("1/0", &[0], &[], Divergence::LocalBehind),
+            ("0/1", &[], &[0], Divergence::ProofOlder),
+            ("2/1 disjuntos", &[0, 1], &[2], Divergence::LocalBehind),
+            ("1/2 disjuntos", &[2], &[0, 1], Divergence::ProofOlder),
+        ];
+
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter_map(|(name, in_proof, local, want)| {
+                let proof = authority
+                    .issue_freshness(PROOF_AT, 3600, &pick(in_proof))
+                    .unwrap();
+                let report = FreshnessReport::of(&proof, &pick(local), PROOF_AT);
+                let counts = (report.proof_count, report.local_count);
+                let got = report.divergence();
+                (got != *want || counts != (in_proof.len() as u32, local.len() as u32))
+                    .then(|| format!("{name}: {got:?} (queria {want:?}), contagens {counts:?}"))
+            })
+            .collect();
+
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A prova de uma identidade aceita, vinda de um contato, é gravada e o relatório a devolve.
     #[tokio::test]
     async fn a_proof_of_a_trusted_identity_is_stored_and_reported() {
@@ -11493,6 +11572,66 @@ mod tests {
         let Household { bia, ana_key, .. } = household();
 
         assert!(bia.freshness_of(&ana_key.id()).unwrap().is_none());
+    }
+
+    /// P41 (d): quem deixou de ser confiável não é reportado, mas a prova continua guardada (`untrust` não
+    /// a apaga): confiar de novo a devolve, com o resumo dos tombstones que a Bia ainda tem. Começa pelo
+    /// estado confiável, para o efeito existir.
+    #[tokio::test]
+    async fn an_untrusted_identitys_proof_is_not_reported_and_trusting_again_brings_it_back() {
+        let Household {
+            mut bia,
+            ana_key,
+            ana_device: (ana_peer, mut ana_raw),
+            ..
+        } = household();
+        bia.trust(ana_key.id()).unwrap();
+        let authority = authority_for(&ana_key);
+        let revocations = [
+            authority_revocation(&authority),
+            authority_revocation(&authority),
+        ];
+        for revocation in &revocations {
+            bia.device.store_revocation(revocation).unwrap();
+        }
+        let proof = fresh_proof(&authority, 17, &revocations);
+        bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &proof))
+            .unwrap();
+        let trusted = bia.freshness_of(&ana_key.id()).unwrap().unwrap();
+        assert_eq!(trusted.issued_at, proof.issued_at, "o efeito existe");
+
+        bia.untrust(&ana_key.id()).unwrap();
+
+        assert_eq!(bia.freshness_of(&ana_key.id()).unwrap(), None);
+        bia.trust(ana_key.id()).unwrap();
+        assert_eq!(
+            bia.freshness_of(&ana_key.id()).unwrap(),
+            Some(trusted),
+            "a prova e os tombstones continuaram guardados"
+        );
+    }
+
+    /// P41 (d): o relógio quebrado continua erro antes de qualquer coisa, também para quem deixou de ser
+    /// confiável e tem prova guardada (a checagem de confiança não vem antes do relógio).
+    #[tokio::test]
+    async fn a_broken_clock_is_an_error_even_for_an_untrusted_identity_with_a_stored_proof() {
+        let Household {
+            mut bia,
+            ana_key,
+            ana_device: (ana_peer, mut ana_raw),
+            ..
+        } = household();
+        bia.trust(ana_key.id()).unwrap();
+        let proof = fresh_proof(&authority_for(&ana_key), 0, &[]);
+        bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &proof))
+            .unwrap();
+        bia.untrust(&ana_key.id()).unwrap();
+
+        let broken = bia.freshness_at(&ana_key.id(), 0);
+        let working = bia.freshness_at(&ana_key.id(), now_secs());
+
+        assert!(broken.is_err(), "{broken:?}");
+        assert_eq!(working.unwrap(), None);
     }
 
     // ---- P30 3c-i: tombstone de device recebido pelo canal MLS ----
