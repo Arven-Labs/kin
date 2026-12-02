@@ -3877,7 +3877,8 @@ impl Chat {
         if !self.freshness_checked.insert(peer) {
             return;
         }
-        let Some(proof) = self.emitted_freshness.clone() else {
+        let _ = &self.emitted_freshness;
+        let Some(proof) = self.device.freshness(self.device.identity()).ok().flatten() else {
             return;
         };
         if now_unix >= proof.not_after {
