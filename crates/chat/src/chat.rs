@@ -3829,7 +3829,7 @@ impl Chat {
     /// ficou offline na emissão seguinte, e volta dentro do intervalo, só a recebe na conexão seguinte ao
     /// intervalo (ou na próxima emissão).
     pub fn broadcast_freshness(&mut self, proof: &Freshness) -> Result<FreshnessBroadcast, Error> {
-        if proof.identity() != self.device.identity() {
+        if proof.identity() != self.device.identity() && !self.is_trusted(proof.identity()) {
             return Err(Error::UnauthorizedFreshness);
         }
         if !self.device.store_freshness(proof, now_secs())? {
