@@ -201,17 +201,22 @@ struct ResendCursor {
     head: DeviceRevocation,
 }
 
-/// Esqueleto (P41 l): o comportamento antigo, avanço fixo de um lote cheio; a extração da decisão a corrige.
-#[allow(dead_code)]
+/// O cursor depois de um lote que começou em `skip`, tinha `batch_len` itens e dos quais `sent` saíram, numa
+/// lista de `list_len` itens (P41 l). `next` anda pelo número de itens **enviados** (uma falha no meio do lote
+/// o deixa menor que um lote cheio); `None` só se o lote esgotou a lista E saiu inteiro (a lista recomeça).
+/// Quem chama já tratou `sent == 0` (nada saiu: o cursor fica como estava).
 fn cursor_after(
     skip: usize,
-    _sent: usize,
-    _batch_len: usize,
-    _list_len: usize,
+    sent: usize,
+    batch_len: usize,
+    list_len: usize,
     head: &DeviceRevocation,
 ) -> Option<ResendCursor> {
+    if sent == batch_len && list_len <= skip + REVOCATIONS_RESEND_MAX {
+        return None;
+    }
     Some(ResendCursor {
-        next: skip + REVOCATIONS_RESEND_MAX,
+        next: skip + sent,
         head: head.clone(),
     })
 }
@@ -717,8 +722,9 @@ pub struct Chat {
     revocations_checked: std::collections::HashSet<PeerId>,
     /// Onde o próximo reenvio de tombstones a cada peer continua (P41 l). Só em memória: zera ao reiniciar o
     /// kin. **Sobrevive** à desconexão (é o reenvio da conexão seguinte que o usa); sai com a conversa, em
-    /// `drop_peer` e `forget_conversation_state`. Só há entrada para quem tem mais que
-    /// `REVOCATIONS_RESEND_MAX` tombstones a receber, e no máximo uma por conversa.
+    /// `drop_peer` e `forget_conversation_state`. Normalmente só há entrada para quem tem mais de
+    /// `REVOCATIONS_RESEND_MAX` (4) tombstones a receber; uma falha parcial no meio do lote também deixa uma
+    /// entrada. No máximo uma por conversa.
     revocations_cursor: HashMap<PeerId, ResendCursor>,
     /// Provas de frescor recebidas de cada peer na janela (P30, 4c; teto `FRESHNESS_PER_WINDOW`): início e
     /// contagem. A janela é `revocation_window`.
@@ -3490,7 +3496,10 @@ impl Chat {
                 // Derrubo antes de repassar: o revogado deixa de ter conversa e sai dos destinos.
                 self.drop_revoked_peers();
                 for target in self.revocation_targets(revocation.identity(), Some(peer)) {
-                    self.send_revocation(target, revocation);
+                    // O tombstone já está gravado: quem a cifra falhou o recebe no reenvio da próxima conexão.
+                    // Se ele é o novo topo da lista o `head` muda e o cursor recomeça; senão espera a volta
+                    // seguinte (limite B-1 do PR).
+                    let _ = self.send_revocation(target, revocation);
                 }
                 Ok(())
             }
@@ -3828,6 +3837,7 @@ impl Chat {
             _ => 0,
         };
         let batch = &list[skip..list.len().min(skip + REVOCATIONS_RESEND_MAX)];
+        debug_assert!(!batch.is_empty(), "lote vazio: o cursor ficaria preso");
         // Em ordem, parando na primeira cifra que falha: o cursor e o intervalo só andam pelo que saiu
         // (auditoria I-1). Se nada saiu, ficam como estavam e a próxima conexão tenta o mesmo lote.
         let mut sent = 0;
@@ -3841,14 +3851,13 @@ impl Chat {
             return;
         }
         self.revocations_sent.insert(peer, now);
-        if sent == batch.len() && list.len() <= skip + REVOCATIONS_RESEND_MAX {
-            self.revocations_cursor.remove(&peer);
-        } else {
-            let cursor = ResendCursor {
-                next: skip + sent,
-                head: head.clone(),
-            };
-            self.revocations_cursor.insert(peer, cursor);
+        match cursor_after(skip, sent, batch.len(), list.len(), head) {
+            Some(cursor) => {
+                self.revocations_cursor.insert(peer, cursor);
+            }
+            None => {
+                self.revocations_cursor.remove(&peer);
+            }
         }
     }
 
@@ -3863,8 +3872,9 @@ impl Chat {
 
     /// Cifra o tombstone para `peer` e o transmite (como `announce_relays`: fora da outbox, sem ack, então
     /// uma entrega perdida não volta ao `Chat`; o reenvio ao conectar é a 3c-ii-b).
-    /// Devolve se **enviou**: se a cifra falha, o `Chat` descarta (`Dropped`) e devolve `false`, e o reenvio ao
-    /// conectar não avança o cursor nem gasta o intervalo por esse item (P41 l, auditoria I-1).
+    /// Devolve se **enviou**: se a cifra falha, o `Chat` descarta (`Dropped`) e devolve `false`.
+    /// `announce_revocations` usa isso (P41 l, auditoria I-1): só gasta o intervalo se saiu ao menos um item e
+    /// só avança o cursor pelos enviados. Os outros chamadores ignoram o retorno (`let _ =`).
     fn send_revocation(&mut self, peer: PeerId, revocation: &DeviceRevocation) -> bool {
         let payload = Payload::Revocation(Box::new(revocation.clone())).encode();
         let Some(conversation) = self.conversations.get_mut(&peer) else {
@@ -3895,7 +3905,8 @@ impl Chat {
         // Revogar o meu próprio device roubado passa por aqui: derruba antes de escolher os destinos.
         self.drop_revoked_peers();
         for target in self.revocation_targets(revocation.identity(), None) {
-            self.send_revocation(target, revocation);
+            // Gravado acima: quem a cifra falhou o recebe no reenvio da próxima conexão (ver `on_revocation`).
+            let _ = self.send_revocation(target, revocation);
         }
         Ok(())
     }
