@@ -169,7 +169,7 @@ impl Emitter {
         chat.broadcast_revocation(revocation)
             .map_err(|e| e.to_string())?;
         if let Ok(Some(report)) = chat.freshness_of(&identity.id())
-            && report.matches
+            && !report.matches
         {
             return Ok(ALREADY_RECORDED.to_string());
         }
