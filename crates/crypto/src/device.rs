@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use kin_identity::{
-    DbKey, DeviceCertificate, DeviceRevocation, IdentityId, IdentityProvider, Issuer,
+    DbKey, DeviceCertificate, DeviceRevocation, Freshness, IdentityId, IdentityProvider, Issuer,
     NostrPublicKey, PublicKey, public_key_from_ed25519,
 };
 use openmls::prelude::tls_codec::Serialize as _;
@@ -197,6 +197,18 @@ impl CryptoDevice {
     /// Devolve `true` se era novo e `false` se já estava gravado (decide o repasse, ADR 0025).
     pub fn store_revocation(&self, revocation: &DeviceRevocation) -> Result<bool, Error> {
         self.0.provider.store_revocation(revocation)
+    }
+
+    /// Grava a prova de frescor de uma identidade recebida (P30, 4c; ADR 0048). `now` (segundos Unix) vem
+    /// do chamador. Devolve `true` se a prova passou a ser a guardada e `false` se já havia uma igual ou
+    /// melhor (ver `Provider::store_freshness`).
+    pub fn store_freshness(&self, proof: &Freshness, now: u64) -> Result<bool, Error> {
+        self.0.provider.store_freshness(proof, now)
+    }
+
+    /// A prova de frescor guardada para `identity`, se houver (mesmo vencida: quem decide é o chamador).
+    pub fn freshness(&self, identity: &IdentityId) -> Result<Option<Freshness>, Error> {
+        self.0.provider.freshness(identity)
     }
 
     /// Os tombstones gravados, do mais recente ao mais antigo, até `limit`; com `identities`, só os dessas

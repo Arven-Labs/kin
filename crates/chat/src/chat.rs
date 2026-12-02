@@ -4,8 +4,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kin_crypto::{Conversation, CryptoDevice, Decrypted, Error as CryptoError, Expected};
 use kin_identity::{
-    DbKey, DeviceCertificate, DeviceKey, DeviceRevocation, IdentityId, IdentityProvider,
-    InviteSigner,
+    DbKey, DeviceCertificate, DeviceKey, DeviceRevocation, Freshness, IdentityId, IdentityProvider,
+    InviteSigner, RevocationSummary,
 };
 use kin_transport::{Multiaddr, NatStatus, Node, NodeConfig, NodeEvent, PeerId, SendId};
 
@@ -339,6 +339,45 @@ const REVOCATIONS_RESEND_MAX: usize = 4;
 /// receptor), para que dois lotes nunca caiam na mesma janela dele (auditoria 3c-ii-b, I2).
 const REVOCATION_RESEND_GAP: Duration = Duration::from_secs(120);
 const REVOCATION_WINDOW: Duration = Duration::from_secs(60);
+/// Provas de frescor aceitas por peer em cada janela (P30, 4c; ADR 0048), a mesma janela do tombstone.
+/// Conta toda tentativa recebida: conferir a cadeia e a assinatura custa 2 verificações Ed25519 (a da mestra
+/// sobre a autoridade e a da autoridade sobre a prova). Valor
+/// **escolhido, não medido**: a emissão é de 1 por dia por identidade.
+const FRESHNESS_PER_WINDOW: u32 = 4;
+
+/// O que o store diz da prova de frescor de uma identidade (P30, 4c): a validade e se o resumo dela bate
+/// com os tombstones que **este** device tem. A aplicação decide o que fazer (o aviso é da 4e).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreshnessReport {
+    pub issued_at: u64,
+    pub not_after: u64,
+    /// `now >= not_after`: a prova venceu (continua guardada).
+    pub expired: bool,
+    /// Quantos tombstones a prova diz que a identidade tem.
+    pub proof_count: u32,
+    /// Quantos este device tem (por tripla de chaves).
+    pub local_count: u32,
+    /// O resumo da prova é igual ao dos tombstones daqui. `false` não diz a direção: tanto faltar um
+    /// tombstone aqui quanto ter recebido um **depois** da emissão da prova (até 24 h) dão `false`. Quem
+    /// avisa (4e) precisa olhar `proof_count` e `local_count`, não só este campo.
+    pub matches: bool,
+}
+
+impl FreshnessReport {
+    /// Compara `proof` com os tombstones `local` (**já verificados e da mesma identidade**, como no
+    /// `RevocationSummary::of`) e com o relógio `now` (segundos Unix).
+    pub(crate) fn of(proof: &Freshness, local: &[DeviceRevocation], now: u64) -> Self {
+        let summary = RevocationSummary::of(local);
+        Self {
+            issued_at: proof.issued_at,
+            not_after: proof.not_after,
+            expired: now >= proof.not_after,
+            proof_count: proof.revocations.count,
+            local_count: summary.count,
+            matches: summary == proof.revocations,
+        }
+    }
+}
 
 /// Teto de linhas de histórico importadas de um irmão por sessão de sincronização (P10a). Um irmão
 /// comprometido (chave mestra vazada) não pode encher o disco sem limite.
@@ -639,6 +678,9 @@ pub struct Chat {
     /// roda uma vez por conexão, não a cada mensagem. Zera ao desconectar. O que entrar no store depois sai
     /// pelo repasse de `on_revocation`.
     revocations_checked: std::collections::HashSet<PeerId>,
+    /// Provas de frescor recebidas de cada peer na janela (P30, 4c; teto `FRESHNESS_PER_WINDOW`): início e
+    /// contagem. A janela é `revocation_window`.
+    freshness_seen: HashMap<PeerId, (Instant, u32)>,
     /// Irmãos cujo re-anúncio caiu dentro do intervalo mínimo; saem no próximo evento depois do prazo.
     sibling_pending: std::collections::HashSet<PeerId>,
     /// Intervalo mínimo entre re-anúncios ao mesmo irmão (campo, para o teste não esperar 5 s).
@@ -891,6 +933,7 @@ impl Chat {
             revocations_sent: HashMap::new(),
             revocation_resend_gap: REVOCATION_RESEND_GAP,
             revocations_checked: Default::default(),
+            freshness_seen: HashMap::new(),
             sibling_pending: Default::default(),
             sibling_announce_gap: SIBLING_ANNOUNCE_MIN,
             retry: HashMap::new(),
@@ -3325,6 +3368,7 @@ impl Chat {
                         self.on_history_chunk(peer, &sender, items, next, done)
                     }
                     Payload::Revocation(revocation) => self.on_revocation(peer, &revocation),
+                    Payload::Freshness(proof) => self.on_freshness(peer, &proof),
                 }
             }
             Ok(Decrypted::EpochChanged) => {
@@ -3393,6 +3437,29 @@ impl Chat {
                 Err(error)
             }
         }
+    }
+
+    /// Uma prova de frescor chegou de `peer` (P30, 4c; ADR 0048). Ordem, como no tombstone: cota do peer
+    /// (conta toda tentativa, também a recusada: a verificação custa CPU), admissão pela identidade da
+    /// **cadeia assinada** (a minha ou uma que aceitei) e só então a gravação, que confere assinatura,
+    /// cadeia e validade. Só grava: **não repassa** (decisão do dono; a emissão é da 4d) e não avisa a
+    /// aplicação (4e).
+    fn on_freshness(&mut self, peer: PeerId, proof: &Freshness) -> Result<(), Error> {
+        let now = Instant::now();
+        let window = self.revocation_window;
+        // A cota só expira pela janela (reconectar não a devolve); as vencidas são podadas aqui.
+        self.freshness_seen
+            .retain(|_, (start, _)| now.duration_since(*start) < window);
+        let seen = self.freshness_seen.entry(peer).or_insert((now, 0));
+        if seen.1 >= FRESHNESS_PER_WINDOW {
+            return Err(Error::FreshnessRateLimited);
+        }
+        seen.1 += 1;
+        if !self.is_trusted(proof.identity()) {
+            return Err(Error::UnauthorizedFreshness);
+        }
+        self.device.store_freshness(proof, now_secs())?;
+        Ok(())
     }
 
     /// Derruba toda conversa com um device que o store marca como revogado (P30, 3d-ii-b2; ADR 0029) ou que é
@@ -3712,6 +3779,32 @@ impl Chat {
     /// A consulta que derruba o par é a 3d; isto só lê o store (CLI e testes).
     pub fn is_revoked(&self, certificate: &DeviceCertificate) -> Result<bool, Error> {
         Ok(self.device.is_revoked(certificate)?)
+    }
+
+    /// O que o store diz da prova de frescor de `identity`: `None` se nenhuma foi gravada; senão a validade
+    /// e se o resumo dela bate com os tombstones **desta** identidade que este device tem. Só lê: o aviso
+    /// ao usuário é da 4e. A prova vencida continua aqui (`expired`). Relógio que falhou (`now_secs() == 0`)
+    /// é **erro**, não "não vencida" (auditoria da 4c, I2). Erro de leitura é erro, não "sem prova".
+    pub fn freshness_of(&self, identity: &IdentityId) -> Result<Option<FreshnessReport>, Error> {
+        self.freshness_at(identity, now_secs())
+    }
+
+    /// `freshness_of` com o relógio `now` dado (o teste fixa o relógio quebrado).
+    fn freshness_at(
+        &self,
+        identity: &IdentityId,
+        now: u64,
+    ) -> Result<Option<FreshnessReport>, Error> {
+        if now == 0 {
+            return Err(CryptoError::from(kin_identity::Error::InvalidFreshness).into());
+        }
+        let Some(proof) = self.device.freshness(identity)? else {
+            return Ok(None);
+        };
+        let local = self
+            .device
+            .revocations(Some(std::slice::from_ref(identity)), usize::MAX)?;
+        Ok(Some(FreshnessReport::of(&proof, &local, now)))
     }
 
     /// Um device irmão diz que enviou `message` a `to`. Só vale se quem **assinou esta mensagem**
@@ -10776,6 +10869,380 @@ mod tests {
             Err(Error::HistoryLimit(_))
         ));
         assert_eq!(history_texts(&bia, &ana).len(), 2, "o excedente não entra");
+    }
+
+    // ---- P30 4c: prova de frescor recebida pelo canal MLS (ADR 0048) ----
+
+    const PROOF_AT: u64 = 1_700_000_000;
+
+    fn authority_for(owner: &StandaloneIdentity) -> AuthorityIdentity {
+        let key = AuthorityKey::generate();
+        let cert = owner.certify_authority(&key.public_key(), 1).unwrap();
+        AuthorityIdentity::new(key, cert).unwrap()
+    }
+
+    /// Um tombstone da autoridade para um device novo.
+    fn authority_revocation(authority: &AuthorityIdentity) -> DeviceRevocation {
+        let device = DeviceKey::generate();
+        let certificate = authority
+            .authorize_device(
+                &DeviceKey::generate().public_key(),
+                &device.public_key(),
+                &device.nostr_public_key(),
+                1,
+            )
+            .unwrap();
+        authority.revoke_device(&certificate, 2).unwrap()
+    }
+
+    /// Dois tombstones do **mesmo** device (mesma tripla de chaves) a partir de certificados diferentes: o
+    /// store os trata como um só.
+    fn two_revocations_of_one_device(
+        authority: &AuthorityIdentity,
+    ) -> (DeviceRevocation, DeviceRevocation) {
+        let device = DeviceKey::generate();
+        let signing = DeviceKey::generate().public_key();
+        let revoke = |created_at: u64| {
+            let certificate = authority
+                .authorize_device(
+                    &signing,
+                    &device.public_key(),
+                    &device.nostr_public_key(),
+                    created_at,
+                )
+                .unwrap();
+            authority
+                .revoke_device(&certificate, created_at + 1)
+                .unwrap()
+        };
+        (revoke(1), revoke(5))
+    }
+
+    fn freshness_wire(raw: &mut Conversation, proof: &Freshness) -> Vec<u8> {
+        raw.encrypt(&Payload::Freshness(Box::new(proof.clone())).encode())
+            .unwrap()
+    }
+
+    /// Prova de `authority` emitida agora, com 1 h de validade e o resumo de `revocations`.
+    fn fresh_proof(
+        authority: &AuthorityIdentity,
+        offset: u64,
+        revocations: &[DeviceRevocation],
+    ) -> Freshness {
+        authority
+            .issue_freshness(now_secs() + offset, 3600, revocations)
+            .unwrap()
+    }
+
+    /// `FreshnessReport::of`: o resumo bate quando os tombstones daqui são os da prova.
+    #[test]
+    fn the_report_matches_when_the_local_tombstones_are_the_proofs() {
+        let authority = authority_for(&StandaloneIdentity::generate());
+        let one = authority_revocation(&authority);
+        let proof = authority
+            .issue_freshness(PROOF_AT, 3600, std::slice::from_ref(&one))
+            .unwrap();
+
+        let report = FreshnessReport::of(&proof, &[one], PROOF_AT);
+
+        assert_eq!(
+            report,
+            FreshnessReport {
+                issued_at: PROOF_AT,
+                not_after: PROOF_AT + 3600,
+                expired: false,
+                proof_count: 1,
+                local_count: 1,
+                matches: true,
+            }
+        );
+    }
+
+    #[test]
+    fn the_report_diverges_when_a_tombstone_is_missing_here() {
+        let authority = authority_for(&StandaloneIdentity::generate());
+        let one = authority_revocation(&authority);
+        let proof = authority.issue_freshness(PROOF_AT, 3600, &[one]).unwrap();
+
+        let report = FreshnessReport::of(&proof, &[], PROOF_AT);
+
+        assert!(!report.matches);
+        assert_eq!((report.proof_count, report.local_count), (1, 0));
+    }
+
+    /// Mesma contagem, tombstone diferente: só o `digest` separa. Uma comparação só por `count` passaria.
+    #[test]
+    fn the_report_diverges_when_the_count_is_equal_but_the_tombstone_differs() {
+        let authority = authority_for(&StandaloneIdentity::generate());
+        let (mine, other) = (
+            authority_revocation(&authority),
+            authority_revocation(&authority),
+        );
+        let proof = authority.issue_freshness(PROOF_AT, 3600, &[mine]).unwrap();
+
+        let report = FreshnessReport::of(&proof, &[other], PROOF_AT);
+
+        assert_eq!((report.proof_count, report.local_count), (1, 1));
+        assert!(!report.matches);
+    }
+
+    /// Um tombstone reemitido (mesma tripla, outro `cert_hash`) é o mesmo revogado: continua batendo, e as
+    /// duas cópias locais contam uma vez.
+    #[test]
+    fn a_reissued_tombstone_of_the_same_device_still_matches_and_counts_once() {
+        let authority = authority_for(&StandaloneIdentity::generate());
+        let (first, again) = two_revocations_of_one_device(&authority);
+        assert_ne!(
+            first.to_bytes(),
+            again.to_bytes(),
+            "o cenário precisa de dois tombstones"
+        );
+        let proof = authority
+            .issue_freshness(PROOF_AT, 3600, std::slice::from_ref(&first))
+            .unwrap();
+
+        let report = FreshnessReport::of(&proof, &[again.clone(), first], PROOF_AT);
+
+        assert!(report.matches);
+        assert_eq!((report.proof_count, report.local_count), (1, 1));
+    }
+
+    /// `now >= not_after` é vencida: um segundo antes ainda vale.
+    #[test]
+    fn the_report_marks_the_proof_expired_exactly_at_not_after() {
+        let authority = authority_for(&StandaloneIdentity::generate());
+        let proof = authority.issue_freshness(PROOF_AT, 3600, &[]).unwrap();
+
+        assert!(!FreshnessReport::of(&proof, &[], PROOF_AT + 3599).expired);
+        assert!(FreshnessReport::of(&proof, &[], PROOF_AT + 3600).expired);
+    }
+
+    /// A prova de uma identidade aceita, vinda de um contato, é gravada e o relatório a devolve.
+    #[tokio::test]
+    async fn a_proof_of_a_trusted_identity_is_stored_and_reported() {
+        let Household {
+            mut bia,
+            ana_key,
+            ana_device: (ana_peer, mut ana_raw),
+            ..
+        } = household();
+        bia.trust(ana_key.id()).unwrap();
+        let authority = authority_for(&ana_key);
+        let proof = fresh_proof(&authority, 0, &[]);
+
+        bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &proof))
+            .unwrap();
+
+        let report = bia.freshness_of(&ana_key.id()).unwrap().unwrap();
+        assert_eq!(report.issued_at, proof.issued_at);
+        assert!(report.matches && !report.expired);
+        assert!(events(&mut bia).is_empty());
+    }
+
+    /// A prova de um irmão (a minha identidade) é gravada sem `trust`.
+    #[tokio::test]
+    async fn a_proof_of_my_own_identity_is_stored() {
+        let Household {
+            mut bia,
+            bia_key,
+            sibling: (sibling_peer, mut sibling_raw),
+            ..
+        } = household();
+        let proof = fresh_proof(&authority_for(&bia_key), 0, &[]);
+
+        bia.on_mls(sibling_peer, &freshness_wire(&mut sibling_raw, &proof))
+            .unwrap();
+
+        assert!(bia.freshness_of(&bia_key.id()).unwrap().is_some());
+    }
+
+    /// Ter conversa não basta (como no tombstone): a Ana tem conversa, mas a Bia não a aceitou.
+    #[tokio::test]
+    async fn a_proof_of_an_identity_i_only_have_a_conversation_with_is_refused() {
+        let Household {
+            mut bia,
+            ana_key,
+            ana_device: (ana_peer, mut ana_raw),
+            ..
+        } = household();
+        let proof = fresh_proof(&authority_for(&ana_key), 0, &[]);
+
+        let err = bia
+            .on_mls(ana_peer, &freshness_wire(&mut ana_raw, &proof))
+            .unwrap_err();
+
+        assert!(matches!(err, Error::UnauthorizedFreshness), "{err:?}");
+        assert!(bia.freshness_of(&ana_key.id()).unwrap().is_none());
+    }
+
+    /// Assinatura adulterada e prova vencida chegam ao store e voltam como erro, sem gravar.
+    #[tokio::test]
+    async fn a_forged_or_expired_proof_is_refused_and_not_stored() {
+        let Household {
+            mut bia,
+            ana_key,
+            ana_device: (ana_peer, mut ana_raw),
+            ..
+        } = household();
+        bia.trust(ana_key.id()).unwrap();
+        let authority = authority_for(&ana_key);
+        let mut forged = fresh_proof(&authority, 0, &[]);
+        forged.signature[0] ^= 1;
+        let expired = authority
+            .issue_freshness(now_secs() - 200, 100, &[])
+            .unwrap();
+
+        let forged_err = bia
+            .on_mls(ana_peer, &freshness_wire(&mut ana_raw, &forged))
+            .unwrap_err();
+        let expired_err = bia
+            .on_mls(ana_peer, &freshness_wire(&mut ana_raw, &expired))
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                forged_err,
+                Error::Crypto(CryptoError::Identity(kin_identity::Error::InvalidFreshness))
+            ),
+            "{forged_err:?}"
+        );
+        assert!(
+            matches!(
+                expired_err,
+                Error::Crypto(CryptoError::Identity(kin_identity::Error::ExpiredFreshness))
+            ),
+            "{expired_err:?}"
+        );
+        assert!(bia.freshness_of(&ana_key.id()).unwrap().is_none());
+    }
+
+    /// Cota por peer: a 5ª prova da janela é descartada e não grava; outro peer tem a sua; com a janela
+    /// vencida o mesmo peer volta a passar.
+    #[tokio::test]
+    async fn a_peer_over_the_freshness_limit_is_dropped_and_others_are_not() {
+        let Household {
+            mut bia,
+            ana_key,
+            sibling: (sibling_peer, mut sibling_raw),
+            ana_device: (ana_peer, mut ana_raw),
+            ..
+        } = household();
+        bia.trust(ana_key.id()).unwrap();
+        let authority = authority_for(&ana_key);
+        for offset in 0..u64::from(FRESHNESS_PER_WINDOW) {
+            let proof = fresh_proof(&authority, offset, &[]);
+            bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &proof))
+                .unwrap();
+        }
+        let extra = fresh_proof(&authority, 10, &[]);
+
+        let err = bia
+            .on_mls(ana_peer, &freshness_wire(&mut ana_raw, &extra))
+            .unwrap_err();
+
+        assert!(matches!(err, Error::FreshnessRateLimited), "{err:?}");
+        let kept = bia.freshness_of(&ana_key.id()).unwrap().unwrap();
+        assert_ne!(kept.issued_at, extra.issued_at, "a 5ª não grava");
+        // Outro peer tem a sua própria cota.
+        bia.on_mls(sibling_peer, &freshness_wire(&mut sibling_raw, &extra))
+            .unwrap();
+        assert_eq!(
+            bia.freshness_of(&ana_key.id()).unwrap().unwrap().issued_at,
+            extra.issued_at
+        );
+        // Janela vencida: o mesmo peer volta a passar.
+        bia.revocation_window = Duration::ZERO;
+        let later = fresh_proof(&authority, 11, &[]);
+        bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &later))
+            .unwrap();
+    }
+
+    /// A cota conta a tentativa **antes** da admissão: provas de identidade desconhecida também a gastam
+    /// (a verificação custa CPU), como no tombstone.
+    #[tokio::test]
+    async fn refused_proofs_also_spend_the_freshness_quota() {
+        let Household {
+            mut bia,
+            ana_key,
+            ana_device: (ana_peer, mut ana_raw),
+            ..
+        } = household();
+        let proof = fresh_proof(&authority_for(&ana_key), 0, &[]);
+        for _ in 0..FRESHNESS_PER_WINDOW {
+            let err = bia
+                .on_mls(ana_peer, &freshness_wire(&mut ana_raw, &proof))
+                .unwrap_err();
+            assert!(matches!(err, Error::UnauthorizedFreshness), "{err:?}");
+        }
+
+        let err = bia
+            .on_mls(ana_peer, &freshness_wire(&mut ana_raw, &proof))
+            .unwrap_err();
+
+        assert!(matches!(err, Error::FreshnessRateLimited), "{err:?}");
+    }
+
+    /// `freshness_of` compara com os tombstones **da identidade da prova**: o de outra identidade que a
+    /// Bia também aceitou não entra na conta.
+    #[tokio::test]
+    async fn the_report_counts_only_the_tombstones_of_the_proofs_identity() {
+        let Household {
+            mut bia,
+            ana_key,
+            ana_device: (ana_peer, mut ana_raw),
+            ..
+        } = household();
+        bia.trust(ana_key.id()).unwrap();
+        let carol = StandaloneIdentity::generate();
+        bia.trust(carol.id()).unwrap();
+        let ana_authority = authority_for(&ana_key);
+        let ana_revocation = authority_revocation(&ana_authority);
+        let carol_revocation = authority_revocation(&authority_for(&carol));
+        bia.device.store_revocation(&ana_revocation).unwrap();
+        bia.device.store_revocation(&carol_revocation).unwrap();
+        let proof = fresh_proof(&ana_authority, 0, &[ana_revocation]);
+
+        bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &proof))
+            .unwrap();
+
+        let report = bia.freshness_of(&ana_key.id()).unwrap().unwrap();
+        assert_eq!((report.proof_count, report.local_count), (1, 1));
+        assert!(report.matches);
+    }
+
+    /// Relógio que falhou (`now == 0`): o relatório recusa em vez de dizer "não vencida" (auditoria da 4c,
+    /// I2), como o store. Com o relógio certo o mesmo estado responde. A recusa vem antes de ler o store: a
+    /// identidade sem prova também recebe o erro.
+    #[tokio::test]
+    async fn a_broken_clock_makes_the_report_refuse_instead_of_saying_not_expired() {
+        let Household {
+            mut bia,
+            ana_key,
+            ana_device: (ana_peer, mut ana_raw),
+            ..
+        } = household();
+        bia.trust(ana_key.id()).unwrap();
+        let proof = fresh_proof(&authority_for(&ana_key), 0, &[]);
+        bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &proof))
+            .unwrap();
+
+        let broken = bia.freshness_at(&ana_key.id(), 0);
+        let without_proof = bia.freshness_at(&StandaloneIdentity::generate().id(), 0);
+
+        assert!(broken.is_err(), "{broken:?}");
+        assert!(without_proof.is_err(), "{without_proof:?}");
+        assert!(
+            bia.freshness_at(&ana_key.id(), now_secs())
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_proof_reports_none() {
+        let Household { bia, ana_key, .. } = household();
+
+        assert!(bia.freshness_of(&ana_key.id()).unwrap().is_none());
     }
 
     // ---- P30 3c-i: tombstone de device recebido pelo canal MLS ----

@@ -31,6 +31,13 @@ pub enum Error {
     /// nesta fatia** (3c-ii): quem precisa da revogação depende de o remetente reenviá-la.
     #[error("revogação descartada: limite de taxa")]
     RevocationRateLimited,
+    /// Uma prova de frescor (`Payload::Freshness`) de uma identidade que não é a minha nem aceitei: não
+    /// grava (P30, 4c; mesma regra do tombstone).
+    #[error("prova de frescor recusada: identidade não aceita")]
+    UnauthorizedFreshness,
+    /// Provas de frescor demais deste peer na janela; o excedente é descartado.
+    #[error("prova de frescor descartada: limite de taxa")]
+    FreshnessRateLimited,
     /// A sincronização de histórico com um irmão passou do teto de linhas por sessão ou não avança (o
     /// irmão devolve o mesmo cursor sem terminar): parada para não encher o disco nem girar sem fim.
     #[error("sincronização de histórico interrompida: {0}")]

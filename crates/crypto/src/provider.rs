@@ -2,8 +2,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use kin_identity::{
-    DbKey, DeviceCertificate, DeviceRevocation, IdentityId, NostrPublicKey, PublicKey,
-    ed25519_bytes,
+    CLOCK_SKEW_SECS, DbKey, DeviceCertificate, DeviceRevocation, Freshness, IdentityId,
+    NostrPublicKey, PublicKey, ed25519_bytes,
 };
 use openmls_rust_crypto::RustCrypto;
 use openmls_sqlite_storage::{Codec, Connection, SqliteStorageProvider};
@@ -58,7 +58,9 @@ impl Provider {
                  identity TEXT NOT NULL, signing_key BLOB NOT NULL,
                  network_key BLOB NOT NULL, nostr_key BLOB NOT NULL, tombstone BLOB NOT NULL,
                  PRIMARY KEY (identity, signing_key, network_key, nostr_key));
-             CREATE TABLE IF NOT EXISTS kin_regime (identity TEXT PRIMARY KEY);",
+             CREATE TABLE IF NOT EXISTS kin_regime (identity TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS kin_freshness (
+                 identity TEXT PRIMARY KEY, proof BLOB NOT NULL);",
         )
         .map_err(Error::storage)?;
         SqliteStorageProvider::<JsonCodec, &mut Connection>::new(&mut conn)
@@ -141,6 +143,62 @@ impl Provider {
             )
             .map_err(Error::storage)?;
         Ok(inserted > 0)
+    }
+
+    /// Grava a prova de frescor de uma identidade (P30, fatia 4c, ADR 0048). Confere a assinatura, a cadeia e a
+    /// janela contra `now` (`Freshness::verify_at`) e usa a identidade da **cadeia assinada**, nunca um
+    /// parâmetro do chamador. `now == 0` (relógio que falhou) recusa tudo: com `issued_at` pequeno a prova
+    /// passaria em `verify_at(0)`.
+    ///
+    /// Guarda **uma** prova por identidade: a da autoridade mais nova (`created_at` maior); dentro da mesma
+    /// autoridade, a de `issued_at` maior. **Se este banco já guarda a prova da autoridade nova**, uma
+    /// autoridade já substituída, mas com a chave ainda em mãos, não a desloca; quem só viu a velha guarda a
+    /// velha. O `created_at` da autoridade (assinado pela mestra, sem teto no certificado) também não pode
+    /// passar de `now` mais a folga de 5 minutos: sem isso um valor enorme prenderia o frescor da identidade
+    /// àquela autoridade (auditoria da 4c, I1). Devolve `true` se a prova passou a ser a guardada e `false`
+    /// se já havia uma igual ou melhor (idempotente; **sem sinal** de que a prova foi ignorada, o que a 4d/4e
+    /// precisam expor). Prova vencida é recusada ao gravar, mas a já gravada **não** é apagada ao vencer.
+    pub(crate) fn store_freshness(&self, proof: &Freshness, now: u64) -> Result<bool, Error> {
+        if now == 0 {
+            return Err(kin_identity::Error::InvalidFreshness.into());
+        }
+        proof.verify_at(now)?;
+        if proof.issuer.created_at > now.saturating_add(CLOCK_SKEW_SECS) {
+            return Err(kin_identity::Error::InvalidFreshness.into());
+        }
+        let identity = proof.identity();
+        let rank = (proof.issuer.created_at, proof.issued_at);
+        // Ler e gravar sem transação: a conexão é de uma thread (`Rc`), então não há corrida dentro do
+        // processo. Dois processos no mesmo arquivo não são impedidos por nada (ver o P30 no PENDING).
+        if let Some(kept) = self.freshness(identity)?
+            && rank <= (kept.issuer.created_at, kept.issued_at)
+        {
+            return Ok(false);
+        }
+        self.conn
+            .execute(
+                "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)
+                 ON CONFLICT (identity) DO UPDATE SET proof = excluded.proof",
+                params![identity.to_base58(), proof.to_bytes()],
+            )
+            .map_err(Error::storage)?;
+        Ok(true)
+    }
+
+    /// A prova de frescor guardada para `identity`, se houver (mesmo vencida). Uma linha ilegível é **erro**,
+    /// nunca "sem prova".
+    pub(crate) fn freshness(&self, identity: &IdentityId) -> Result<Option<Freshness>, Error> {
+        let blob: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT proof FROM kin_freshness WHERE identity = ?1",
+                [identity.to_base58()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Error::storage)?;
+        blob.map(|bytes| Freshness::from_bytes(&bytes).map_err(Error::from))
+            .transpose()
     }
 
     /// Os tombstones gravados, do mais recente ao mais antigo, até `limit` (P30, 3c-ii-b, ADR 0026). Com
@@ -650,6 +708,242 @@ mod tests {
         }
         let reopened = Provider::open(Some(&path), None).unwrap();
         assert!(reopened.is_revoked(&cert).unwrap());
+    }
+
+    // ---- prova de frescor (P30 4c, ADR 0048) ----
+
+    fn authority_created_at(master: &StandaloneIdentity, created_at: u64) -> AuthorityIdentity {
+        let key = AuthorityKey::generate();
+        let cert = master
+            .certify_authority(&key.public_key(), created_at)
+            .unwrap();
+        AuthorityIdentity::new(key, cert).unwrap()
+    }
+
+    fn proof(authority: &AuthorityIdentity, issued_at: u64, ttl: u64) -> Freshness {
+        authority.issue_freshness(issued_at, ttl, &[]).unwrap()
+    }
+
+    fn freshness_rows(p: &Provider) -> i64 {
+        p.conn
+            .query_row("SELECT COUNT(*) FROM kin_freshness", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_valid_proof_is_stored_and_read_back_per_identity() {
+        let provider = Provider::open(None, None).unwrap();
+        let (ana, bia) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let ana_proof = proof(&authority_of(&ana), NOW, 3600);
+
+        assert!(provider.freshness(&ana.id()).unwrap().is_none());
+        assert!(provider.store_freshness(&ana_proof, NOW).unwrap());
+
+        assert_eq!(provider.freshness(&ana.id()).unwrap(), Some(ana_proof));
+        assert!(provider.freshness(&bia.id()).unwrap().is_none());
+    }
+
+    #[test]
+    fn storing_the_same_proof_again_changes_nothing() {
+        let provider = Provider::open(None, None).unwrap();
+        let ana = StandaloneIdentity::generate();
+        let ana_proof = proof(&authority_of(&ana), NOW, 3600);
+        assert!(provider.store_freshness(&ana_proof, NOW).unwrap());
+
+        assert!(!provider.store_freshness(&ana_proof, NOW).unwrap());
+
+        assert_eq!(freshness_rows(&provider), 1);
+    }
+
+    #[test]
+    fn a_proof_with_a_tampered_signature_is_refused_and_not_stored() {
+        let provider = Provider::open(None, None).unwrap();
+        let ana = StandaloneIdentity::generate();
+        let mut forged = proof(&authority_of(&ana), NOW, 3600);
+        forged.signature[0] ^= 1;
+
+        let err = provider.store_freshness(&forged, NOW).unwrap_err();
+
+        assert!(
+            matches!(err, Error::Identity(kin_identity::Error::InvalidFreshness)),
+            "{err:?}"
+        );
+        assert_eq!(freshness_rows(&provider), 0);
+    }
+
+    /// `now >= not_after` vence: com `not_after == now` já recusa; um segundo a mais ainda vale.
+    #[test]
+    fn an_expired_proof_is_refused_exactly_at_not_after() {
+        let provider = Provider::open(None, None).unwrap();
+        let ana = authority_of(&StandaloneIdentity::generate());
+
+        let at_the_edge = provider.store_freshness(&proof(&ana, NOW - 100, 100), NOW);
+        assert!(
+            matches!(
+                at_the_edge,
+                Err(Error::Identity(kin_identity::Error::ExpiredFreshness))
+            ),
+            "{at_the_edge:?}"
+        );
+        assert_eq!(freshness_rows(&provider), 0);
+
+        assert!(
+            provider
+                .store_freshness(&proof(&ana, NOW - 100, 101), NOW)
+                .unwrap()
+        );
+    }
+
+    /// A tolerância de relógio é de 5 minutos para o futuro: 300 s passa, 301 s não.
+    #[test]
+    fn a_proof_from_the_future_is_refused_beyond_five_minutes() {
+        let provider = Provider::open(None, None).unwrap();
+        let ana = authority_of(&StandaloneIdentity::generate());
+
+        let beyond = provider.store_freshness(&proof(&ana, NOW + 301, 3600), NOW);
+        assert!(
+            matches!(
+                beyond,
+                Err(Error::Identity(kin_identity::Error::InvalidFreshness))
+            ),
+            "{beyond:?}"
+        );
+        assert_eq!(freshness_rows(&provider), 0);
+
+        assert!(
+            provider
+                .store_freshness(&proof(&ana, NOW + 300, 3600), NOW)
+                .unwrap()
+        );
+    }
+
+    /// O `created_at` da autoridade (assinado pela mestra; o certificado não tem teto) manda no rank: um
+    /// valor no futuro prenderia o frescor da identidade àquela autoridade (auditoria da 4c, I1). Vale a
+    /// mesma folga de 5 minutos do `issued_at`: 300 s passa, 301 s e `u64::MAX` não.
+    #[test]
+    fn an_authority_created_in_the_future_is_refused_beyond_five_minutes() {
+        let provider = Provider::open(None, None).unwrap();
+        let master = StandaloneIdentity::generate();
+        for created_at in [NOW + 301, u64::MAX] {
+            let future = authority_created_at(&master, created_at);
+
+            let err = provider
+                .store_freshness(&proof(&future, NOW, 3600), NOW)
+                .unwrap_err();
+
+            assert!(
+                matches!(err, Error::Identity(kin_identity::Error::InvalidFreshness)),
+                "{created_at}: {err:?}"
+            );
+            assert_eq!(freshness_rows(&provider), 0, "{created_at}");
+        }
+
+        let edge = authority_created_at(&master, NOW + 300);
+        assert!(
+            provider
+                .store_freshness(&proof(&edge, NOW, 3600), NOW)
+                .unwrap()
+        );
+    }
+
+    /// Relógio que falha (`now == 0`) falha fechado: sem esta checagem, uma prova de `issued_at` pequeno
+    /// passaria em `verify_at(0)`.
+    #[test]
+    fn a_broken_clock_refuses_every_proof() {
+        let provider = Provider::open(None, None).unwrap();
+        let ana = authority_of(&StandaloneIdentity::generate());
+
+        let err = provider
+            .store_freshness(&proof(&ana, 1, 100), 0)
+            .unwrap_err();
+
+        assert!(
+            matches!(err, Error::Identity(kin_identity::Error::InvalidFreshness)),
+            "{err:?}"
+        );
+        assert_eq!(freshness_rows(&provider), 0);
+    }
+
+    /// Duas autoridades da mesma identidade: a **mais nova** (`created_at` maior) vence, mesmo com
+    /// `issued_at` menor. Uma autoridade já substituída, mas com a chave ainda em mãos, não desloca a boa.
+    #[test]
+    fn the_newer_authority_wins_even_with_an_older_issued_at() {
+        let master = StandaloneIdentity::generate();
+        let old = authority_created_at(&master, 1_000);
+        let new = authority_created_at(&master, 2_000);
+        let from_new = proof(&new, NOW, 3600);
+        let from_old = proof(&old, NOW + 100, 3600);
+
+        let provider = Provider::open(None, None).unwrap();
+        assert!(provider.store_freshness(&from_new, NOW + 100).unwrap());
+        assert!(!provider.store_freshness(&from_old, NOW + 100).unwrap());
+        assert_eq!(
+            provider.freshness(&master.id()).unwrap(),
+            Some(from_new.clone())
+        );
+
+        // E na ordem inversa: a da autoridade nova substitui a velha.
+        let provider = Provider::open(None, None).unwrap();
+        assert!(provider.store_freshness(&from_old, NOW + 100).unwrap());
+        assert!(provider.store_freshness(&from_new, NOW + 100).unwrap());
+        assert_eq!(provider.freshness(&master.id()).unwrap(), Some(from_new));
+        assert_eq!(freshness_rows(&provider), 1);
+    }
+
+    /// Mesma autoridade: o `issued_at` maior vence; o menor (e o igual) não substitui.
+    #[test]
+    fn within_one_authority_only_a_later_issued_at_replaces() {
+        let master = StandaloneIdentity::generate();
+        let authority = authority_created_at(&master, 1_000);
+        let provider = Provider::open(None, None).unwrap();
+        let (first, older, later) = (
+            proof(&authority, NOW + 10, 3600),
+            proof(&authority, NOW, 3600),
+            proof(&authority, NOW + 20, 3600),
+        );
+        assert!(provider.store_freshness(&first, NOW + 20).unwrap());
+
+        assert!(!provider.store_freshness(&older, NOW + 20).unwrap());
+        assert_eq!(
+            provider.freshness(&master.id()).unwrap(),
+            Some(first.clone())
+        );
+        assert!(provider.store_freshness(&later, NOW + 20).unwrap());
+        assert_eq!(provider.freshness(&master.id()).unwrap(), Some(later));
+        assert_eq!(freshness_rows(&provider), 1);
+    }
+
+    #[test]
+    fn the_proof_survives_reopening_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mls.sqlite");
+        let ana = StandaloneIdentity::generate();
+        let ana_proof = proof(&authority_of(&ana), NOW, 3600);
+        {
+            let provider = Provider::open(Some(&path), None).unwrap();
+            assert!(provider.store_freshness(&ana_proof, NOW).unwrap());
+        }
+
+        let reopened = Provider::open(Some(&path), None).unwrap();
+
+        assert_eq!(reopened.freshness(&ana.id()).unwrap(), Some(ana_proof));
+    }
+
+    #[test]
+    fn a_broken_freshness_store_fails_closed() {
+        let provider = Provider::open(None, None).unwrap();
+        let ana = StandaloneIdentity::generate();
+        let ana_proof = proof(&authority_of(&ana), NOW, 3600);
+        provider
+            .conn
+            .execute("DROP TABLE kin_freshness", [])
+            .unwrap();
+
+        assert!(provider.store_freshness(&ana_proof, NOW).is_err());
+        assert!(provider.freshness(&ana.id()).is_err());
     }
 
     // ---- regime v4 por identidade (P30 3e-ii-a, ADR 0031) ----
