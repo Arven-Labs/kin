@@ -436,9 +436,9 @@ impl FreshnessReport {
         if self.matches {
             Divergence::InSync
         } else if self.proof_count >= self.local_count {
-            Divergence::LocalBehind
-        } else {
             Divergence::LocalAhead
+        } else {
+            Divergence::LocalBehind
         }
     }
 
