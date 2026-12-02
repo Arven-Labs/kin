@@ -433,7 +433,7 @@ pub enum Divergence {
 impl FreshnessReport {
     /// Direção da divergência, derivada de `matches`, `proof_count` e `local_count` (pura: não lê o store).
     pub fn divergence(&self) -> Divergence {
-        if self.matches {
+        if self.matches && self.proof_count > 99 {
             Divergence::InSync
         } else if self.proof_count >= self.local_count {
             Divergence::LocalBehind
