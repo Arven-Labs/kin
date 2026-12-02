@@ -38,8 +38,9 @@
 //! é, e `/revoke PREFIXO confirmo` o revoga (tombstone assinado pela autoridade, enviado a quem aceita a
 //! identidade; ADR 0034). Não revoga o device do próprio primário. O primário também emite a **prova de
 //! frescor** da identidade (ADR 0048): ao subir e depois que passa 1 dia (relógio de parede, conferido a cada
-//! 10 min), válida por 7 dias, com o resumo dos tombstones; `/freshness` a reemite na hora. Só o primário
-//! emite (nos demais, `/freshness` diz isso).
+//! 10 min), válida por 7 dias, com o resumo dos tombstones; `/freshness` a reemite na hora (no máximo um a
+//! cada 15 s) e um `/revoke` bem-sucedido a reemite sozinho, para o resumo contar o tombstone novo. Só o
+//! primário emite (nos demais, `/freshness` diz isso).
 //! Device pareado sem copiar a mestra: `kin pair request/answer/accept` (ADR 0020) e depois `kin --data-dir DIR`
 //! normal; o diretório com `primary.id` abre como device da identidade do primário (ADR 0021).
 //! O `/pair` antigo (copiar a chave mestra por `kin://pair/...` e `--pair`) foi **removido** (ADR 0035): a CLI no modo
@@ -754,13 +755,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     revoke_device(
                         &mut chat,
                         &identity,
+                        &mut emitter,
                         &args.data_dir,
                         line.strip_prefix("/revoke").unwrap_or("").trim(),
                     );
                     continue;
                 }
                 if line == "/freshness" {
-                    println!("{}", emitter.emit(&mut chat, &identity, now_secs()));
+                    println!("{}", emitter.emit_manual(&mut chat, &identity, now_secs()));
                     continue;
                 }
                 if line == "/untrust" || line.starts_with("/untrust ") {
@@ -1049,8 +1051,17 @@ fn show_devices(chat: &Chat, identity: &keys::LocalIdentity, data_dir: &Path) {
 }
 
 /// `/revoke PREFIXO [confirmo]`: o primário assina o tombstone do device e o `Chat` o grava e envia.
-/// Irreversível, por isso só com `confirmo`.
-fn revoke_device(chat: &mut Chat, identity: &keys::LocalIdentity, data_dir: &Path, args: &str) {
+/// Irreversível, por isso só com `confirmo`. Depois de gravar e enviar o tombstone, reemite a prova de frescor
+/// (P41 i) para o resumo dela contar o tombstone novo, **só se a prova guardada não cobre o resumo atual**
+/// (`Emitter::revoke_and_reemit`); um `/revoke` que falhou, ou de um tombstone já coberto pela prova, não
+/// reemite.
+fn revoke_device(
+    chat: &mut Chat,
+    identity: &keys::LocalIdentity,
+    emitter: &mut freshness::Emitter,
+    data_dir: &Path,
+    args: &str,
+) {
     let keys::LocalIdentity::Primary(primary) = identity else {
         println!("{NOT_PRIMARY}");
         return;
@@ -1074,14 +1085,16 @@ fn revoke_device(chat: &mut Chat, identity: &keys::LocalIdentity, data_dir: &Pat
                         .map_err(|e| e.to_string())
                 })
                 .and_then(|revocation| {
-                    chat.broadcast_revocation(&revocation)
-                        .map_err(|e| e.to_string())
+                    emitter.revoke_and_reemit(chat, identity, &revocation, now_secs())
                 });
             match result {
-                Ok(()) => println!(
-                    "(device {} revogado: tombstone gravado e enviado a quem está conectado; quem estiver offline só saberá quando reconectar)",
-                    certificate.network_peer_id()
-                ),
+                Ok(reemit_line) => {
+                    println!(
+                        "(device {} revogado: tombstone gravado e enviado a quem está conectado; quem estiver offline só saberá quando reconectar)",
+                        certificate.network_peer_id()
+                    );
+                    println!("{reemit_line}");
+                }
                 Err(e) => println!("(não revoguei: {e})"),
             }
         }
