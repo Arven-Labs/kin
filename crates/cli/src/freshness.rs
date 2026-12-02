@@ -55,19 +55,27 @@ pub enum Decision {
     ClockFailed,
     /// O relógio está `behind_secs` atrás da última prova emitida e o `issued_at` novo (`último + 1`)
     /// passaria da folga de [`kin_identity::CLOCK_SKEW_SECS`] à frente do relógio: o store recusaria.
-    #[allow(dead_code)] // esqueleto: `decide` ainda não a devolve; removido na implementação
     ClockBehind { behind_secs: u64 },
 }
 
 /// Decide a emissão a partir do estado (o último `issued_at` emitido) e do relógio `now`. O `issued_at` é
 /// estritamente crescente: `max(now, último + 1)`. Sem isso, duas provas no mesmo segundo, ou uma com o
-/// relógio para trás, empatariam no rank do store e a segunda seria descartada (P41 f).
+/// relógio para trás, empatariam no rank do store e a segunda seria descartada (P41 f). Se `último + 1` passa
+/// de `now + CLOCK_SKEW_SECS`, o store (`verify_at`, `crypto/src/provider.rs`, `store_freshness`) recusaria com
+/// um erro sem causa: devolve [`Decision::ClockBehind`] (P41 j).
 pub fn decide(is_primary: bool, last_issued: Option<u64>, now: u64) -> Decision {
     if !is_primary {
         return Decision::NotPrimary;
     }
     if now == 0 {
         return Decision::ClockFailed;
+    }
+    if let Some(last) = last_issued
+        && last.saturating_add(1) > now.saturating_add(kin_identity::CLOCK_SKEW_SECS)
+    {
+        return Decision::ClockBehind {
+            behind_secs: last.saturating_sub(now),
+        };
     }
     let issued_at = last_issued.map_or(now, |last| now.max(last.saturating_add(1)));
     Decision::Emit { issued_at }
@@ -140,14 +148,21 @@ impl Emitter {
     /// `matches` fica `false` por até 24 h. Usa o mesmo `Emitter` (o `issued_at` segue crescente e `last_issued`
     /// coerente) e **não** passa pela trava do `/freshness` digitado. Se a emissão não vale (store à frente,
     /// relógio), a linha diz que a revogação ficou gravada e que a prova NÃO foi renovada.
-    #[allow(dead_code)] // esqueleto: `revoke_device` ainda não a chama; removido na implementação
     pub fn reemit_after_revoke(
         &mut self,
-        _chat: &mut Chat,
-        _identity: &LocalIdentity,
-        _now: u64,
+        chat: &mut Chat,
+        identity: &LocalIdentity,
+        now: u64,
     ) -> String {
-        String::new()
+        let (line, emitted) = self.run(chat, identity, now);
+        self.last_message = (!emitted).then(|| line.clone());
+        if emitted {
+            return line;
+        }
+        format!(
+            "(a revogação está gravada, mas a prova de frescor NÃO foi renovada: o resumo dela pode estar sem este \
+             tombstone até a próxima emissão.) {line}"
+        )
     }
 
     /// Tenta emitir e devolve a linha e se emitiu (o store aceitou a prova).
@@ -192,8 +207,11 @@ impl Emitter {
 /// Quantos segundos faltam para um `/freshness` digitado ser aceito, ou `None` se já pode (P41 k). Só olha a
 /// última emissão digitada. Relógio ATRÁS dela (voltou) também é `None`: recusar até ele alcançar poderia
 /// bloquear o comando por horas.
-fn manual_wait(_last_manual: Option<u64>, _now: u64) -> Option<u64> {
-    None
+fn manual_wait(last_manual: Option<u64>, now: u64) -> Option<u64> {
+    let elapsed = now.checked_sub(last_manual?)?;
+    MANUAL_GAP_SECS
+        .checked_sub(elapsed)
+        .filter(|left| *left > 0)
 }
 
 /// O texto da recusa do `/freshness` digitado: o tempo restante e por que o intervalo existe.
@@ -209,14 +227,19 @@ fn manual_refused_reply(remaining: u64) -> String {
 /// O texto de quando o relógio está atrás da última prova emitida o bastante para o store recusar a nova: a
 /// causa (o atraso e o limite), que nada foi gravado, e o que resolve. O timer **não** repete a tentativa
 /// sozinho enquanto o relógio estiver atrás ([`due`] só vale 24 h depois da última prova), então o texto manda
-/// acertar o relógio e rodar `/freshness`.
+/// rodar `/freshness` depois. Dois casos: relógio errado (acertar) ou já certo, com a última prova emitida com
+/// ele adiantado (esperar até o atraso cair abaixo do limite: `atraso - (limite - 1)` segundos, porque o store
+/// recusa a partir de `atraso >= limite`).
 fn clock_behind_reply(behind_secs: u64) -> String {
+    let skew = kin_identity::CLOCK_SKEW_SECS;
+    let wait = behind_secs.saturating_sub(skew - 1);
     format!(
         "(não emiti a prova de frescor: o relógio do sistema está {behind_secs} s atrás da última prova que emiti, e a \
          nova teria de levar uma data mais de {} min à frente do relógio, o que o store recusa. Nada foi gravado nem \
-         enviado. Acerte o relógio do sistema e rode /freshness; sozinho, o kin só reemite 24 h depois da última \
-         prova, pelo relógio do sistema)",
-        kin_identity::CLOCK_SKEW_SECS / 60,
+         enviado. Acerte o relógio do sistema se ele estiver errado; se estiver certo (a última prova saiu com ele \
+         adiantado), espere {wait} s. Depois rode /freshness; sozinho, o kin só reemite 24 h depois da última prova, \
+         pelo relógio do sistema)",
+        skew / 60,
     )
 }
 
@@ -307,14 +330,15 @@ mod tests {
     }
 
     /// `issued_at` estritamente crescente (P41 f): igual ao relógio quando ele avançou, e `último + 1` quando
-    /// o relógio parou ou voltou. Cada linha: (último emitido, agora, esperado).
+    /// o relógio parou ou voltou (até 299 s: acima disso é `ClockBehind`, P41 j, testado abaixo). Cada linha:
+    /// (último emitido, agora, esperado).
     #[test]
     fn issued_at_is_strictly_increasing_even_when_the_clock_stalls_or_goes_back() {
         let cases = [
             (None, 1_000, 1_000),
             (Some(999), 1_000, 1_000),
             (Some(1_000), 1_000, 1_001),
-            (Some(1_500), 1_000, 1_501),
+            (Some(1_200), 1_000, 1_201),
             (Some(1_000), 1_001, 1_001),
         ];
         let mut failed = Vec::new();
@@ -763,6 +787,7 @@ mod tests {
         assert!(reply.contains("300 s atrás da última prova"), "{reply}");
         assert!(reply.contains("mais de 5 min à frente"), "{reply}");
         assert!(reply.contains("Acerte o relógio"), "{reply}");
+        assert!(reply.contains("espere 1 s"), "{reply}");
         assert!(!reply.contains("inválida"), "{reply}");
         assert_eq!(stored, last, "nada novo foi gravado");
         assert_eq!(last_issued, Some(last));
