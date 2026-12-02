@@ -170,6 +170,7 @@ impl Emitter {
             .map_err(|e| e.to_string())?;
         if let Ok(Some(report)) = chat.freshness_of(&identity.id())
             && report.matches
+            && report.issued_at == u64::MAX
         {
             return Ok(ALREADY_RECORDED.to_string());
         }
