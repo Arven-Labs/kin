@@ -240,7 +240,7 @@ impl Emitter {
 fn not_renewed_reply(failure: &str) -> String {
     let (reason, close) = match failure.strip_prefix('(') {
         Some(reason) => (reason, ""),
-        None => (failure, ")"),
+        None => (failure, ""),
     };
     format!(
         "(a revogação está gravada, mas a prova de frescor NÃO foi renovada, e o resumo dela pode estar sem este \
