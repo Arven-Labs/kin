@@ -689,6 +689,9 @@ pub struct Chat {
     /// roda uma vez por conexão, não a cada mensagem. Zera ao desconectar. O que entrar no store depois sai
     /// pelo repasse de `on_revocation`.
     revocations_checked: std::collections::HashSet<PeerId>,
+    /// Esqueleto (P41 l): ainda não é usado; a correção o preenche.
+    #[allow(dead_code)]
+    revocations_cursor: HashMap<PeerId, usize>,
     /// Provas de frescor recebidas de cada peer na janela (P30, 4c; teto `FRESHNESS_PER_WINDOW`): início e
     /// contagem. A janela é `revocation_window`.
     freshness_seen: HashMap<PeerId, (Instant, u32)>,
@@ -960,6 +963,7 @@ impl Chat {
             revocations_sent: HashMap::new(),
             revocation_resend_gap: REVOCATION_RESEND_GAP,
             revocations_checked: Default::default(),
+            revocations_cursor: HashMap::new(),
             freshness_seen: HashMap::new(),
             emitted_freshness: None,
             freshness_sent: HashMap::new(),
@@ -12064,6 +12068,267 @@ mod tests {
         assert!(bia.revocations_to_resend(&stranger).unwrap().is_empty());
     }
 
+    // ---- P41 (l): o cursor do reenvio de tombstones ----
+
+    /// Grava `count` tombstones novos de `owner` direto no store da Bia e os devolve na ordem de gravação
+    /// (o mais antigo primeiro).
+    fn store_and_keep(
+        bia: &Chat,
+        owner: &StandaloneIdentity,
+        count: usize,
+    ) -> Vec<DeviceRevocation> {
+        (0..count)
+            .map(|_| {
+                let (revocation, _) = revocation_by(owner);
+                bia.device.store_revocation(&revocation).unwrap();
+                revocation
+            })
+            .collect()
+    }
+
+    fn newest_first(stored: &[DeviceRevocation]) -> Vec<DeviceRevocation> {
+        stored.iter().rev().cloned().collect()
+    }
+
+    /// Os tombstones que a Bia cifrou para `peer` depois da marca `from`, lidos pelo device cru dele (`raw`),
+    /// na ordem de envio: confere QUAIS saíram, não só quantos. Ignora o que não é tombstone.
+    fn revocations_sent_to(
+        bia: &Chat,
+        from: usize,
+        peer: PeerId,
+        raw: &mut Conversation,
+    ) -> Vec<DeviceRevocation> {
+        bia.transmitted[from..]
+            .iter()
+            .filter(|(to, _)| *to == peer)
+            .filter_map(|(_, bytes)| {
+                let Ok(Envelope::Mls(wire)) = Envelope::decode(bytes) else {
+                    return None;
+                };
+                let Ok(Decrypted::Message { plaintext, .. }) = raw.decrypt(&wire) else {
+                    return None;
+                };
+                match Payload::decode(&plaintext) {
+                    Ok(Payload::Revocation(revocation)) => Some(*revocation),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// Uma conexão nova de `peer` (cai e volta, e a avaliação do reenvio roda de novo) e os tombstones que a
+    /// Bia mandou nela. O teste zera `revocation_resend_gap`, senão o intervalo de 120 s barraria o reenvio.
+    fn reconnect_and_collect(
+        bia: &mut Chat,
+        peer: PeerId,
+        raw: &mut Conversation,
+    ) -> Vec<DeviceRevocation> {
+        bia.handle(NodeEvent::PeerDisconnected(peer));
+        bia.connected.insert(peer);
+        let mark = bia.transmitted.len();
+        bia.announce_revocations(peer);
+        revocations_sent_to(bia, mark, peer, raw)
+    }
+
+    /// Uma conexão nova por reenvio esperado: cada reenvio tem de ser exatamente o lote de `expected`. O
+    /// `assert` fica dentro do laço, com o nome do peer e o número do reenvio.
+    fn assert_resends(
+        bia: &mut Chat,
+        peer: PeerId,
+        raw: &mut Conversation,
+        who: &str,
+        expected: &[Vec<DeviceRevocation>],
+    ) {
+        for (index, batch) in expected.iter().enumerate() {
+            let got = reconnect_and_collect(bia, peer, raw);
+            assert_eq!(&got, batch, "{who}: reenvio {}", index + 1);
+        }
+    }
+
+    /// Um contato que perdeu 9 tombstones da minha identidade os recebe em 3 reenvios (4, 4 e 1), um por
+    /// conexão, do mais novo ao mais velho, e a união tem os 9 sem faltar nenhum (conferida pelos bytes de
+    /// cada tombstone, não pela contagem). Depois do último a lista recomeça. Sem cursor ele recebia sempre
+    /// os mesmos 4 mais novos e nunca convergia.
+    #[tokio::test]
+    async fn a_contact_that_missed_nine_tombstones_gets_all_of_them_in_three_resends() {
+        let Fanout {
+            mut bia,
+            bia_key,
+            ana: (ana_peer, mut ana_raw),
+            ..
+        } = fanout();
+        bia.revocation_resend_gap = Duration::ZERO;
+        let stored = store_and_keep(&bia, &bia_key, 9);
+        let newest = newest_first(&stored);
+
+        let laps: Vec<Vec<DeviceRevocation>> = (0..4)
+            .map(|_| reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw))
+            .collect();
+
+        assert_eq!(
+            laps[0],
+            newest[0..4].to_vec(),
+            "1º reenvio: os 4 mais novos"
+        );
+        assert_eq!(laps[1], newest[4..8].to_vec(), "2º reenvio: os 4 seguintes");
+        assert_eq!(laps[2], newest[8..9].to_vec(), "3º reenvio: o último");
+        let mut got: Vec<Vec<u8>> = laps[..3]
+            .iter()
+            .flatten()
+            .map(DeviceRevocation::to_bytes)
+            .collect();
+        let mut want: Vec<Vec<u8>> = stored.iter().map(DeviceRevocation::to_bytes).collect();
+        got.sort();
+        want.sort();
+        assert_eq!(
+            got, want,
+            "os 3 primeiros reenvios cobrem os 9, sem repetir"
+        );
+        assert_eq!(
+            laps[3],
+            newest[0..4].to_vec(),
+            "4º reenvio: a lista esgotou e recomeça"
+        );
+    }
+
+    /// "Minha identidade primeiro" vale ao longo dos reenvios, e o lote que cruza a fronteira mistura as duas
+    /// pontas na ordem certa. Os tombstones da Ana e da Carol são MAIS NOVOS que os meus: uma ordem só
+    /// por recência os poria na frente. Cobre as duas formas de filtro: contato (a Ana: os meus e os dela) e
+    /// irmão (todas as identidades, os meus primeiro).
+    #[tokio::test]
+    async fn my_identity_stays_first_across_the_resends_of_a_contact_and_a_sibling() {
+        let Fanout {
+            mut bia,
+            bia_key,
+            ana_key,
+            carol_key,
+            sibling: (sibling, mut sibling_raw),
+            ana: (ana_peer, mut ana_raw),
+            ..
+        } = fanout();
+        bia.revocation_resend_gap = Duration::ZERO;
+        let own = newest_first(&store_and_keep(&bia, &bia_key, 5));
+        let ana = newest_first(&store_and_keep(&bia, &ana_key, 6));
+        let carol = newest_first(&store_and_keep(&bia, &carol_key, 3));
+        let for_ana: Vec<_> = [own.clone(), ana.clone()].concat();
+        let for_sibling: Vec<_> = [own, carol, ana].concat();
+        let to_laps = |list: &[DeviceRevocation]| -> Vec<Vec<DeviceRevocation>> {
+            list.chunks(REVOCATIONS_RESEND_MAX)
+                .map(<[DeviceRevocation]>::to_vec)
+                .collect()
+        };
+
+        assert_resends(
+            &mut bia,
+            ana_peer,
+            &mut ana_raw,
+            "contato (Ana)",
+            &to_laps(&for_ana),
+        );
+        assert_resends(
+            &mut bia,
+            sibling,
+            &mut sibling_raw,
+            "irmão",
+            &to_laps(&for_sibling),
+        );
+    }
+
+    /// Até 4 tombstones o cursor não muda nada: o reenvio é a lista inteira, a mesma a cada conexão, e nenhum
+    /// cursor fica guardado. 4 é o limite (2 meus e 2 da Ana, os da Ana mais novos).
+    #[tokio::test]
+    async fn up_to_four_tombstones_are_resent_whole_every_time_without_a_cursor() {
+        let Fanout {
+            mut bia,
+            bia_key,
+            ana_key,
+            ana: (ana_peer, mut ana_raw),
+            ..
+        } = fanout();
+        bia.revocation_resend_gap = Duration::ZERO;
+        let own = newest_first(&store_and_keep(&bia, &bia_key, 2));
+        let ana = newest_first(&store_and_keep(&bia, &ana_key, 2));
+        let whole = [own, ana].concat();
+
+        for lap in 1..=3 {
+            let got = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
+            assert_eq!(got, whole, "reenvio {lap}: a lista inteira");
+            assert!(
+                bia.revocations_cursor.is_empty(),
+                "reenvio {lap}: nenhum cursor guardado"
+            );
+        }
+    }
+
+    /// O cursor sobrevive a uma desconexão (é por ela que o reenvio seguinte acontece), mas some com a
+    /// conversa: `forget_conversation_state` (conversa trocada ou abandonada) e `drop_peer` (device
+    /// derrubado) o esquecem, só do peer certo. Sem isso o mapa cresceria com peers que não voltam.
+    #[tokio::test]
+    async fn the_cursor_survives_a_disconnect_and_is_forgotten_with_the_peer() {
+        let Fanout {
+            mut bia,
+            bia_key,
+            ana_key,
+            sibling: (sibling, mut sibling_raw),
+            ana: (ana_peer, mut ana_raw),
+            ..
+        } = fanout();
+        bia.revocation_resend_gap = Duration::ZERO;
+        store_and_keep(&bia, &bia_key, 9);
+        reconnect_and_collect(&mut bia, sibling, &mut sibling_raw);
+        reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
+        assert!(bia.revocations_cursor.contains_key(&sibling), "irmão");
+        assert!(bia.revocations_cursor.contains_key(&ana_peer), "Ana");
+
+        bia.handle(NodeEvent::PeerDisconnected(sibling));
+        assert!(
+            bia.revocations_cursor.contains_key(&sibling),
+            "desconectar não zera: o reenvio seguinte continua dali"
+        );
+
+        bia.forget_conversation_state(sibling);
+        assert!(!bia.revocations_cursor.contains_key(&sibling));
+        assert!(
+            bia.revocations_cursor.contains_key(&ana_peer),
+            "só o peer esquecido"
+        );
+
+        bia.drop_peer(ana_peer, ana_key.id(), Reason::Revoked)
+            .unwrap();
+        assert!(bia.revocations_cursor.is_empty());
+    }
+
+    /// A lista muda entre dois reenvios: um tombstone NOVO da minha identidade (o do device roubado que acabo de
+    /// revogar) entra no topo. O cursor volta ao início e o novo sai logo no reenvio seguinte, antes de tudo
+    /// (a garantia "minha identidade primeiro" não piora); os três que já tinham saído se repetem
+    /// (o receptor não repassa o repetido) e depois a lista continua dali até o fim.
+    #[tokio::test]
+    async fn a_new_tombstone_of_my_identity_goes_out_first_even_with_a_cursor_in_progress() {
+        let Fanout {
+            mut bia,
+            bia_key,
+            ana: (ana_peer, mut ana_raw),
+            ..
+        } = fanout();
+        bia.revocation_resend_gap = Duration::ZERO;
+        let old = newest_first(&store_and_keep(&bia, &bia_key, 9));
+        assert_eq!(
+            reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw),
+            old[0..4].to_vec(),
+            "1º reenvio: antes da mudança"
+        );
+        let new = store_and_keep(&bia, &bia_key, 1).remove(0);
+
+        let second = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
+        let third = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
+        let fourth = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
+
+        let expected_second = [vec![new], old[0..3].to_vec()].concat();
+        assert_eq!(second, expected_second, "2º: o novo primeiro, recomeçando");
+        assert_eq!(third, old[3..7].to_vec(), "3º: continua dali");
+        assert_eq!(fourth, old[7..9].to_vec(), "4º: o resto");
+    }
+
     /// Os gatilhos: uma mensagem recebida dispara a avaliação do reenvio (o convidador só tem a primeira
     /// oportunidade depois de receber algo), e o `PeerConnected` de conversa recarregada também.
     #[tokio::test]
@@ -12572,6 +12837,155 @@ mod tests {
             recipients_since(&bia, mark),
             [carol],
             "controle: a Carol recebe"
+        );
+    }
+
+    // ---- P41 (m): a cifra que falha não marca o destino em `freshness_sent` ----
+
+    /// Adiciona a `bia` um device novo de `identity` que a BIA convidou: ela é a committer (leaf 0) e a ponta
+    /// crua pode mandar uma proposta `Update` que a Bia só efetiva com `commit_pending`.
+    fn add_device_invited_by_bia(
+        bia: &mut Chat,
+        identity: &StandaloneIdentity,
+    ) -> (PeerId, Conversation) {
+        let device_key = DeviceKey::generate();
+        let device = CryptoDevice::new(
+            identity,
+            &device_key.public_key(),
+            &device_key.nostr_public_key(),
+            1,
+        )
+        .unwrap();
+        let mut conversation = Conversation::create(&bia.device).unwrap();
+        let invite = conversation
+            .invite(&device.key_package().unwrap(), &Expected::default())
+            .unwrap();
+        let raw = Conversation::join(&device, &invite.welcome, &Expected::default()).unwrap();
+        bia.conversations.insert(device_key.peer_id(), conversation);
+        (device_key.peer_id(), raw)
+    }
+
+    /// Faz a cifra da Bia para `peer` falhar de verdade: o peer manda uma proposta `Update`, a Bia a guarda sem
+    /// efetivar, e com proposta pendente o openmls recusa cifrar. Confere a causa antes de devolver (um erro
+    /// qualquer não prova o caminho). `commit_pending` da conversa a desfaz.
+    fn make_encryption_fail(bia: &mut Chat, peer: PeerId, raw: &mut Conversation) {
+        let proposal = raw.propose_rotation().unwrap();
+        bia.on_mls(peer, &proposal).unwrap();
+        let cause = bia
+            .conversations
+            .get_mut(&peer)
+            .unwrap()
+            .encrypt(b"oi")
+            .unwrap_err();
+        assert!(
+            matches!(&cause, CryptoError::Mls(text) if text.contains("pending proposal")),
+            "{cause:?}"
+        );
+    }
+
+    /// O `Chat` descartou algo de `peer` por causa da cifra recusada (proposta pendente)?
+    fn dropped_for_pending_proposal(events: &[ChatEvent], peer: PeerId) -> bool {
+        events.iter().any(|e| {
+            matches!(e, ChatEvent::Dropped { peer: p, reason }
+                if *p == peer && reason.contains("pending proposal"))
+        })
+    }
+
+    /// Reenvio da prova com a cifra falhando: nada sai, o `Chat` descarta (`Dropped`, pela causa certa) e o
+    /// peer NÃO fica marcado em `freshness_sent`. Quando a cifra volta (a Bia efetiva a proposta), a conexão
+    /// seguinte, dentro do intervalo de 120 s, entrega a prova. Marcado, ela ficaria barrada pelo intervalo.
+    #[tokio::test]
+    async fn a_proof_resend_whose_encryption_fails_does_not_block_the_next_connection() {
+        let Fanout {
+            mut bia,
+            bia_key,
+            ana_key,
+            ..
+        } = fanout();
+        let (peer, mut raw) = add_device_invited_by_bia(&mut bia, &ana_key);
+        bia.connected.insert(peer);
+        make_encryption_fail(&mut bia, peer, &mut raw);
+        emit_with_nobody_connected(&mut bia, &bia_key, 17);
+        events(&mut bia);
+        let mark = bia.transmitted.len();
+
+        bia.announce_freshness(peer);
+
+        assert!(
+            recipients_since(&bia, mark).is_empty(),
+            "a cifra falhou: nada saiu"
+        );
+        let after_failure = events(&mut bia);
+        assert!(
+            dropped_for_pending_proposal(&after_failure, peer),
+            "{after_failure:?}"
+        );
+
+        bia.conversations
+            .get_mut(&peer)
+            .unwrap()
+            .commit_pending()
+            .unwrap();
+        bia.handle(NodeEvent::PeerDisconnected(peer));
+        bia.connected.insert(peer);
+        bia.announce_freshness(peer);
+
+        assert_eq!(
+            recipients_since(&bia, mark),
+            [peer],
+            "a cifra voltou: a conexão seguinte entrega, sem esperar os 120 s"
+        );
+    }
+
+    /// Mesmo no `broadcast_freshness`: o destino cuja cifra falha não é marcado, e os três que receberam
+    /// continuam marcados (a Bia não os reenvia ao reconectar). O 4º destino é um 2º device da Ana, de modo
+    /// que o resultado difere do da fixture (3 destinos).
+    #[tokio::test]
+    async fn a_broadcast_whose_encryption_fails_for_one_target_leaves_it_unmarked() {
+        let Fanout {
+            mut bia,
+            bia_key,
+            ana_key,
+            sibling: (sibling, _),
+            ana: (ana_peer, _),
+            dan: (dan_peer, _),
+            ..
+        } = fanout();
+        let (failing, mut raw) = add_device_invited_by_bia(&mut bia, &ana_key);
+        bia.connected.insert(failing);
+        make_encryption_fail(&mut bia, failing, &mut raw);
+        let proof = fresh_proof(&authority_for(&bia_key), 17, &[]);
+        events(&mut bia);
+        let mark = bia.transmitted.len();
+
+        bia.broadcast_freshness(&proof).unwrap();
+
+        assert_eq!(
+            recipients_since(&bia, mark),
+            sorted(vec![sibling, ana_peer, dan_peer]),
+            "o destino que falhou não recebeu"
+        );
+        let after_failure = events(&mut bia);
+        assert!(
+            dropped_for_pending_proposal(&after_failure, failing),
+            "{after_failure:?}"
+        );
+
+        bia.conversations
+            .get_mut(&failing)
+            .unwrap()
+            .commit_pending()
+            .unwrap();
+        for peer in [sibling, ana_peer, dan_peer, failing] {
+            bia.handle(NodeEvent::PeerDisconnected(peer));
+            bia.connected.insert(peer);
+            bia.announce_freshness(peer);
+        }
+
+        assert_eq!(
+            recipients_since(&bia, mark),
+            sorted(vec![sibling, ana_peer, dan_peer, failing]),
+            "só o que falhou recebe no reenvio; os três marcados não repetem"
         );
     }
 
