@@ -12228,7 +12228,7 @@ mod tests {
         let stored = store_and_keep(&bia, &bia_key, 9);
         let newest = newest_first(&stored);
 
-        let laps: Vec<Vec<DeviceRevocation>> = (0..4)
+        let laps: Vec<Vec<DeviceRevocation>> = (0..3)
             .map(|_| reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw))
             .collect();
 
@@ -12251,10 +12251,15 @@ mod tests {
             got, want,
             "os 3 primeiros reenvios cobrem os 9, sem repetir"
         );
+        assert!(
+            bia.revocations_cursor.is_empty(),
+            "a lista esgotou: nenhum cursor guardado"
+        );
+        let fourth = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
         assert_eq!(
-            laps[3],
+            fourth,
             newest[0..4].to_vec(),
-            "4º reenvio: a lista esgotou e recomeça"
+            "4º reenvio: a lista recomeça"
         );
     }
 
@@ -12394,6 +12399,152 @@ mod tests {
         assert_eq!(second, expected_second, "2º: o novo primeiro, recomeçando");
         assert_eq!(third, old[3..7].to_vec(), "3º: continua dali");
         assert_eq!(fourth, old[7..9].to_vec(), "4º: o resto");
+    }
+
+    /// Um lote exato (8 = 2 × 4): o 2º reenvio esgota a lista e não deixa cursor; o 3º recomeça. É a borda que
+    /// separa "esgotou" de "ainda sobra": com cursor guardado a mais, o mapa não ficaria vazio.
+    #[tokio::test]
+    async fn eight_tombstones_take_two_resends_and_leave_no_cursor() {
+        let Fanout {
+            mut bia,
+            bia_key,
+            ana: (ana_peer, mut ana_raw),
+            ..
+        } = fanout();
+        bia.revocation_resend_gap = Duration::ZERO;
+        let newest = newest_first(&store_and_keep(&bia, &bia_key, 8));
+
+        let first = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
+        assert_eq!(first, newest[0..4].to_vec(), "1º reenvio");
+        assert!(
+            bia.revocations_cursor.contains_key(&ana_peer),
+            "sobra lista"
+        );
+        let second = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
+        assert_eq!(second, newest[4..8].to_vec(), "2º reenvio");
+        assert!(
+            bia.revocations_cursor.is_empty(),
+            "o 2º lote esgotou a lista: nenhum cursor"
+        );
+        let third = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
+        assert_eq!(third, newest[0..4].to_vec(), "3º reenvio: recomeça");
+    }
+
+    /// Um cursor que ficou além do fim da lista (aqui montado à mão, com o primeiro tombstone verdadeiro) não
+    /// pode fatiar além do fim nem mandar um lote vazio: o reenvio recomeça do início, sem pânico.
+    #[tokio::test]
+    async fn a_cursor_past_the_end_of_the_list_restarts_the_resend_without_panicking() {
+        let Fanout {
+            mut bia,
+            bia_key,
+            ana: (ana_peer, mut ana_raw),
+            ..
+        } = fanout();
+        let newest = newest_first(&store_and_keep(&bia, &bia_key, 9));
+        bia.revocations_cursor.insert(
+            ana_peer,
+            ResendCursor {
+                next: 99,
+                head: newest[0].clone(),
+            },
+        );
+
+        let got = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
+
+        assert_eq!(got, newest[0..4].to_vec(), "recomeça do início");
+        let cursor = &bia.revocations_cursor[&ana_peer];
+        assert_eq!(cursor.next, 4);
+        assert_eq!(cursor.head, newest[0]);
+    }
+
+    /// Um reenvio barrado pelo intervalo (`revocation_resend_gap`) não sai e NÃO move o cursor: com o intervalo
+    /// vencido, o lote seguinte é o que o cursor já apontava.
+    #[tokio::test]
+    async fn a_resend_held_back_by_the_interval_does_not_move_the_cursor() {
+        let Fanout {
+            mut bia,
+            bia_key,
+            ana: (ana_peer, mut ana_raw),
+            ..
+        } = fanout();
+        let newest = newest_first(&store_and_keep(&bia, &bia_key, 9));
+        let first = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
+        assert_eq!(first, newest[0..4].to_vec(), "1º reenvio");
+        assert_eq!(bia.revocations_cursor[&ana_peer].next, 4);
+
+        let held = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
+
+        assert!(held.is_empty(), "dentro do intervalo: nada sai");
+        assert_eq!(
+            bia.revocations_cursor[&ana_peer].next, 4,
+            "o cursor não andou"
+        );
+        bia.revocation_resend_gap = Duration::ZERO;
+        let second = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
+        assert_eq!(
+            second,
+            newest[4..8].to_vec(),
+            "intervalo vencido: o seguinte"
+        );
+    }
+
+    /// Auditoria I-1: se a cifra falha no 1º item do lote, nada sai e NADA se move: nem o cursor nem o
+    /// intervalo (`revocations_sent`). Senão o lote do topo, com o tombstone mais novo da minha identidade,
+    /// se perderia até a volta seguinte. A cifra é feita falhar de verdade (proposta `Update` pendente) e a
+    /// causa é conferida no `Dropped`. Quando a cifra volta, a conexão seguinte, dentro dos 120 s, manda o
+    /// lote do topo.
+    #[tokio::test]
+    async fn a_resend_whose_encryption_fails_leaves_the_cursor_and_the_interval_untouched() {
+        let Fanout {
+            mut bia,
+            bia_key,
+            ana_key,
+            ..
+        } = fanout();
+        let newest = newest_first(&store_and_keep(&bia, &bia_key, 9));
+        let (peer, mut raw) = add_device_invited_by_bia(&mut bia, &ana_key);
+        bia.connected.insert(peer);
+        make_encryption_fail(&mut bia, peer, &mut raw);
+        events(&mut bia);
+        let mark = bia.transmitted.len();
+
+        bia.announce_revocations(peer);
+
+        assert!(
+            recipients_since(&bia, mark).is_empty(),
+            "a cifra falhou: nada saiu"
+        );
+        let after_failure = events(&mut bia);
+        assert!(
+            dropped_for_pending_proposal(&after_failure, peer),
+            "{after_failure:?}"
+        );
+        assert!(
+            !bia.revocations_cursor.contains_key(&peer),
+            "o cursor não andou"
+        );
+        assert!(
+            !bia.revocations_sent.contains_key(&peer),
+            "o intervalo não foi gasto"
+        );
+
+        bia.conversations
+            .get_mut(&peer)
+            .unwrap()
+            .commit_pending()
+            .unwrap();
+        bia.handle(NodeEvent::PeerDisconnected(peer));
+        bia.connected.insert(peer);
+        bia.announce_revocations(peer);
+
+        assert_eq!(
+            recipients_since(&bia, mark),
+            vec![peer; REVOCATIONS_RESEND_MAX],
+            "a cifra voltou: a conexão seguinte manda o lote do topo, sem esperar os 120 s"
+        );
+        let cursor = &bia.revocations_cursor[&peer];
+        assert_eq!(cursor.next, REVOCATIONS_RESEND_MAX);
+        assert_eq!(cursor.head, newest[0], "o lote foi o do topo");
     }
 
     /// Os gatilhos: uma mensagem recebida dispara a avaliação do reenvio (o convidador só tem a primeira
