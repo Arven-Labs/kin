@@ -42,8 +42,6 @@ pub enum Stored {
     /// A prova passou a ser a guardada **por cima de uma linha que não decodificava** (corrompida, vazia ou
     /// de formato que este binário não lê). Essa substituição **não compara rank**: o que havia não pôde ser
     /// lido, então não se sabe se era melhor (ver a ressalva em `Provider::store_freshness`).
-    // ESQUELETO (P41 a/s): ainda não é construída; a correção a devolve e remove o `allow`.
-    #[allow(dead_code)]
     WrittenOverUnreadable,
     /// Nada foi gravado: já havia, legível, uma prova de rank igual ou melhor (a mesma prova de novo, uma de
     /// `issued_at` menor ou de autoridade mais velha). Vale para o caminho rápido, sem lock, e para a
@@ -207,26 +205,30 @@ impl Provider {
     /// autoridade já substituída, mas com a chave ainda em mãos, não a desloca; quem só viu a velha guarda a
     /// velha. O `created_at` da autoridade (assinado pela mestra, sem teto no certificado) também não pode
     /// passar de `now` mais a folga de 5 minutos: sem isso um valor enorme prenderia o frescor da identidade
-    /// àquela autoridade (auditoria da 4c, I1). Devolve `true` se a prova passou a ser a guardada e `false`
-    /// se já havia uma igual ou melhor (idempotente; **sem sinal** de que a prova foi ignorada, o que a 4d/4e
-    /// precisam expor). Prova vencida é recusada ao gravar, mas a já gravada **não** é apagada ao vencer.
+    /// àquela autoridade (auditoria da 4c, I1). Devolve [`Stored::Written`] se a prova passou a ser a guardada,
+    /// [`Stored::WrittenOverUnreadable`] se passou a ser a guardada **por cima de uma linha ilegível** e
+    /// [`Stored::KeptBetter`] se já havia uma igual ou melhor (idempotente; o chamador, e não esta função,
+    /// decide o que fazer com o sinal). Prova vencida é recusada ao gravar, mas a já gravada **não** é apagada
+    /// ao vencer.
     ///
     /// **Dois caminhos** (P41 b). *Rápido, sem lock:* lê o rank guardado sem transação e, se a guardada é
-    /// legível e igual ou melhor, devolve `Ok(false)` direto. É seguro porque, por esta função, o rank guardado
+    /// legível e igual ou melhor, devolve `Ok(KeptBetter)` direto. É seguro porque, por esta função, o rank guardado
     /// só cresce: "pior ou igual" visto sem lock continua verdadeiro, e repetir uma prova (reenvio ao
     /// conectar, replay de um contato) não toma o lock de escrita. *Com lock, só para gravar* (rank melhor,
     /// sem linha, ou linha ilegível): `BEGIN IMMEDIATE`, **relê** dentro da transação, decide de novo e grava
     /// na mesma transação; assim outro processo no mesmo arquivo não deixa a pior sobrescrever a melhor.
-    /// Uma linha guardada que **não decodifica** (P41 c) é substituída pela nova (nunca é "pior ou igual"); um
-    /// erro ao ler o banco, em qualquer dos caminhos, continua erro.
+    /// Uma linha guardada que **não decodifica** (P41 c) é substituída pela nova (nunca é "pior ou igual") e o
+    /// resultado é `WrittenOverUnreadable`, decidido pela releitura **sob o lock**; um erro ao ler o banco, em
+    /// qualquer dos caminhos, continua erro.
     ///
     /// **Ressalva do "rank só cresce":** vale para linhas que **este binário lê** e só para escritas feitas por
-    /// esta função. A substituição de uma linha ilegível **não compara rank**: um binário mais velho pode trocar
+    /// esta função. A substituição de uma linha ilegível **não compara rank** (é o que `WrittenOverUnreadable`
+    /// sinaliza): um binário mais velho pode trocar
     /// uma prova de formato futuro, melhor, por uma v1 mais antiga, e um binário novo veria o rank cair.
     ///
     /// **Custo:** o caminho de gravação pode esperar até 5 s pelo lock de outro processo (o `busy_timeout`
     /// padrão do rusqlite 0.37, `inner_connection.rs`; o `open_db` não o muda) e depois vira `Error::Storage`
-    /// (`SQLITE_BUSY`): falha fechada, nunca um `Ok(false)` por não ter conseguido gravar.
+    /// (`SQLITE_BUSY`): falha fechada, nunca um `Ok(KeptBetter)` por não ter conseguido gravar.
     pub(crate) fn store_freshness(&self, proof: &Freshness, now: u64) -> Result<Stored, Error> {
         if now == 0 {
             return Err(kin_identity::Error::InvalidFreshness.into());
@@ -238,7 +240,7 @@ impl Provider {
         let identity = proof.identity();
         let rank = (proof.issuer.created_at, proof.issued_at);
         // Caminho rápido, sem lock: a guardada, se legível, é igual ou melhor.
-        if kept_is_at_least(&self.conn, identity, rank)? {
+        if kept_against(&self.conn, identity, rank)? == Kept::AtLeastAsGood {
             return Ok(Stored::KeptBetter);
         }
         #[cfg(test)]
@@ -253,7 +255,10 @@ impl Provider {
         // identidade: a prova nova já passou por `verify_at`, então substitui a ilegível. Um erro ao **ler** o
         // banco continua erro (`?`): gravar por cima de uma linha que não se conseguiu olhar reabriria o
         // fail-open. A leitura pública (`freshness`) segue falhando fechada na mesma linha.
-        if kept_is_at_least(&tx, identity, rank)? {
+        // A classificação do resultado vem **desta** leitura, sob o lock, e não da rápida: outra conexão pode ter
+        // mudado a linha entre as duas.
+        let kept = kept_against(&tx, identity, rank)?;
+        if kept == Kept::AtLeastAsGood {
             return Ok(Stored::KeptBetter);
         }
         #[cfg(test)]
@@ -267,7 +272,11 @@ impl Provider {
         #[cfg(test)]
         self.at_seam(Seam::Inserted);
         tx.commit().map_err(Error::storage)?;
-        Ok(Stored::Written)
+        Ok(if kept == Kept::Unreadable {
+            Stored::WrittenOverUnreadable
+        } else {
+            Stored::Written
+        })
     }
 
     /// A prova de frescor guardada para `identity`, se houver (mesmo vencida). Uma linha ilegível é **erro**,
@@ -449,16 +458,28 @@ fn freshness_blob(conn: &Connection, identity: &IdentityId) -> Result<Option<Vec
     .map_err(Error::storage)
 }
 
-/// Há, para `identity`, uma prova guardada **legível** de rank igual ou melhor que `rank`? Sem linha ou com
-/// linha que não decodifica é `false` (quem chama precisa gravar); erro ao ler o banco é erro.
-fn kept_is_at_least(
-    conn: &Connection,
-    identity: &IdentityId,
-    rank: (u64, u64),
-) -> Result<bool, Error> {
-    Ok(freshness_blob(conn, identity)?
-        .and_then(|bytes| Freshness::from_bytes(&bytes).ok())
-        .is_some_and(|kept| rank <= (kept.issuer.created_at, kept.issued_at)))
+/// O que há guardado para uma identidade, visto contra o rank de uma prova nova.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kept {
+    /// Há uma prova **legível** de rank igual ou melhor: não se grava.
+    AtLeastAsGood,
+    /// Sem linha, ou linha legível de rank menor: grava.
+    NotEnough,
+    /// Há uma linha que **não decodifica**: grava, sem comparar rank (não há o que comparar).
+    Unreadable,
+}
+
+/// Classifica o que está guardado para `identity` contra `rank` (ver [`Kept`]). Só a **decodificação** que
+/// falha vira [`Kept::Unreadable`]; erro ao ler o banco é erro.
+fn kept_against(conn: &Connection, identity: &IdentityId, rank: (u64, u64)) -> Result<Kept, Error> {
+    Ok(match freshness_blob(conn, identity)? {
+        None => Kept::NotEnough,
+        Some(bytes) => match Freshness::from_bytes(&bytes) {
+            Err(_) => Kept::Unreadable,
+            Ok(kept) if rank <= (kept.issuer.created_at, kept.issued_at) => Kept::AtLeastAsGood,
+            Ok(_) => Kept::NotEnough,
+        },
+    })
 }
 
 /// A chave de um tombstone: `(identidade, assinatura, rede, nostr)`. A identidade entra sempre: sem ela,
