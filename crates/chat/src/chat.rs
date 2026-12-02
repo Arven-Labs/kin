@@ -3880,7 +3880,7 @@ impl Chat {
         let Some(proof) = self.emitted_freshness.clone() else {
             return;
         };
-        if now_unix >= proof.not_after {
+        if now_unix > proof.not_after {
             return;
         }
         if !self.accepts_identity(&who, proof.identity()) {
