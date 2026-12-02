@@ -3939,9 +3939,8 @@ impl Chat {
         self.emitted_freshness = Some(proof.clone());
         let now = Instant::now();
         for target in self.revocation_targets(proof.identity(), None) {
-            if self.send_freshness(target, proof) {
-                self.freshness_sent.insert(target, now);
-            }
+            let _sent = self.send_freshness(target, proof);
+            self.freshness_sent.insert(target, now);
         }
         Ok(FreshnessBroadcast::Stored)
     }
