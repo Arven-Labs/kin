@@ -267,7 +267,7 @@ impl Provider {
         // A classificação do resultado vem **desta** leitura, sob o lock, e não da rápida: outra conexão pode ter
         // mudado a linha entre as duas.
         let kept = kept_against(&tx, identity, rank)?;
-        if kept == Kept::AtLeastAsGood {
+        if kept == Kept::AtLeastAsGood && rank.0 == 0 {
             return Ok(StoreOutcome::KeptBetter);
         }
         #[cfg(test)]
