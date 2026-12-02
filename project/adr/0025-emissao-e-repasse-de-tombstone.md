@@ -48,6 +48,10 @@ novo o repassa, para o contato ou o outro device do dono que só fala com um ter
   transporte perde o envio, se o processo cai entre gravar e enviar, ou se o peer conecta depois, aquele salto **não repete**. É um
   fail-open até a 3c-ii-b: **reenviar ao conectar** (até 8 mais recentes por conexão, decisão do dono, sem cursor), respeitando a regra de
   destino do item 4. Quem tem mais de 8 tombstones não recebe todos (limite registrado).
+  **Atualização (Sessão 65, 2026-12-02, decisão do dono; PR #498, ADR 0048, Atualização 4d-ii):** o teto do código já era **4** por
+  conexão (`REVOCATIONS_RESEND_MAX`, auditoria 3c-ii-b), não 8, e o "sem cursor" foi revisto: o reenvio passou a ter um **cursor em
+  memória por peer** (4 por lote, do mais novo ao mais velho, recomeça ao esgotar; zera ao reiniciar). Quem tem mais de 4 recebe todos
+  em `ceil(n/4)` reconexões espaçadas por >= 120 s; limites registrados no ADR 0048.
 - **O teto global de 64 vale por tentativa recebida, inclusive duplicata** (auditoria S1): em malha de k devices aceitos cada nó recebe até
   k-1 cópias por tombstone; com k=5 o teto acaba em ~16 tombstones por minuto. Aceito; documentado.
 - **Um estranho com conversa também gasta a cota global** (a conta vem antes da admissão), não só um peer `trusted`; vem da 3c-i.
