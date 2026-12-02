@@ -304,7 +304,7 @@ fn not_kept_reply(chat: &Chat, identity: &LocalIdentity, last_issued: Option<u64
         Ok(Some(report)) => format!(" (issued_at {})", report.issued_at),
         _ => String::new(),
     };
-    let retry = if last_issued.is_none() {
+    let retry = if last_issued.is_some() {
         "O kin tenta de novo sozinho a cada 10 min"
     } else {
         "O kin só tenta de novo sozinho 24 h depois da última prova que emiti, pelo relógio do sistema"
