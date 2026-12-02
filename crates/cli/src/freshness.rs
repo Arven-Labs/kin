@@ -188,7 +188,6 @@ impl Emitter {
         now: u64,
     ) -> String {
         let (line, emitted) = self.run(chat, identity, now);
-        self.last_message = (!emitted).then(|| line.clone());
         if emitted {
             return line;
         }
