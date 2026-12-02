@@ -1052,8 +1052,9 @@ fn show_devices(chat: &Chat, identity: &keys::LocalIdentity, data_dir: &Path) {
 
 /// `/revoke PREFIXO [confirmo]`: o primário assina o tombstone do device e o `Chat` o grava e envia.
 /// Irreversível, por isso só com `confirmo`. Depois de gravar e enviar o tombstone, reemite a prova de frescor
-/// (P41 i) para o resumo dela contar o tombstone novo, **só se ele era novo** (`Emitter::revoke_and_reemit`);
-/// um `/revoke` que falhou, ou de um tombstone já gravado, não reemite.
+/// (P41 i) para o resumo dela contar o tombstone novo, **só se a prova guardada não cobre o resumo atual**
+/// (`Emitter::revoke_and_reemit`); um `/revoke` que falhou, ou de um tombstone já coberto pela prova, não
+/// reemite.
 fn revoke_device(
     chat: &mut Chat,
     identity: &keys::LocalIdentity,

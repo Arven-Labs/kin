@@ -145,14 +145,20 @@ impl Emitter {
         line
     }
 
-    /// O `/revoke` de ponta a ponta: grava e envia o `revocation` e reemite a prova **só se o tombstone era
-    /// novo** (P41 i). `Chat::broadcast_revocation` devolve `Ok` também para um tombstone já gravado (reenvio
-    /// explícito), e reemitir nesse caso mandaria uma prova nova com o MESMO resumo, gastando uma das 4 vagas
-    /// por 60 s de cada contato; vários `/revoke` seguidos estourariam a cota e o último resumo se perderia.
-    /// "Era novo" = os tombstones da própria identidade (`own_revocations`, uma linha por tripla de chaves)
-    /// cresceram. Se a contagem não puder ser lida antes ou depois, reemite (o erro, se houver, aparece na
-    /// linha da emissão). Erro do `Chat` ao gravar ou enviar vira `Err` (o chamador diz "não revoguei"); o
-    /// `Ok` é a linha da reemissão, ou a de "já estava gravado".
+    /// O `/revoke` de ponta a ponta: grava e envia o `revocation` e reemite a prova **só se a prova guardada
+    /// não cobre o resumo atual** (P41 i). `Chat::broadcast_revocation` devolve `Ok` também para um tombstone
+    /// já gravado (reenvio explícito), e reemitir nesse caso mandaria uma prova nova com o MESMO resumo,
+    /// gastando uma das 4 vagas por 60 s de cada contato.
+    ///
+    /// A decisão é pelo **estado da prova** (`Chat::freshness_of`), não por o tombstone ser novo: se a
+    /// reemissão de um `/revoke` anterior falhou (relógio, store à frente), o tombstone já está gravado e a
+    /// prova guardada continua sem ele, e repetir o `/revoke` depois de consertar o relógio tem de reemitir.
+    /// Reemite se não há prova (`Ok(None)`), se `freshness_of` falhou (relógio em 0, leitura: lado seguro; o
+    /// erro, se persistir, aparece na linha da emissão) ou se `matches` é `false`. Só não reemite com
+    /// `Ok(Some(r))` e `r.matches` (o resumo da prova guardada é igual ao dos tombstones próprios). `matches`
+    /// não olha a validade (`expired` é outro campo): uma prova vencida cujo resumo bate também não é
+    /// reemitida aqui (o timer e o `/freshness` a renovam). Erro do `Chat` ao gravar ou enviar vira `Err` (o
+    /// chamador diz "não revoguei"); o `Ok` é a linha da reemissão, ou a de "já cobre o resumo".
     pub fn revoke_and_reemit(
         &mut self,
         chat: &mut Chat,
@@ -160,11 +166,10 @@ impl Emitter {
         revocation: &DeviceRevocation,
         now: u64,
     ) -> Result<String, String> {
-        let before = own_tombstone_count(chat);
         chat.broadcast_revocation(revocation)
             .map_err(|e| e.to_string())?;
-        if let (Some(before), Some(after)) = (before, own_tombstone_count(chat))
-            && after <= before
+        if let Ok(Some(report)) = chat.freshness_of(&identity.id())
+            && report.matches
         {
             return Ok(ALREADY_RECORDED.to_string());
         }
@@ -229,24 +234,25 @@ impl Emitter {
     }
 }
 
-/// O prefixo do reemit que não emitiu, numa frase só com a linha da falha (`failure`).
+/// O prefixo do reemit que não emitiu, numa frase só com a linha da falha (`failure`). A linha da falha já
+/// vem entre parênteses (e `(...) (...)` seria duplo), então o parêntese de abertura dela é aproveitado; se
+/// ela não começar por `(`, o prefixo fecha o seu próprio parêntese no fim e a linha fica balanceada.
 fn not_renewed_reply(failure: &str) -> String {
-    // Uma frase só: a linha da falha já vem entre parênteses, e `(...) (...)` seria duplo.
-    let reason = failure.strip_prefix('(').unwrap_or(failure);
+    let (reason, close) = match failure.strip_prefix('(') {
+        Some(reason) => (reason, ""),
+        None => (failure, ")"),
+    };
     format!(
         "(a revogação está gravada, mas a prova de frescor NÃO foi renovada, e o resumo dela pode estar sem este \
-         tombstone até a próxima emissão; {reason}"
+         tombstone até a próxima emissão; {reason}{close}"
     )
 }
 
-/// A linha de um `/revoke` cujo tombstone já estava gravado: a prova não é reemitida (o resumo não mudou).
-const ALREADY_RECORDED: &str = "(o tombstone já estava gravado e foi reenviado; a prova de frescor não foi reemitida, \
-                                porque o resumo dela não mudou)";
-
-/// Quantos tombstones da PRÓPRIA identidade o store tem; `None` se a leitura falhar (quem chama reemite).
-fn own_tombstone_count(chat: &Chat) -> Option<usize> {
-    chat.own_revocations().ok().map(|found| found.len())
-}
+/// A linha de um `/revoke` cujo tombstone já estava gravado e cuja prova guardada já cobre o resumo atual: a
+/// prova não é reemitida. O reenvio do tombstone só alcança as conversas conectadas que aceitam a identidade
+/// (`Chat::broadcast_revocation`).
+const ALREADY_RECORDED: &str = "(o tombstone já estava gravado e foi reenviado a quem está conectado; a prova de frescor \
+                                não foi reemitida, porque a prova guardada já cobre o resumo atual)";
 
 /// Quantos segundos faltam para um `/freshness` digitado ser aceito, ou `None` se já pode (P41 k). Só olha a
 /// última emissão digitada. Relógio ATRÁS dela (voltou) também é `None`: recusar até ele alcançar poderia
