@@ -220,7 +220,7 @@ impl Provider {
         let identity = proof.identity();
         let rank = (proof.issuer.created_at, proof.issued_at);
         // Caminho rápido, sem lock: a guardada, se legível, é igual ou melhor.
-        if kept_is_at_least(&self.conn, identity, rank)? {
+        if kept_is_at_least(&self.conn, identity, (u64::MAX, u64::MAX))? {
             return Ok(false);
         }
         #[cfg(test)]
