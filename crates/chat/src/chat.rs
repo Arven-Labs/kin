@@ -216,7 +216,7 @@ fn cursor_after(
         return None;
     }
     Some(ResendCursor {
-        next: skip + sent,
+        next: skip + REVOCATIONS_RESEND_MAX,
         head: head.clone(),
     })
 }
