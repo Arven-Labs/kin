@@ -56,6 +56,8 @@ enum Seam {
     AfterFastRead,
     /// Depois da releitura sob o lock e antes do `INSERT`.
     AfterReread,
+    /// Depois do `INSERT` e antes do `COMMIT`.
+    AfterInsert,
 }
 
 impl Provider {
@@ -200,6 +202,10 @@ impl Provider {
     /// Uma linha guardada que **não decodifica** (P41 c) é substituída pela nova (nunca é "pior ou igual"); um
     /// erro ao ler o banco, em qualquer dos caminhos, continua erro.
     ///
+    /// **Ressalva do "rank só cresce":** vale para linhas que **este binário lê** e só para escritas feitas por
+    /// esta função. A substituição de uma linha ilegível **não compara rank**: um binário mais velho pode trocar
+    /// uma prova de formato futuro, melhor, por uma v1 mais antiga, e um binário novo veria o rank cair.
+    ///
     /// **Custo:** o caminho de gravação pode esperar até 5 s pelo lock de outro processo (o `busy_timeout`
     /// padrão do rusqlite 0.37, `inner_connection.rs`; o `open_db` não o muda) e depois vira `Error::Storage`
     /// (`SQLITE_BUSY`): falha fechada, nunca um `Ok(false)` por não ter conseguido gravar.
@@ -240,6 +246,8 @@ impl Provider {
             params![identity.to_base58(), proof.to_bytes()],
         )
         .map_err(Error::storage)?;
+        #[cfg(test)]
+        self.at_seam(Seam::AfterInsert);
         tx.commit().map_err(Error::storage)?;
         Ok(true)
     }
@@ -1065,8 +1073,9 @@ mod tests {
     ///   (o `SQLITE_BUSY` não deixou estado para trás).
     ///
     /// Não prova um entrelaçamento real de dois processos nem que, com o lock nas mãos, a leitura do B enxerga o
-    /// que o A acabou de gravar (garantia do SQLite em WAL, não exercitada aqui; o teste da costura
-    /// `AfterFastRead` cobre a releitura).
+    /// que o A acabou de gravar (garantia do SQLite em WAL, exercitada só parcialmente: o teste da corrida
+    /// mostra que a releitura posterior vê o commit de outra conexão, não que a releitura sob lock vê o último
+    /// commit sob contenção).
     #[test]
     fn a_proof_that_is_not_better_needs_no_lock_but_one_that_must_write_fails_closed_without_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1123,12 +1132,14 @@ mod tests {
         assert_eq!(a.freshness(&master.id()).unwrap(), Some(better));
     }
 
-    /// Leitura e escrita ficam na **mesma** transação: entre a releitura sob o lock e o `INSERT`, uma 3ª
-    /// conexão (outro processo) tenta pegar o lock de escrita e tem de receber "locked". Se o código fizesse
-    /// `BEGIN IMMEDIATE`, ler, `COMMIT` e só depois gravar em autocommit, o lock já estaria solto nesse ponto
-    /// e a 3ª conexão o pegaria. Usa a costura `AfterReread` (só em teste). Confere a premissa: a costura foi
-    /// chamada neste ponto exatamente uma vez (a `AfterFastRead`, quando existe, também é registrada e fica
-    /// de fora desta asserção).
+    /// Leitura e escrita ficam na **mesma** transação: depois da releitura sob o lock (`AfterReread`) e depois
+    /// do `INSERT`, antes do `COMMIT` (`AfterInsert`), uma 3ª conexão (outro processo) tenta pegar o lock de
+    /// escrita e tem de receber "locked" nos dois pontos. Se o código fizesse `BEGIN IMMEDIATE`, ler, `COMMIT`
+    /// e só depois gravar em autocommit, o lock já estaria solto nos dois pontos (no `AfterInsert` o `INSERT`
+    /// em autocommit já terminou) e a 3ª conexão o pegaria. Confere a premissa: cada costura foi chamada
+    /// exatamente uma vez (a `AfterFastRead` também é registrada e fica de fora destas asserções).
+    ///
+    /// É uma **guarda**: passa sobre o código atual e só a mutação (commit antes do `INSERT`) o prova.
     #[test]
     fn the_reread_and_the_insert_share_one_write_transaction() {
         let dir = tempfile::tempdir().unwrap();
@@ -1157,16 +1168,15 @@ mod tests {
         assert!(a.store_freshness(&valid, NOW).unwrap());
 
         let seen = seen.borrow();
-        let rereads: Vec<_> = seen
-            .iter()
-            .filter(|(point, _)| *point == Seam::AfterReread)
-            .collect();
-        assert_eq!(rereads.len(), 1, "{seen:?}");
-        let outcome = &rereads[0].1;
-        assert!(
-            matches!(outcome, Err(msg) if msg.contains("locked")),
-            "{outcome:?}"
-        );
+        for wanted in [Seam::AfterReread, Seam::AfterInsert] {
+            let at_point: Vec<_> = seen.iter().filter(|(point, _)| *point == wanted).collect();
+            assert_eq!(at_point.len(), 1, "{wanted:?}: {seen:?}");
+            let outcome = &at_point[0].1;
+            assert!(
+                matches!(outcome, Err(msg) if msg.contains("locked")),
+                "{wanted:?}: {outcome:?}"
+            );
+        }
     }
 
     /// O caminho rápido lê **sem** lock, então outro processo pode gravar uma prova melhor entre essa leitura
