@@ -3828,7 +3828,7 @@ impl Chat {
             Ok(list) => list,
             Err(e) => return self.drop_message(peer, e),
         };
-        let Some(head) = list.first() else {
+        let Some(head) = list.last() else {
             return;
         };
         // O cursor só vale se a lista ainda começa no mesmo tombstone e ainda tem o que mandar a partir dele.
