@@ -438,7 +438,8 @@ fn kept_is_at_least(
     identity: &IdentityId,
     rank: (u64, u64),
 ) -> Result<bool, Error> {
-    Ok(freshness_blob(conn, identity)?
+    Ok(freshness_blob(conn, identity)
+        .unwrap_or(None)
         .and_then(|bytes| Freshness::from_bytes(&bytes).ok())
         .is_some_and(|kept| rank <= (kept.issuer.created_at, kept.issued_at)))
 }
