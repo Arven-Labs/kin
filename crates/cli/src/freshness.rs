@@ -14,7 +14,7 @@ use kin_identity::{AuthorityIdentity, Freshness};
 use crate::keys::LocalIdentity;
 
 /// Validade de cada prova: o teto do formato (7 dias).
-pub const TTL_SECS: u64 = kin_identity::MAX_TTL_SECS;
+pub const TTL_SECS: u64 = kin_identity::MAX_TTL_SECS - 1;
 
 /// Depois de quanto tempo, pelo relógio de parede, a prova emitida está devida para reemissão.
 pub const REISSUE_SECS: u64 = 24 * 60 * 60;
