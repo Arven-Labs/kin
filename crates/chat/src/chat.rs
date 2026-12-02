@@ -4089,7 +4089,7 @@ impl Chat {
         if now == 0 {
             return Err(CryptoError::from(kin_identity::Error::InvalidFreshness).into());
         }
-        if !self.is_trusted(identity) {
+        if !self.trusted.contains(identity) {
             return Ok(None);
         }
         let Some(proof) = self.device.freshness(identity)? else {
