@@ -38,10 +38,12 @@ pub fn due(last_issued: Option<u64>, now: u64) -> bool {
     last_issued.is_none_or(|last| now >= last.saturating_add(REISSUE_SECS))
 }
 
-/// Intervalo mínimo entre dois `/freshness` digitados (P41 k): o receptor aceita 4 provas por peer a cada
-/// 60 s (`FRESHNESS_PER_WINDOW` e `REVOCATION_WINDOW` no `chat`) e descarta o resto, então o comando
-/// repetido à mão passaria disso. Vale só para o `/freshness` digitado: o timer e a reemissão depois de um
-/// `/revoke` não passam por aqui.
+/// Intervalo mínimo entre dois `/freshness` digitados (P41 k), **melhor esforço**: o receptor aceita 4 provas
+/// por peer a cada 60 s (`FRESHNESS_PER_WINDOW` e `REVOCATION_WINDOW` no `chat`) e descarta o resto, e 4 por
+/// 60 s é exatamente 1 a cada 15 s. O intervalo só reduz o risco de o comando repetido à mão estourar a cota;
+/// **não garante** ficar abaixo dela: a 5ª prova no limite da janela cai ou não conforme a latência, e a cota
+/// também é gasta pelo reenvio ao conectar e pela emissão ao subir. Vale só para o `/freshness` digitado: o
+/// timer e a reemissão depois de um `/revoke` não passam por aqui.
 pub const MANUAL_GAP_SECS: u64 = 15;
 
 /// O que fazer num evento de emissão (o relógio do timer ou o `/freshness`).
@@ -143,8 +145,14 @@ impl Emitter {
         line
     }
 
-    /// O `/revoke` de ponta a ponta: grava e envia o `revocation` e reemite a prova (P41 i). Erro do `Chat` ao
-    /// gravar ou enviar vira `Err` (o chamador diz "não revoguei"); o `Ok` é a linha da reemissão.
+    /// O `/revoke` de ponta a ponta: grava e envia o `revocation` e reemite a prova **só se o tombstone era
+    /// novo** (P41 i). `Chat::broadcast_revocation` devolve `Ok` também para um tombstone já gravado (reenvio
+    /// explícito), e reemitir nesse caso mandaria uma prova nova com o MESMO resumo, gastando uma das 4 vagas
+    /// por 60 s de cada contato; vários `/revoke` seguidos estourariam a cota e o último resumo se perderia.
+    /// "Era novo" = os tombstones da própria identidade (`own_revocations`, uma linha por tripla de chaves)
+    /// cresceram. Se a contagem não puder ser lida antes ou depois, reemite (o erro, se houver, aparece na
+    /// linha da emissão). Erro do `Chat` ao gravar ou enviar vira `Err` (o chamador diz "não revoguei"); o
+    /// `Ok` é a linha da reemissão, ou a de "já estava gravado".
     pub fn revoke_and_reemit(
         &mut self,
         chat: &mut Chat,
@@ -152,8 +160,14 @@ impl Emitter {
         revocation: &DeviceRevocation,
         now: u64,
     ) -> Result<String, String> {
+        let before = own_tombstone_count(chat);
         chat.broadcast_revocation(revocation)
             .map_err(|e| e.to_string())?;
+        if let (Some(before), Some(after)) = (before, own_tombstone_count(chat))
+            && after <= before
+        {
+            return Ok(ALREADY_RECORDED.to_string());
+        }
         Ok(self.reemit_after_revoke(chat, identity, now))
     }
 
@@ -173,9 +187,11 @@ impl Emitter {
         if emitted {
             return line;
         }
+        // Uma frase só: a linha da falha já vem entre parênteses, e `(...) (...)` seria duplo.
+        let reason = line.strip_prefix('(').unwrap_or(&line);
         format!(
-            "(a revogação está gravada, mas a prova de frescor NÃO foi renovada: o resumo dela pode estar sem este \
-             tombstone até a próxima emissão.) {line}"
+            "(a revogação está gravada, mas a prova de frescor NÃO foi renovada, e o resumo dela pode estar sem este \
+             tombstone até a próxima emissão; {reason}"
         )
     }
 
@@ -203,7 +219,7 @@ impl Emitter {
                         (line, true)
                     }
                     // `last_issued` não anda: não houve emissão.
-                    Ok(None) => (not_kept_reply(chat, identity), false),
+                    Ok(None) => (not_kept_reply(chat, identity, self.last_issued), false),
                     Err(e) => (format!("(não emiti a prova de frescor: {e})"), false),
                 }
             }
@@ -218,6 +234,15 @@ impl Emitter {
     }
 }
 
+/// A linha de um `/revoke` cujo tombstone já estava gravado: a prova não é reemitida (o resumo não mudou).
+const ALREADY_RECORDED: &str = "(o tombstone já estava gravado e foi reenviado; a prova de frescor não foi reemitida, \
+                                porque o resumo dela não mudou)";
+
+/// Quantos tombstones da PRÓPRIA identidade o store tem; `None` se a leitura falhar (quem chama reemite).
+fn own_tombstone_count(chat: &Chat) -> Option<usize> {
+    chat.own_revocations().ok().map(|found| found.len())
+}
+
 /// Quantos segundos faltam para um `/freshness` digitado ser aceito, ou `None` se já pode (P41 k). Só olha a
 /// última emissão digitada. Relógio ATRÁS dela (voltou) também é `None`: recusar até ele alcançar poderia
 /// bloquear o comando por horas.
@@ -228,12 +253,13 @@ fn manual_wait(last_manual: Option<u64>, now: u64) -> Option<u64> {
         .filter(|left| *left > 0)
 }
 
-/// O texto da recusa do `/freshness` digitado: o tempo restante e por que o intervalo existe.
+/// O texto da recusa do `/freshness` digitado: o tempo restante e por que o intervalo existe (melhor esforço,
+/// sem prometer ficar abaixo da cota do contato).
 fn manual_refused_reply(remaining: u64) -> String {
     format!(
         "(/freshness recusado: a última emissão digitada foi há {} s; espere mais {remaining} s (no máximo 1 a cada \
          {MANUAL_GAP_SECS} s). Nada foi emitido nem enviado. Cada contato aceita só 4 provas por minuto e descarta \
-         as seguintes)",
+         as seguintes; o intervalo só reduz o risco de passar disso, não o elimina)",
         MANUAL_GAP_SECS.saturating_sub(remaining),
     )
 }
@@ -259,16 +285,23 @@ fn clock_behind_reply(behind_secs: u64) -> String {
 
 /// O texto de quando o store já guarda uma prova igual ou melhor: não emitiu, e (se der para ler) qual
 /// `issued_at` está guardado. O relógio atrás do guardado é a causa provável depois de um reinício. O texto diz
-/// que o kin tenta de novo sozinho (o tique do timer) e que `/freshness` força na hora.
-fn not_kept_reply(chat: &Chat, identity: &LocalIdentity) -> String {
+/// que o kin tenta de novo sozinho **conforme o estado**: a cada 10 min só se nada foi emitido nesta execução
+/// (`last_issued == None`, [`due`] sempre verdadeiro); com um `last_issued`, só 24 h depois dele. E que
+/// `/freshness` força na hora.
+fn not_kept_reply(chat: &Chat, identity: &LocalIdentity, last_issued: Option<u64>) -> String {
     let kept = match chat.freshness_of(&identity.id()) {
         Ok(Some(report)) => format!(" (issued_at {})", report.issued_at),
         _ => String::new(),
     };
+    let retry = if last_issued.is_none() {
+        "O kin tenta de novo sozinho a cada 10 min"
+    } else {
+        "O kin só tenta de novo sozinho 24 h depois da última prova que emiti, pelo relógio do sistema"
+    };
     format!(
         "(não emiti a prova de frescor: o store já guarda uma prova igual ou melhor{kept}; nada foi gravado nem \
-         enviado. O kin tenta de novo sozinho a cada 10 min; se o relógio do sistema está atrás da última prova, \
-         acerte-o, e /freshness tenta na hora)"
+         enviado. {retry}; se o relógio do sistema está atrás da última prova, acerte-o, e /freshness tenta na \
+         hora)"
     )
 }
 
