@@ -39,6 +39,20 @@ pub(crate) struct Provider {
     crypto: RustCrypto,
     storage: SqliteStorageProvider<JsonCodec, Rc<Connection>>,
     conn: Rc<Connection>,
+    /// Só para teste: costura chamada pelo `store_freshness` em pontos fixos (ver [`Seam`]), para um teste
+    /// agir "como outro processo" entre dois passos, sem depender de tempo.
+    #[cfg(test)]
+    seam: std::cell::RefCell<Option<Box<dyn Fn(Seam)>>>,
+}
+
+/// Pontos do `store_freshness` onde a costura de teste é chamada.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seam {
+    /// Depois da leitura sem lock (caminho rápido) e antes de pedir o lock de escrita.
+    AfterFastRead,
+    /// Depois da releitura sob o lock e antes do `INSERT`.
+    AfterReread,
 }
 
 impl Provider {
@@ -71,7 +85,22 @@ impl Provider {
             crypto: RustCrypto::default(),
             storage: SqliteStorageProvider::new(conn.clone()),
             conn,
+            #[cfg(test)]
+            seam: std::cell::RefCell::new(None),
         })
+    }
+
+    /// Só para teste: instala a costura (ver [`Seam`]).
+    #[cfg(test)]
+    fn set_seam(&self, hook: impl Fn(Seam) + 'static) {
+        *self.seam.borrow_mut() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn at_seam(&self, point: Seam) {
+        if let Some(hook) = self.seam.borrow().as_ref() {
+            hook(point);
+        }
     }
 
     pub(crate) fn meta(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
@@ -190,6 +219,8 @@ impl Provider {
         {
             return Ok(false);
         }
+        #[cfg(test)]
+        self.at_seam(Seam::AfterReread);
         tx.execute(
             "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)
              ON CONFLICT (identity) DO UPDATE SET proof = excluded.proof",
@@ -999,18 +1030,20 @@ mod tests {
         assert_eq!(freshness_rows(&a), 1);
     }
 
-    /// A trava de escrita é pega **antes** da leitura. O outro processo é simulado por uma conexão que já
-    /// segura o lock de escrita (`BEGIN IMMEDIATE`) no mesmo arquivo; o `busy_timeout` do B é zerado para o
-    /// resultado não depender de tempo. Mesmo uma prova que **não** substituiria nada (rank menor, que sem a
-    /// transação só leria e devolveria `Ok(false)`) tem de falhar fechado com "database is locked": se
-    /// devolver `Ok(false)`, a decisão foi tomada lendo sem o lock, que é a janela da corrida. Depois que o
-    /// outro solta o lock, o B grava normalmente (o `SQLITE_BUSY` não deixou estado para trás).
+    /// Caminho rápido x caminho com lock. O outro processo é simulado por uma conexão que já segura o lock de
+    /// escrita (`BEGIN IMMEDIATE`) no mesmo arquivo; o `busy_timeout` do B é zerado, então "sem esperar" e
+    /// "falha fechada" não dependem de tempo:
+    /// - prova **pior ou igual** à guardada: `Ok(false)` sem erro (o rank só cresce, então ler sem lock que ela
+    ///   não melhora continua verdadeiro; repetir uma prova não deve tomar o lock de escrita);
+    /// - prova **melhor**, identidade **sem linha** e linha **ilegível** (as que precisariam gravar): falha
+    ///   fechada com "database is locked", nunca `Ok(false)`; depois que o outro solta o lock, a melhor grava
+    ///   (o `SQLITE_BUSY` não deixou estado para trás).
     ///
-    /// Isto prova a **ordem** (lock, depois leitura); **não** prova um entrelaçamento real de dois processos
-    /// nem que, com o lock já nas mãos, a leitura do B enxerga o que o A acabou de gravar (garantia do SQLite
-    /// em WAL, não exercitada aqui).
+    /// Não prova um entrelaçamento real de dois processos nem que, com o lock nas mãos, a leitura do B enxerga o
+    /// que o A acabou de gravar (garantia do SQLite em WAL, não exercitada aqui; o teste da costura
+    /// `AfterFastRead` cobre a releitura).
     #[test]
-    fn a_writer_that_cannot_get_the_lock_fails_closed_even_for_a_worse_proof() {
+    fn a_proof_that_is_not_better_needs_no_lock_but_one_that_must_write_fails_closed_without_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mls.sqlite");
         let (a, b) = (
@@ -1027,21 +1060,125 @@ mod tests {
         );
         let now = NOW + 20;
         assert!(a.store_freshness(&kept, now).unwrap());
+        // Outra identidade, sem linha; e uma terceira, com linha ilegível.
+        let empty = proof(&authority_of(&StandaloneIdentity::generate()), NOW, 3600);
+        let broken_owner = StandaloneIdentity::generate();
+        let broken = proof(&authority_of(&broken_owner), NOW, 3600);
+        a.conn
+            .execute(
+                "INSERT INTO kin_freshness (identity, proof) VALUES (?1, x'00')",
+                [broken_owner.id().to_base58()],
+            )
+            .unwrap();
 
         a.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-        for (name, attempt) in [("worse", &worse), ("better", &better)] {
-            let err = b.store_freshness(attempt, now).unwrap_err();
-            assert!(
-                matches!(&err, Error::Storage(msg) if msg.contains("locked")),
-                "{name}: {err:?}"
-            );
+        let mut problems = Vec::new();
+        for (name, attempt) in [("worse", &worse), ("equal", &kept)] {
+            let got = b.store_freshness(attempt, now);
+            if !matches!(got, Ok(false)) {
+                problems.push(format!("{name}: esperava Ok(false), veio {got:?}"));
+            }
         }
+        for (name, attempt) in [
+            ("better", &better),
+            ("no row", &empty),
+            ("unreadable", &broken),
+        ] {
+            let got = b.store_freshness(attempt, now);
+            if !matches!(&got, Err(Error::Storage(msg)) if msg.contains("locked")) {
+                problems.push(format!("{name}: esperava Storage(locked), veio {got:?}"));
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
         assert_eq!(a.freshness(&master.id()).unwrap(), Some(kept));
         a.conn.execute_batch("ROLLBACK").unwrap();
 
         assert!(b.store_freshness(&better, now).unwrap());
         assert!(!b.store_freshness(&worse, now).unwrap());
         assert_eq!(a.freshness(&master.id()).unwrap(), Some(better));
+    }
+
+    /// Leitura e escrita ficam na **mesma** transação: entre a releitura sob o lock e o `INSERT`, uma 3ª
+    /// conexão (outro processo) tenta pegar o lock de escrita e tem de receber "locked". Se o código fizesse
+    /// `BEGIN IMMEDIATE`, ler, `COMMIT` e só depois gravar em autocommit, o lock já estaria solto nesse ponto
+    /// e a 3ª conexão o pegaria. Usa a costura `AfterReread` (só em teste). Confere a premissa: a costura foi
+    /// chamada neste ponto exatamente uma vez (a `AfterFastRead`, quando existe, também é registrada e fica
+    /// de fora desta asserção).
+    #[test]
+    fn the_reread_and_the_insert_share_one_write_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mls.sqlite");
+        let (a, c) = (
+            Provider::open(Some(&path), None).unwrap(),
+            Provider::open(Some(&path), None).unwrap(),
+        );
+        c.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        type Log = Rc<std::cell::RefCell<Vec<(Seam, Result<(), String>)>>>;
+        let seen: Log = Rc::default();
+        let log = seen.clone();
+        a.set_seam(move |point| {
+            let outcome = c
+                .conn
+                .execute_batch("BEGIN IMMEDIATE")
+                .map_err(|e| e.to_string());
+            if outcome.is_ok() {
+                c.conn.execute_batch("ROLLBACK").unwrap();
+            }
+            log.borrow_mut().push((point, outcome));
+        });
+        let master = StandaloneIdentity::generate();
+        let valid = proof(&authority_created_at(&master, 1_000), NOW, 3600);
+
+        assert!(a.store_freshness(&valid, NOW).unwrap());
+
+        let seen = seen.borrow();
+        let rereads: Vec<_> = seen
+            .iter()
+            .filter(|(point, _)| *point == Seam::AfterReread)
+            .collect();
+        assert_eq!(rereads.len(), 1, "{seen:?}");
+        let outcome = &rereads[0].1;
+        assert!(
+            matches!(outcome, Err(msg) if msg.contains("locked")),
+            "{outcome:?}"
+        );
+    }
+
+    /// O caminho rápido lê **sem** lock, então outro processo pode gravar uma prova melhor entre essa leitura
+    /// e o lock. A costura `AfterFastRead` faz isso: uma 2ª conexão grava a melhor depois da leitura rápida
+    /// do A, que viu "sem linha". A tem de **reler sob o lock**, ver a melhor e devolver `Ok(false)` sem a
+    /// sobrescrever. Sem a releitura (decidir só pela leitura rápida) o A gravaria a pior por cima. Confere a
+    /// premissa: a costura foi chamada.
+    #[test]
+    fn a_better_proof_written_after_the_unlocked_read_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mls.sqlite");
+        let (a, other) = (
+            Provider::open(Some(&path), None).unwrap(),
+            Provider::open(Some(&path), None).unwrap(),
+        );
+        let master = StandaloneIdentity::generate();
+        let authority = authority_created_at(&master, 1_000);
+        let (mid, high) = (
+            proof(&authority, NOW + 10, 3600),
+            proof(&authority, NOW + 20, 3600),
+        );
+        let now = NOW + 20;
+        let calls: Rc<std::cell::RefCell<Vec<Seam>>> = Rc::default();
+        let log = calls.clone();
+        let racing = high.clone();
+        a.set_seam(move |point| {
+            log.borrow_mut().push(point);
+            if point == Seam::AfterFastRead {
+                assert!(other.store_freshness(&racing, now).unwrap());
+            }
+        });
+
+        let result = a.store_freshness(&mid, now);
+
+        assert!(calls.borrow().contains(&Seam::AfterFastRead), "{calls:?}");
+        assert!(matches!(result, Ok(false)), "{result:?}");
+        assert_eq!(a.freshness(&master.id()).unwrap(), Some(high));
     }
 
     /// P41 (c): uma linha que não decodifica (lixo, vazia, truncada, `KFR` de versão futura que este binário
@@ -1062,6 +1199,8 @@ mod tests {
             ("truncated", encoded[..encoded.len() - 1].to_vec()),
             ("future version", future_version),
         ];
+        // As falhas de todos os casos acumulam e há UM assert no fim: o log mostra quais casos caíram.
+        let mut problems: Vec<String> = Vec::new();
         for (name, bytes) in cases {
             let provider = Provider::open(None, None).unwrap();
             let other = StandaloneIdentity::generate();
@@ -1075,42 +1214,44 @@ mod tests {
                 )
                 .unwrap();
             let read = provider.freshness(&master.id());
-            assert!(
-                matches!(
-                    read,
-                    Err(Error::Identity(kin_identity::Error::InvalidFreshness))
-                ),
-                "{name}: {read:?}"
-            );
+            if !matches!(
+                read,
+                Err(Error::Identity(kin_identity::Error::InvalidFreshness))
+            ) {
+                problems.push(format!("{name}: leitura pública antes de gravar: {read:?}"));
+            }
 
-            assert!(provider.store_freshness(&valid, NOW).unwrap(), "{name}");
-
-            assert_eq!(
-                provider.freshness(&master.id()).unwrap(),
-                Some(valid.clone()),
-                "{name}"
-            );
-            assert_eq!(freshness_rows(&provider), 2, "{name}");
-            assert_eq!(
-                provider.freshness(&other.id()).unwrap(),
-                Some(other_proof),
-                "{name}"
-            );
+            let stored = provider.store_freshness(&valid, NOW);
+            if !matches!(stored, Ok(true)) {
+                problems.push(format!("{name}: store_freshness: {stored:?}"));
+            }
+            if provider.freshness(&master.id()).ok().flatten().as_ref() != Some(&valid) {
+                problems.push(format!("{name}: a linha não virou a prova nova"));
+            }
+            if freshness_rows(&provider) != 2 {
+                problems.push(format!("{name}: número de linhas != 2"));
+            }
+            if provider.freshness(&other.id()).ok().flatten().as_ref() != Some(&other_proof) {
+                problems.push(format!("{name}: a linha de outra identidade mudou"));
+            }
             // Com a linha boa de volta, o rank volta a valer: uma prova pior não a desloca.
-            assert!(
-                !provider
-                    .store_freshness(&proof(&authority, NOW - 10, 3600), NOW)
-                    .unwrap(),
-                "{name}"
-            );
+            let worse = provider.store_freshness(&proof(&authority, NOW - 10, 3600), NOW);
+            if !matches!(worse, Ok(false)) {
+                problems.push(format!("{name}: prova pior depois da troca: {worse:?}"));
+            }
         }
+        assert!(problems.is_empty(), "{problems:#?}");
     }
 
     /// P41 (c), o outro lado: "ilegível substitui" vale só para erro de **decodificação**. Erro ao **ler** o
     /// banco continua erro e não grava (senão volta o fail-open: gravar por cima de uma linha que não se
-    /// conseguiu olhar). Confere a causa: tabela ausente ("no such table") e uma linha com `TEXT` no lugar do
-    /// blob (erro de tipo do rusqlite ao extrair a coluna, não de `Freshness::from_bytes`), caso em que o
-    /// `INSERT ... ON CONFLICT` teria funcionado, então só a classificação do erro de leitura o segura.
+    /// conseguiu olhar). Confere a causa do erro, mas **só o caso 2 prova a fronteira**:
+    /// 1. tabela ausente ("no such table"): só mostra que tabela ausente é erro. O `INSERT` também falharia,
+    ///    então este caso NÃO distingue "erro de leitura vira erro" de "erro de leitura vira substitui";
+    /// 2. linha com `TEXT` no lugar do blob (erro de tipo do rusqlite ao extrair a coluna, não de
+    ///    `Freshness::from_bytes`): o `INSERT ... ON CONFLICT` teria funcionado, então só a classificação do
+    ///    erro de leitura o segura. (Se `TEXT` deve contar como "ilegível" é decisão do dono; aqui fica fixado
+    ///    o comportamento conservador.)
     #[test]
     fn a_read_error_is_not_a_decode_error_and_replaces_nothing() {
         let master = StandaloneIdentity::generate();
