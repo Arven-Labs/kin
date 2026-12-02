@@ -223,7 +223,8 @@ impl Provider {
     /// ao vencer.
     ///
     /// **Dois caminhos** (P41 b). *Rápido, sem lock:* lê o rank guardado sem transação e, se a guardada é
-    /// legível e igual ou melhor, devolve `Ok(KeptBetter)` direto. É seguro porque, por esta função, o rank guardado
+    /// legível e igual ou melhor, devolve `Ok(KeptEqual)` (igual) ou `Ok(KeptBetter)` (estritamente melhor) direto.
+    /// É seguro porque, por esta função, o rank guardado
     /// só cresce: "pior ou igual" visto sem lock continua verdadeiro, e repetir uma prova (reenvio ao
     /// conectar, replay de um contato) não toma o lock de escrita. *Com lock, só para gravar* (rank melhor,
     /// sem linha, ou linha ilegível): `BEGIN IMMEDIATE`, **relê** dentro da transação, decide de novo e grava
@@ -239,7 +240,11 @@ impl Provider {
     ///
     /// **Custo:** o caminho de gravação pode esperar até 5 s pelo lock de outro processo (o `busy_timeout`
     /// padrão do rusqlite 0.37, `inner_connection.rs`; o `open_db` não o muda) e depois vira `Error::Storage`
-    /// (`SQLITE_BUSY`): falha fechada, nunca um `Ok(KeptBetter)` por não ter conseguido gravar.
+    /// (`SQLITE_BUSY`): falha fechada, nunca um `Ok(KeptEqual)` nem `Ok(KeptBetter)` por não ter conseguido gravar.
+    ///
+    /// **Limite de `KeptEqual`:** compara só o rank `(created_at, issued_at)`, não os bytes: duas provas de mesmo
+    /// rank com resumos de tombstones diferentes ficam como a 1ª guardada, em silêncio. Um primário correto não
+    /// as emite (a 4d faz o `issued_at` estritamente crescente).
     pub(crate) fn store_freshness(
         &self,
         proof: &Freshness,
@@ -1251,10 +1256,11 @@ mod tests {
     /// Caminho rápido x caminho com lock. O outro processo é simulado por uma conexão que já segura o lock de
     /// escrita (`BEGIN IMMEDIATE`) no mesmo arquivo; o `busy_timeout` do B é zerado, então "sem esperar" e
     /// "falha fechada" não dependem de tempo:
-    /// - prova **pior ou igual** à guardada: `Ok(KeptBetter)` sem erro (o rank só cresce, então ler sem lock que ela
-    ///   não melhora continua verdadeiro; repetir uma prova não deve tomar o lock de escrita);
+    /// - prova **pior** (`Ok(KeptBetter)`) ou **igual** (`Ok(KeptEqual)`) à guardada: sem erro (o rank só cresce,
+    ///   então ler sem lock que ela não melhora continua verdadeiro; repetir uma prova não deve tomar o lock de
+    ///   escrita);
     /// - prova **melhor**, identidade **sem linha** e linha **ilegível** (as que precisariam gravar): falha
-    ///   fechada com "database is locked", nunca `Ok(KeptBetter)`; depois que o outro solta o lock, a melhor grava
+    ///   fechada com "database is locked", nunca `Ok(KeptBetter)` nem `Ok(KeptEqual)`; depois que o outro solta o lock, a melhor grava
     ///   (o `SQLITE_BUSY` não deixou estado para trás).
     ///
     /// Não prova um entrelaçamento real de dois processos nem que, com o lock nas mãos, a leitura do B enxerga o

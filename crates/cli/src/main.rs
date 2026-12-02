@@ -156,12 +156,14 @@ fn not_admitted_notice(peer: &str) -> String {
 /// P41 (a): uma prova de frescor de `identity` recebida de `peer` foi ignorada por ter rank menor que a
 /// guardada. Só o fato e a causa possível; **sem conselho**: como corrigir (por exemplo, uma rotação de
 /// autoridade feita com o relógio atrasado) não foi verificado no código (`cold.rs` não trata o relógio).
-/// O aviso não é estado: sai uma vez por conexão enquanto o peer mandar uma prova de rank menor, e some quando
-/// ele manda uma de rank maior.
+/// O aviso é um **evento**, não estado: sai uma vez por conexão e por peer (a marca só some ao desconectar,
+/// mesmo que o peer mande depois uma prova de rank maior), e nada no app o faz parar. Limites conhecidos: um
+/// contato que reenvia uma prova antiga e ainda válida (ele a recebeu legitimamente) também o dispara, com
+/// "recebida de" o peer que só a reenviou; e a marca é por peer, não por identidade.
 fn freshness_not_kept_notice(peer: &str, identity: &str) -> String {
     format!(
         "(prova de frescor de {identity} recebida de {peer} ignorada: já guardo uma prova mais nova dessa \
-         identidade, de autoridade mais nova ou emitida depois)"
+         identidade, de rank maior: autoridade com `created_at` maior, ou emitida depois)"
     )
 }
 

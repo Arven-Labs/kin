@@ -93,8 +93,12 @@ pub enum ChatEvent {
         peer: PeerId,
     },
     /// P41 (a): `peer` mandou uma prova de frescor de `identity` e eu **a ignorei** porque já guardo uma de rank
-    /// **estritamente melhor** (autoridade mais nova, ou emitida depois). Não é a mesma prova de novo (o
-    /// reenvio normal do primário não avisa nada). Uma vez por conexão e por peer, com teto; só local.
+    /// **estritamente melhor** (rank `(created_at da autoridade, issued_at)` maior: autoridade com `created_at`
+    /// maior, ou emitida depois). Não é a mesma prova de novo (o reenvio normal do primário não avisa nada).
+    /// Uma vez por conexão e por peer (a marca é por peer, não por identidade, e só some ao desconectar), com
+    /// teto; só local. **Limites:** um contato que reenvia uma prova antiga e ainda válida também o dispara
+    /// (até ~4 por minuto por peer, a cota de `FRESHNESS_PER_WINDOW`); com a admissão aberta, 64 peers com
+    /// prova antiga válida enchem o teto. Nada no app faz o aviso parar.
     FreshnessNotKept {
         peer: PeerId,
         identity: IdentityId,
