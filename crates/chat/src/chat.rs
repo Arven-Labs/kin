@@ -3934,7 +3934,7 @@ impl Chat {
         }
         if matches!(
             self.device.store_freshness(proof, now_secs())?,
-            kin_crypto::StoreOutcome::KeptBetter
+            kin_crypto::StoreOutcome::Written
         ) {
             return Ok(FreshnessBroadcast::NotKept);
         }
