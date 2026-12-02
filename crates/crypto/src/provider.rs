@@ -35,6 +35,7 @@ impl Codec for JsonCodec {
 
 /// O que `store_freshness` fez com a prova que recebeu (P41 a/s). Só descreve o resultado; quem decide o que
 /// fazer com ele (avisar o usuário, repassar) é o chamador.
+#[must_use = "o resultado diz se a prova foi gravada, ignorada por rank ou gravada por cima de uma linha ilegível"]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreOutcome {
     /// A prova passou a ser a guardada: não havia linha, ou a linha legível era de rank menor.
@@ -216,8 +217,9 @@ impl Provider {
     /// passar de `now` mais a folga de 5 minutos: sem isso um valor enorme prenderia o frescor da identidade
     /// àquela autoridade (auditoria da 4c, I1). Devolve [`StoreOutcome::Written`] se a prova passou a ser a guardada,
     /// [`StoreOutcome::WrittenOverUnreadable`] se passou a ser a guardada **por cima de uma linha ilegível** e
-    /// [`StoreOutcome::KeptBetter`] se já havia uma igual ou melhor (idempotente; o chamador, e não esta função,
-    /// decide o que fazer com o sinal). Prova vencida é recusada ao gravar, mas a já gravada **não** é apagada
+    /// [`StoreOutcome::KeptEqual`] se já havia, legível, uma de rank **igual** (a mesma prova de novo: idempotente)
+    /// ou [`StoreOutcome::KeptBetter`] se já havia uma de rank **estritamente melhor** (o chamador, e não esta
+    /// função, decide o que fazer com o sinal). Prova vencida é recusada ao gravar, mas a já gravada **não** é apagada
     /// ao vencer.
     ///
     /// **Dois caminhos** (P41 b). *Rápido, sem lock:* lê o rank guardado sem transação e, se a guardada é
@@ -253,8 +255,8 @@ impl Provider {
         let identity = proof.identity();
         let rank = (proof.issuer.created_at, proof.issued_at);
         // Caminho rápido, sem lock: a guardada, se legível, é igual ou melhor.
-        if kept_against(&self.conn, identity, rank)? == Kept::AtLeastAsGood {
-            return Ok(StoreOutcome::KeptBetter);
+        if let Some(outcome) = kept_outcome(kept_against(&self.conn, identity, rank)?) {
+            return Ok(outcome);
         }
         #[cfg(test)]
         self.at_seam(Seam::UnlockedRead);
@@ -271,8 +273,8 @@ impl Provider {
         // A classificação do resultado vem **desta** leitura, sob o lock, e não da rápida: outra conexão pode ter
         // mudado a linha entre as duas.
         let kept = kept_against(&tx, identity, rank)?;
-        if kept == Kept::AtLeastAsGood {
-            return Ok(StoreOutcome::KeptBetter);
+        if let Some(outcome) = kept_outcome(kept) {
+            return Ok(outcome);
         }
         #[cfg(test)]
         self.at_seam(Seam::LockedReread);
@@ -474,12 +476,23 @@ fn freshness_blob(conn: &Connection, identity: &IdentityId) -> Result<Option<Vec
 /// O que há guardado para uma identidade, visto contra o rank de uma prova nova.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kept {
-    /// Há uma prova **legível** de rank igual ou melhor: não se grava.
-    AtLeastAsGood,
-    /// Sem linha, ou linha legível de rank menor: grava.
+    /// Há uma prova **legível** de rank **igual**: não se grava.
+    Same,
+    /// Há uma prova **legível** de rank **estritamente melhor** que a recebida: não se grava.
+    Better,
+    /// Sem linha, ou linha legível de rank menor que o da recebida: grava.
     NotEnough,
     /// Há uma linha que **não decodifica**: grava, sem comparar rank (não há o que comparar).
     Unreadable,
+}
+
+/// O resultado de quem **não grava** (`Same` e `Better`); `None` para quem grava.
+fn kept_outcome(kept: Kept) -> Option<StoreOutcome> {
+    match kept {
+        Kept::Same => Some(StoreOutcome::KeptEqual),
+        Kept::Better => Some(StoreOutcome::KeptBetter),
+        Kept::NotEnough | Kept::Unreadable => None,
+    }
 }
 
 /// Classifica o que está guardado para `identity` contra `rank` (ver [`Kept`]). Só a **decodificação** que
@@ -489,8 +502,11 @@ fn kept_against(conn: &Connection, identity: &IdentityId, rank: (u64, u64)) -> R
         None => Kept::NotEnough,
         Some(bytes) => match Freshness::from_bytes(&bytes) {
             Err(_) => Kept::Unreadable,
-            Ok(kept) if rank <= (kept.issuer.created_at, kept.issued_at) => Kept::AtLeastAsGood,
-            Ok(_) => Kept::NotEnough,
+            Ok(kept) => match rank.cmp(&(kept.issuer.created_at, kept.issued_at)) {
+                std::cmp::Ordering::Equal => Kept::Same,
+                std::cmp::Ordering::Less => Kept::Better,
+                std::cmp::Ordering::Greater => Kept::NotEnough,
+            },
         },
     })
 }

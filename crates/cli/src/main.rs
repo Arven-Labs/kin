@@ -154,17 +154,24 @@ fn not_admitted_notice(peer: &str) -> String {
 }
 
 /// P41 (a): uma prova de frescor de `identity` recebida de `peer` foi ignorada por ter rank menor que a
-/// guardada. **Esqueleto:** o texto vem no commit seguinte.
+/// guardada. Só o fato e a causa possível; **sem conselho**: como corrigir (por exemplo, uma rotação de
+/// autoridade feita com o relógio atrasado) não foi verificado no código (`cold.rs` não trata o relógio).
+/// O aviso não é estado: sai uma vez por conexão enquanto o peer mandar uma prova de rank menor, e some quando
+/// ele manda uma de rank maior.
 fn freshness_not_kept_notice(peer: &str, identity: &str) -> String {
-    let _ = (peer, identity);
-    String::new()
+    format!(
+        "(prova de frescor de {identity} recebida de {peer} ignorada: já guardo uma prova mais nova dessa \
+         identidade, de autoridade mais nova ou emitida depois)"
+    )
 }
 
-/// P41 (s): a prova de `identity` recebida de `peer` foi gravada por cima de uma linha ilegível do banco.
-/// **Esqueleto:** o texto vem no commit seguinte.
+/// P41 (s): a prova de `identity` recebida de `peer` foi gravada por cima de uma linha ilegível do banco
+/// (corrompida, ou de um formato que este binário não lê). Diz o limite: não deu para ler o que havia.
 fn freshness_row_replaced_notice(peer: &str, identity: &str) -> String {
-    let _ = (peer, identity);
-    String::new()
+    format!(
+        "(prova de frescor de {identity} recebida de {peer} gravada por cima de uma linha ilegível do banco; \
+         não dá para saber se a anterior era mais nova)"
+    )
 }
 
 /// Em que modo de admissão o kin subiu (auditoria do PR 3b, baixo 1): o portão fechado recusa estranhos

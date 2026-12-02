@@ -201,8 +201,8 @@ impl CryptoDevice {
 
     /// Grava a prova de frescor de uma identidade recebida (P30, 4c; ADR 0048). `now` (segundos Unix) vem
     /// do chamador. Devolve [`StoreOutcome`]: `Written` (passou a ser a guardada), `WrittenOverUnreadable` (idem,
-    /// por cima de uma linha ilegível, sem comparar rank) ou `KeptBetter` (já havia uma igual ou melhor);
-    /// ver `Provider::store_freshness`.
+    /// por cima de uma linha ilegível, sem comparar rank), `KeptEqual` (já havia, legível, uma de rank igual) ou
+    /// `KeptBetter` (já havia uma de rank estritamente melhor); ver `Provider::store_freshness`.
     pub fn store_freshness(&self, proof: &Freshness, now: u64) -> Result<StoreOutcome, Error> {
         self.0.provider.store_freshness(proof, now)
     }

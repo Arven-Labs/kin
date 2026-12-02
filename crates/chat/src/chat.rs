@@ -493,7 +493,6 @@ const REPLAY_MAX_AGE: Duration = Duration::from_secs(120);
 const MAX_NOT_ADMITTED_NOTIFIED: usize = 64;
 /// Quantos peers podem estar avisados de uma prova de frescor ignorada ao mesmo tempo (P41 a). Acima disso,
 /// ignora sem aviso: o teto só limita a visibilidade, nunca a gravação.
-#[allow(dead_code)] // esqueleto: quem o usa é o commit seguinte
 const MAX_FRESHNESS_IGNORED_NOTIFIED: usize = 64;
 
 /// Quantos pedidos de entrada (P18 d) podem esperar `approve`/`deny` ao mesmo tempo. Acima disso o peer cai
@@ -705,7 +704,6 @@ pub struct Chat {
     not_admitted_notified: HashSet<PeerId>,
     /// Peers de quem já avisei nesta conexão que ignorei uma prova de frescor de rank menor (P41 a): um
     /// `FreshnessNotKept` por conexão, com teto. Em memória; some com a conexão.
-    #[allow(dead_code)] // esqueleto: quem o usa é o commit seguinte
     freshness_ignored_notified: HashSet<PeerId>,
     /// P18 (d): com a aprovação ligada, o token vivo não basta: o convidante confirma cada entrada.
     require_approval: bool,
@@ -2059,6 +2057,7 @@ impl Chat {
                 self.replay.remove(&peer);
                 self.late_ack.retain(|(p, _)| *p != peer);
                 self.not_admitted_notified.remove(&peer);
+                self.freshness_ignored_notified.remove(&peer);
                 self.forget_approval(&peer);
                 self.retry.remove(&peer);
                 // O token apresentado vale por conexão: o `Hello` seguinte o apresenta de novo.
@@ -3580,8 +3579,10 @@ impl Chat {
     /// Uma prova de frescor chegou de `peer` (P30, 4c; ADR 0048). Ordem, como no tombstone: cota do peer
     /// (conta toda tentativa, também a recusada: a verificação custa CPU), admissão pela identidade da
     /// **cadeia assinada** (a minha ou uma que aceitei) e só então a gravação, que confere assinatura,
-    /// cadeia e validade. Só grava: **não repassa** (decisão do dono; a emissão é da 4d) e não avisa a
-    /// aplicação (4e).
+    /// cadeia e validade. Só grava: **não repassa** (decisão do dono; a emissão é da 4d). Avisa a aplicação do
+    /// que o store fez só nos dois casos de [`Self::note_freshness_outcome`] (P41 a e s). Prova de identidade
+    /// que eu não aceito é recusada **em silêncio** (`Ok`, P41 h): a cota já foi gasta, nada é gravado e nada
+    /// vai à tela nem ao peer.
     fn on_freshness(&mut self, peer: PeerId, proof: &Freshness) -> Result<(), Error> {
         let now = Instant::now();
         let window = self.revocation_window;
@@ -3594,22 +3595,42 @@ impl Chat {
         }
         seen.1 += 1;
         if !self.is_trusted(proof.identity()) {
-            return Err(Error::UnauthorizedFreshness);
+            return Ok(());
         }
-        self.device.store_freshness(proof, now_secs())?;
+        let outcome = self.device.store_freshness(proof, now_secs())?;
+        self.note_freshness_outcome(peer, proof.identity(), outcome);
         Ok(())
     }
 
     /// O que a pessoa fica sabendo do resultado do store para a prova de `identity` recebida de `peer` (P41 a e
-    /// s). **Esqueleto:** ainda não faz nada.
-    #[allow(dead_code)] // esqueleto: quem o chama é o commit seguinte
+    /// s). Só dois resultados viram evento: `KeptBetter` (rank estritamente menor ignorado: `FreshnessNotKept`,
+    /// uma vez por conexão e por peer, com teto) e `WrittenOverUnreadable` (`FreshnessRowReplaced`, sem trava: a
+    /// linha passa a ser legível). `Written` e `KeptEqual` (o reenvio normal do primário) não dizem nada.
     fn note_freshness_outcome(
         &mut self,
         peer: PeerId,
         identity: &IdentityId,
         outcome: kin_crypto::StoreOutcome,
     ) {
-        let _ = (peer, identity, outcome);
+        use kin_crypto::StoreOutcome::{KeptBetter, KeptEqual, Written, WrittenOverUnreadable};
+        match outcome {
+            KeptBetter => {
+                if !self.freshness_ignored_notified.contains(&peer)
+                    && self.freshness_ignored_notified.len() < MAX_FRESHNESS_IGNORED_NOTIFIED
+                {
+                    self.freshness_ignored_notified.insert(peer);
+                    self.queue.push_back(ChatEvent::FreshnessNotKept {
+                        peer,
+                        identity: identity.clone(),
+                    });
+                }
+            }
+            WrittenOverUnreadable => self.queue.push_back(ChatEvent::FreshnessRowReplaced {
+                peer,
+                identity: identity.clone(),
+            }),
+            Written | KeptEqual => {}
+        }
     }
 
     /// Derruba toda conversa com um device que o store marca como revogado (P30, 3d-ii-b2; ADR 0029) ou que é
@@ -4005,7 +4026,7 @@ impl Chat {
         }
         if matches!(
             self.device.store_freshness(proof, now_secs())?,
-            kin_crypto::StoreOutcome::KeptBetter
+            kin_crypto::StoreOutcome::KeptBetter | kin_crypto::StoreOutcome::KeptEqual
         ) {
             return Ok(FreshnessBroadcast::NotKept);
         }
