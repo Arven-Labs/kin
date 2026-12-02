@@ -250,7 +250,7 @@ impl Provider {
         let rank = (proof.issuer.created_at, proof.issued_at);
         // Caminho rápido, sem lock: a guardada, se legível, é igual ou melhor.
         if kept_against(&self.conn, identity, rank)? == Kept::AtLeastAsGood {
-            return Ok(StoreOutcome::KeptBetter);
+            return Ok(StoreOutcome::Written);
         }
         #[cfg(test)]
         self.at_seam(Seam::UnlockedRead);
