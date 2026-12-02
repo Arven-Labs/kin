@@ -240,15 +240,16 @@ impl Provider {
         }
         #[cfg(test)]
         self.at_seam(Seam::LockedReread);
-        tx.execute(
-            "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)
+        tx.commit().map_err(Error::storage)?;
+        self.conn
+            .execute(
+                "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)
              ON CONFLICT (identity) DO UPDATE SET proof = excluded.proof",
-            params![identity.to_base58(), proof.to_bytes()],
-        )
-        .map_err(Error::storage)?;
+                params![identity.to_base58(), proof.to_bytes()],
+            )
+            .map_err(Error::storage)?;
         #[cfg(test)]
         self.at_seam(Seam::Inserted);
-        tx.commit().map_err(Error::storage)?;
         Ok(true)
     }
 
