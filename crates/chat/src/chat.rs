@@ -3848,10 +3848,7 @@ impl Chat {
     /// Os tombstones gravados da **minha** identidade (os que o resumo da prova de frescor cobre): a CLI os
     /// lê para montar a prova, sem ver o store inteiro. Uma linha ilegível é erro, nunca pulada.
     pub fn own_revocations(&self) -> Result<Vec<DeviceRevocation>, Error> {
-        Ok(self.device.revocations(
-            Some(std::slice::from_ref(self.device.identity())),
-            usize::MAX,
-        )?)
+        Ok(self.device.revocations(None, usize::MAX)?)
     }
 
     /// Reenvia ao `peer`, ao conectar, a prova que **este device emitiu** (`emitted_freshness`), se
