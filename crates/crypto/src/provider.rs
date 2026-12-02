@@ -946,6 +946,189 @@ mod tests {
         assert!(provider.freshness(&ana.id()).is_err());
     }
 
+    // ---- P41 (b) e (c): dois processos no mesmo arquivo e linha ilegível ----
+
+    /// Dois `Provider` no MESMO arquivo (o que dois processos do `kin` fazem). Só a ordem do rank, em série:
+    /// **não** prova atomicidade (cada leitura já vê o que o outro gravou); prova que o rank vale entre
+    /// conexões diferentes: a pior não sobrescreve a melhor, e a melhor vence a pior, nos dois sentidos.
+    #[test]
+    fn two_providers_on_one_file_keep_the_best_proof_in_both_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mls.sqlite");
+        let (a, b) = (
+            Provider::open(Some(&path), None).unwrap(),
+            Provider::open(Some(&path), None).unwrap(),
+        );
+        let master = StandaloneIdentity::generate();
+        let authority = authority_created_at(&master, 1_000);
+        let (low, mid, high) = (
+            proof(&authority, NOW, 3600),
+            proof(&authority, NOW + 10, 3600),
+            proof(&authority, NOW + 20, 3600),
+        );
+        let now = NOW + 20;
+
+        assert!(a.store_freshness(&mid, now).unwrap());
+        assert!(!b.store_freshness(&low, now).unwrap());
+        assert_eq!(a.freshness(&master.id()).unwrap(), Some(mid.clone()));
+        assert_eq!(b.freshness(&master.id()).unwrap(), Some(mid));
+
+        assert!(b.store_freshness(&high, now).unwrap());
+        assert!(!a.store_freshness(&low, now).unwrap());
+        assert_eq!(a.freshness(&master.id()).unwrap(), Some(high.clone()));
+        assert_eq!(b.freshness(&master.id()).unwrap(), Some(high));
+        assert_eq!(freshness_rows(&a), 1);
+    }
+
+    /// A trava de escrita é pega **antes** da leitura. O outro processo é simulado por uma conexão que já
+    /// segura o lock de escrita (`BEGIN IMMEDIATE`) no mesmo arquivo; o `busy_timeout` do B é zerado para o
+    /// resultado não depender de tempo. Mesmo uma prova que **não** substituiria nada (rank menor, que sem a
+    /// transação só leria e devolveria `Ok(false)`) tem de falhar fechado com "database is locked": se
+    /// devolver `Ok(false)`, a decisão foi tomada lendo sem o lock, que é a janela da corrida. Depois que o
+    /// outro solta o lock, o B grava normalmente (o `SQLITE_BUSY` não deixou estado para trás).
+    ///
+    /// Isto prova a **ordem** (lock, depois leitura); **não** prova um entrelaçamento real de dois processos
+    /// nem que, com o lock já nas mãos, a leitura do B enxerga o que o A acabou de gravar (garantia do SQLite
+    /// em WAL, não exercitada aqui).
+    #[test]
+    fn a_writer_that_cannot_get_the_lock_fails_closed_even_for_a_worse_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mls.sqlite");
+        let (a, b) = (
+            Provider::open(Some(&path), None).unwrap(),
+            Provider::open(Some(&path), None).unwrap(),
+        );
+        b.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let master = StandaloneIdentity::generate();
+        let authority = authority_created_at(&master, 1_000);
+        let (worse, kept, better) = (
+            proof(&authority, NOW, 3600),
+            proof(&authority, NOW + 10, 3600),
+            proof(&authority, NOW + 20, 3600),
+        );
+        let now = NOW + 20;
+        assert!(a.store_freshness(&kept, now).unwrap());
+
+        a.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for (name, attempt) in [("worse", &worse), ("better", &better)] {
+            let err = b.store_freshness(attempt, now).unwrap_err();
+            assert!(
+                matches!(&err, Error::Storage(msg) if msg.contains("locked")),
+                "{name}: {err:?}"
+            );
+        }
+        assert_eq!(a.freshness(&master.id()).unwrap(), Some(kept));
+        a.conn.execute_batch("ROLLBACK").unwrap();
+
+        assert!(b.store_freshness(&better, now).unwrap());
+        assert!(!b.store_freshness(&worse, now).unwrap());
+        assert_eq!(a.freshness(&master.id()).unwrap(), Some(better));
+    }
+
+    /// P41 (c): uma linha que não decodifica (lixo, vazia, truncada, `KFR` de versão futura que este binário
+    /// não lê) não trava a identidade: a prova nova, que já passou por `verify_at`, a substitui. A leitura
+    /// pública continua falhando fechada para a mesma linha **antes** de gravar. Uma fixture limpa por caso, e
+    /// a linha de outra identidade não é tocada.
+    #[test]
+    fn an_undecodable_row_is_replaced_by_a_valid_proof_but_the_public_read_still_fails() {
+        let master = StandaloneIdentity::generate();
+        let authority = authority_created_at(&master, 1_000);
+        let valid = proof(&authority, NOW, 3600);
+        let encoded = valid.to_bytes();
+        let mut future_version = encoded.clone();
+        future_version[3] = 2; // depois do magic `KFR` (3 bytes) vem a versão
+        let cases = [
+            ("garbage", vec![0u8]),
+            ("empty", Vec::new()),
+            ("truncated", encoded[..encoded.len() - 1].to_vec()),
+            ("future version", future_version),
+        ];
+        for (name, bytes) in cases {
+            let provider = Provider::open(None, None).unwrap();
+            let other = StandaloneIdentity::generate();
+            let other_proof = proof(&authority_of(&other), NOW, 3600);
+            assert!(provider.store_freshness(&other_proof, NOW).unwrap());
+            provider
+                .conn
+                .execute(
+                    "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)",
+                    params![master.id().to_base58(), bytes],
+                )
+                .unwrap();
+            let read = provider.freshness(&master.id());
+            assert!(
+                matches!(
+                    read,
+                    Err(Error::Identity(kin_identity::Error::InvalidFreshness))
+                ),
+                "{name}: {read:?}"
+            );
+
+            assert!(provider.store_freshness(&valid, NOW).unwrap(), "{name}");
+
+            assert_eq!(
+                provider.freshness(&master.id()).unwrap(),
+                Some(valid.clone()),
+                "{name}"
+            );
+            assert_eq!(freshness_rows(&provider), 2, "{name}");
+            assert_eq!(
+                provider.freshness(&other.id()).unwrap(),
+                Some(other_proof),
+                "{name}"
+            );
+            // Com a linha boa de volta, o rank volta a valer: uma prova pior não a desloca.
+            assert!(
+                !provider
+                    .store_freshness(&proof(&authority, NOW - 10, 3600), NOW)
+                    .unwrap(),
+                "{name}"
+            );
+        }
+    }
+
+    /// P41 (c), o outro lado: "ilegível substitui" vale só para erro de **decodificação**. Erro ao **ler** o
+    /// banco continua erro e não grava (senão volta o fail-open: gravar por cima de uma linha que não se
+    /// conseguiu olhar). Confere a causa: tabela ausente ("no such table") e uma linha com `TEXT` no lugar do
+    /// blob (erro de tipo do rusqlite ao extrair a coluna, não de `Freshness::from_bytes`), caso em que o
+    /// `INSERT ... ON CONFLICT` teria funcionado, então só a classificação do erro de leitura o segura.
+    #[test]
+    fn a_read_error_is_not_a_decode_error_and_replaces_nothing() {
+        let master = StandaloneIdentity::generate();
+        let valid = proof(&authority_of(&master), NOW, 3600);
+
+        let provider = Provider::open(None, None).unwrap();
+        provider
+            .conn
+            .execute("DROP TABLE kin_freshness", [])
+            .unwrap();
+        let err = provider.store_freshness(&valid, NOW).unwrap_err();
+        assert!(
+            matches!(&err, Error::Storage(msg) if msg.contains("no such table")),
+            "{err:?}"
+        );
+
+        let provider = Provider::open(None, None).unwrap();
+        provider
+            .conn
+            .execute(
+                "INSERT INTO kin_freshness (identity, proof) VALUES (?1, 'not a blob')",
+                [master.id().to_base58()],
+            )
+            .unwrap();
+        let err = provider.store_freshness(&valid, NOW).unwrap_err();
+        assert!(
+            matches!(&err, Error::Storage(msg) if msg.contains("Invalid column type")),
+            "{err:?}"
+        );
+        let still: String = provider
+            .conn
+            .query_row("SELECT proof FROM kin_freshness", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(still, "not a blob");
+        assert_eq!(freshness_rows(&provider), 1);
+    }
+
     // ---- regime v4 por identidade (P30 3e-ii-a, ADR 0031) ----
 
     #[test]
