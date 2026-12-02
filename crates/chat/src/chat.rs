@@ -348,8 +348,9 @@ const FRESHNESS_PER_WINDOW: u32 = 4;
 /// O que `Chat::broadcast_freshness` fez com a prova (P30, 4d).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FreshnessBroadcast {
-    /// O store a aceitou como a prova guardada e ela foi enviada aos destinos conectados.
-    Sent,
+    /// O store aceitou a prova como a guardada e ela foi oferecida aos destinos conectados (pode não haver
+    /// nenhum: então nada saiu, e quem conectar depois a recebe pelo reenvio ao conectar).
+    Stored,
     /// O store já guarda uma prova igual ou melhor (mesmo `issued_at`, `issued_at` menor ou autoridade mais
     /// velha): nada foi gravado nem enviado.
     NotKept,
@@ -3841,7 +3842,7 @@ impl Chat {
             self.send_freshness(target, proof);
             self.freshness_sent.insert(target, now);
         }
-        Ok(FreshnessBroadcast::Sent)
+        Ok(FreshnessBroadcast::Stored)
     }
 
     /// Os tombstones gravados da **minha** identidade (os que o resumo da prova de frescor cobre): a CLI os
@@ -12267,7 +12268,7 @@ mod tests {
 
         let result = bia.broadcast_freshness(&proof).unwrap();
 
-        assert_eq!(result, FreshnessBroadcast::Sent);
+        assert_eq!(result, FreshnessBroadcast::Stored);
         let report = bia.freshness_of(&bia_key.id()).unwrap().unwrap();
         assert_eq!(
             report,
@@ -12299,7 +12300,7 @@ mod tests {
         let before = sent(&bia);
         assert_eq!(
             bia.broadcast_freshness(&kept).unwrap(),
-            FreshnessBroadcast::Sent
+            FreshnessBroadcast::Stored
         );
         assert_eq!(sent(&bia), before + 3, "a primeira sai");
 
@@ -12325,7 +12326,7 @@ mod tests {
         let newer = fresh_proof(&authority, 29, &[]);
         assert_eq!(
             bia.broadcast_freshness(&newer).unwrap(),
-            FreshnessBroadcast::Sent
+            FreshnessBroadcast::Stored
         );
         assert_eq!(sent(&bia), before + 6, "a mais nova sai");
         assert_eq!(

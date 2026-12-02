@@ -67,6 +67,9 @@ pub fn decide(is_primary: bool, last_issued: Option<u64>, now: u64) -> Decision 
 #[derive(Default)]
 pub struct Emitter {
     last_issued: Option<u64>,
+    // Esqueleto do lote 2 (commit só de testes): ainda não é lido nem escrito fora dos testes.
+    #[allow(dead_code)]
+    last_message: Option<String>,
 }
 
 impl Emitter {
@@ -145,7 +148,7 @@ fn issue(
         .broadcast_freshness(&proof)
         .map_err(|e| e.to_string())?
     {
-        FreshnessBroadcast::Sent => Ok(Some(proof)),
+        FreshnessBroadcast::Stored => Ok(Some(proof)),
         FreshnessBroadcast::NotKept => Ok(None),
     }
 }
@@ -342,6 +345,95 @@ mod tests {
         );
     }
 
+    /// O primário emite uma prova (`issued_at` = `now`) com o store à frente de tudo o que os testes de timer
+    /// abaixo tentam emitir, e devolve o `Chat` pronto.
+    fn chat_with_the_store_ahead(identity: &LocalIdentity) -> Chat {
+        let mut chat = chat_of(identity);
+        let reply = Emitter::default().emit(&mut chat, identity, clock(60));
+        assert!(
+            reply.contains("emitida"),
+            "controle: a prova à frente foi emitida: {reply}"
+        );
+        chat
+    }
+
+    /// O texto do `NotKept` diz que o sistema tenta de novo sozinho (a cada 10 min) e que `/freshness` força.
+    /// O tique repetido de uma falha com a MESMA linha imprime uma vez só (senão seriam 144 linhas por dia no
+    /// meio da conversa); o `/freshness` manual (`emit`) imprime sempre.
+    #[tokio::test]
+    async fn the_timer_prints_a_repeated_failure_only_once() {
+        let identity = primary();
+        let mut chat = chat_with_the_store_ahead(&identity);
+        let mut emitter = Emitter::default();
+        let old = clock(0) - 2_000;
+
+        let first = emitter.emit_if_due(&mut chat, &identity, old);
+
+        let line = first.expect("a primeira falha imprime");
+        assert!(line.starts_with("(não emiti"), "{line}");
+        assert!(
+            line.contains("tenta de novo sozinho a cada 10 min"),
+            "{line}"
+        );
+        assert!(line.contains("/freshness"), "{line}");
+        assert_eq!(emitter.emit_if_due(&mut chat, &identity, old + 1), None);
+        assert_eq!(emitter.emit_if_due(&mut chat, &identity, old + 2), None);
+        let manual = emitter.emit(&mut chat, &identity, old + 3);
+        assert!(manual.starts_with("(não emiti"), "{manual}");
+    }
+
+    /// Uma falha com texto DIFERENTE imprime, e a anterior volta a imprimir depois dela (a comparação é com a
+    /// última linha impressa, não com um conjunto).
+    #[tokio::test]
+    async fn a_failure_with_a_different_text_is_printed() {
+        let identity = primary();
+        let mut chat = chat_with_the_store_ahead(&identity);
+        let mut emitter = Emitter::default();
+        let old = clock(0) - 2_000;
+
+        let not_kept = emitter.emit_if_due(&mut chat, &identity, old).unwrap();
+        assert!(not_kept.contains("o store já guarda"), "{not_kept}");
+        let clock_failed = emitter
+            .emit_if_due(&mut chat, &identity, 0)
+            .expect("outro texto imprime");
+        assert!(clock_failed.contains("relógio"), "{clock_failed}");
+        assert_eq!(emitter.emit_if_due(&mut chat, &identity, 0), None);
+
+        let again = emitter.emit_if_due(&mut chat, &identity, old);
+        assert_eq!(again, Some(not_kept), "o texto de antes volta a imprimir");
+    }
+
+    /// Uma falha que vem DEPOIS de uma emissão aceita imprime (a reemissão devida de 24 h cai no `NotKept`
+    /// porque outra emissão deixou o store à frente), e o sucesso imprime sempre e zera a última falha.
+    #[tokio::test]
+    async fn a_failure_after_a_success_is_printed_and_a_success_clears_the_last_failure() {
+        let identity = primary();
+        let mut chat = chat_of(&identity);
+        let mut emitter = Emitter::default();
+        let t0 = clock(0) - 200_000;
+        let first = emitter.emit_if_due(&mut chat, &identity, t0).unwrap();
+        assert!(first.contains("emitida"), "controle: emitiu: {first}");
+        // Outra emissão (outro `Emitter`) deixa o store à frente da reemissão devida em `t0 + 24 h`.
+        let other = Emitter::default().emit(&mut chat, &identity, clock(0) - 50);
+        assert!(other.contains("emitida"), "{other}");
+
+        let failed = emitter
+            .emit_if_due(&mut chat, &identity, t0 + 86_400)
+            .expect("falha depois de um sucesso imprime");
+        assert!(failed.starts_with("(não emiti"), "{failed}");
+        assert!(emitter.last_message.is_some(), "a falha foi lembrada");
+        assert_eq!(
+            emitter.last_issued,
+            Some(t0),
+            "a falha não move last_issued"
+        );
+
+        // Uma emissão aceita (o relógio passou do guardado, que é de `agora - 50`) imprime e esquece a falha.
+        let ok = emitter.emit_if_due(&mut chat, &identity, clock(0));
+        assert!(ok.is_some_and(|line| line.contains("emitida")));
+        assert_eq!(emitter.last_message, None);
+    }
+
     /// O resumo leva só os tombstones da PRÓPRIA identidade: o Chat também guarda um de uma identidade
     /// aceita (a Carol), e a prova do primário só bate com os 2 próprios (count e digest).
     #[tokio::test]
@@ -376,9 +468,10 @@ mod tests {
         assert!(report.matches, "o resumo é só dos 2 tombstones próprios");
         assert!(!reply.starts_with("(não emiti"), "{reply}");
         assert!(
-            reply.contains("aos contatos que aceitam esta identidade"),
-            "{reply}"
+            reply.contains("aos contatos que aceitei"),
+            "o reenvio olha quem EU aceitei, não o contrário: {reply}"
         );
+        assert!(!reply.contains("aceitam esta identidade"), "{reply}");
     }
 
     #[tokio::test]
