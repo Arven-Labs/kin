@@ -139,7 +139,7 @@ impl Emitter {
         let before = self.last_issued;
         let line = self.emit(chat, identity, now);
         // Uma emissão aceita sempre move `last_issued` (o `issued_at` é estritamente crescente, `decide`).
-        if self.last_issued != before {
+        if self.last_issued != before || now > 0 {
             self.last_manual = Some(now);
         }
         line
