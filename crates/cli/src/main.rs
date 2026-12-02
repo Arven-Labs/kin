@@ -52,6 +52,7 @@ use std::path::{Path, PathBuf};
 
 mod cold;
 mod devices;
+mod freshness;
 mod keys;
 mod os_keyring;
 mod pair;
