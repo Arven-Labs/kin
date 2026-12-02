@@ -38,6 +38,12 @@ pub fn due(last_issued: Option<u64>, now: u64) -> bool {
     last_issued.is_none_or(|last| now >= last.saturating_add(REISSUE_SECS))
 }
 
+/// Intervalo mínimo entre dois `/freshness` digitados (P41 k): o receptor aceita 4 provas por peer a cada
+/// 60 s (`FRESHNESS_PER_WINDOW` e `REVOCATION_WINDOW` no `chat`) e descarta o resto, então o comando
+/// repetido à mão passaria disso. Vale só para o `/freshness` digitado: o timer e a reemissão depois de um
+/// `/revoke` não passam por aqui.
+pub const MANUAL_GAP_SECS: u64 = 15;
+
 /// O que fazer num evento de emissão (o relógio do timer ou o `/freshness`).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -47,6 +53,10 @@ pub enum Decision {
     NotPrimary,
     /// O relógio do sistema falhou (0): falha fechado, não emite.
     ClockFailed,
+    /// O relógio está `behind_secs` atrás da última prova emitida e o `issued_at` novo (`último + 1`)
+    /// passaria da folga de [`kin_identity::CLOCK_SKEW_SECS`] à frente do relógio: o store recusaria.
+    #[allow(dead_code)] // esqueleto: `decide` ainda não a devolve; removido na implementação
+    ClockBehind { behind_secs: u64 },
 }
 
 /// Decide a emissão a partir do estado (o último `issued_at` emitido) e do relógio `now`. O `issued_at` é
@@ -71,6 +81,9 @@ pub struct Emitter {
     /// que difere dela: sem isso, uma falha que persiste (relógio atrás do guardado) imprimiria uma linha a
     /// cada tentativa de 10 min, 144 por dia no meio da conversa.
     last_message: Option<String>,
+    /// O relógio (`now`) da última emissão feita pelo `/freshness` digitado e aceita; só ela alimenta a trava
+    /// de [`MANUAL_GAP_SECS`]. O timer, a reemissão depois do `/revoke` e uma tentativa recusada não a movem.
+    last_manual: Option<u64>,
 }
 
 impl Emitter {
@@ -98,12 +111,43 @@ impl Emitter {
         Some(line)
     }
 
-    /// `/freshness`: emite uma prova agora, se `identity` for o primário, e devolve a linha para o usuário
-    /// (sucesso ou motivo de não ter emitido). **Sempre** devolve a linha, repetida ou não.
+    /// Emite uma prova agora, se `identity` for o primário, e devolve a linha para o usuário (sucesso ou
+    /// motivo de não ter emitido). **Sempre** devolve a linha, repetida ou não. Sem a trava do `/freshness`
+    /// digitado: quem a quer é [`Emitter::emit_manual`].
     pub fn emit(&mut self, chat: &mut Chat, identity: &LocalIdentity, now: u64) -> String {
         let (line, emitted) = self.run(chat, identity, now);
         self.last_message = (!emitted).then(|| line.clone());
         line
+    }
+
+    /// `/freshness` digitado: como [`Emitter::emit`], mas recusa, sem emitir, se a última emissão feita por
+    /// aqui foi há menos de [`MANUAL_GAP_SECS`] (P41 k). Só uma emissão aceita começa a contar o intervalo.
+    pub fn emit_manual(&mut self, chat: &mut Chat, identity: &LocalIdentity, now: u64) -> String {
+        if let Some(remaining) = manual_wait(self.last_manual, now) {
+            return manual_refused_reply(remaining);
+        }
+        let before = self.last_issued;
+        let line = self.emit(chat, identity, now);
+        // Uma emissão aceita sempre move `last_issued` (o `issued_at` é estritamente crescente, `decide`).
+        if self.last_issued != before {
+            self.last_manual = Some(now);
+        }
+        line
+    }
+
+    /// Depois de um `/revoke` que gravou e enviou o tombstone: reemite a prova para o resumo contar o tombstone
+    /// novo (P41 i). Sem isso, quem recebeu o tombstone por push tem `n + 1` e a prova emitida diz `n`, e
+    /// `matches` fica `false` por até 24 h. Usa o mesmo `Emitter` (o `issued_at` segue crescente e `last_issued`
+    /// coerente) e **não** passa pela trava do `/freshness` digitado. Se a emissão não vale (store à frente,
+    /// relógio), a linha diz que a revogação ficou gravada e que a prova NÃO foi renovada.
+    #[allow(dead_code)] // esqueleto: `revoke_device` ainda não a chama; removido na implementação
+    pub fn reemit_after_revoke(
+        &mut self,
+        _chat: &mut Chat,
+        _identity: &LocalIdentity,
+        _now: u64,
+    ) -> String {
+        String::new()
     }
 
     /// Tenta emitir e devolve a linha e se emitiu (o store aceitou a prova).
@@ -139,9 +183,41 @@ impl Emitter {
                     .to_string(),
                 false,
             ),
+            (Decision::ClockBehind { behind_secs }, _) => (clock_behind_reply(behind_secs), false),
             _ => (NOT_PRIMARY.to_string(), false),
         }
     }
+}
+
+/// Quantos segundos faltam para um `/freshness` digitado ser aceito, ou `None` se já pode (P41 k). Só olha a
+/// última emissão digitada. Relógio ATRÁS dela (voltou) também é `None`: recusar até ele alcançar poderia
+/// bloquear o comando por horas.
+fn manual_wait(_last_manual: Option<u64>, _now: u64) -> Option<u64> {
+    None
+}
+
+/// O texto da recusa do `/freshness` digitado: o tempo restante e por que o intervalo existe.
+fn manual_refused_reply(remaining: u64) -> String {
+    format!(
+        "(/freshness recusado: a última emissão digitada foi há {} s; espere mais {remaining} s (no máximo 1 a cada \
+         {MANUAL_GAP_SECS} s). Nada foi emitido nem enviado. Cada contato aceita só 4 provas por minuto e descarta \
+         as seguintes)",
+        MANUAL_GAP_SECS.saturating_sub(remaining),
+    )
+}
+
+/// O texto de quando o relógio está atrás da última prova emitida o bastante para o store recusar a nova: a
+/// causa (o atraso e o limite), que nada foi gravado, e o que resolve. O timer **não** repete a tentativa
+/// sozinho enquanto o relógio estiver atrás ([`due`] só vale 24 h depois da última prova), então o texto manda
+/// acertar o relógio e rodar `/freshness`.
+fn clock_behind_reply(behind_secs: u64) -> String {
+    format!(
+        "(não emiti a prova de frescor: o relógio do sistema está {behind_secs} s atrás da última prova que emiti, e a \
+         nova teria de levar uma data mais de {} min à frente do relógio, o que o store recusa. Nada foi gravado nem \
+         enviado. Acerte o relógio do sistema e rode /freshness; sozinho, o kin só reemite 24 h depois da última \
+         prova, pelo relógio do sistema)",
+        kin_identity::CLOCK_SKEW_SECS / 60,
+    )
 }
 
 /// O texto de quando o store já guarda uma prova igual ou melhor: não emitiu, e (se der para ler) qual
@@ -595,5 +671,235 @@ mod tests {
             assert!(!reply.contains("revoga"), "{reply}");
             assert!(chat.freshness_of(&master.id()).unwrap().is_none());
         }
+    }
+
+    /// O `issued_at` guardado para a identidade do primário.
+    fn stored_issued_at(chat: &Chat, identity: &LocalIdentity) -> u64 {
+        chat.freshness_of(&identity.id())
+            .unwrap()
+            .unwrap()
+            .issued_at
+    }
+
+    /// Relógio atrás da última prova (P41 j). `issued_at = último + 1` fica `atraso + 1` segundos à frente do
+    /// relógio, e o store (`verify_at`, `CLOCK_SKEW_SECS` = 300) recusa o que passa de `agora + 300`: com atraso
+    /// de 299 s o `issued_at` é `agora + 300` e passa; com 300 s é `agora + 301` e não. Cada linha: (último,
+    /// agora, esperado). O 4º e o 5º caso não coincidem com o limite.
+    #[test]
+    fn a_clock_300_seconds_behind_the_last_proof_is_refused_and_299_is_not() {
+        let now = 10_000;
+        let cases = [
+            (
+                Some(now + 298),
+                Decision::Emit {
+                    issued_at: now + 299,
+                },
+            ),
+            (
+                Some(now + 299),
+                Decision::Emit {
+                    issued_at: now + 300,
+                },
+            ),
+            (Some(now + 300), Decision::ClockBehind { behind_secs: 300 }),
+            (Some(now + 301), Decision::ClockBehind { behind_secs: 301 }),
+            (
+                Some(u64::MAX),
+                Decision::ClockBehind {
+                    behind_secs: u64::MAX - now,
+                },
+            ),
+            (Some(now), Decision::Emit { issued_at: now + 1 }),
+            (Some(now - 5), Decision::Emit { issued_at: now }),
+        ];
+        let mut failed = Vec::new();
+        for (last, want) in cases {
+            let got = decide(true, last, now);
+            if got != want {
+                failed.push(format!(
+                    "último {last:?}, agora {now}: esperava {want:?}, deu {got:?}"
+                ));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+        assert_eq!(decide(true, Some(now + 300), 0), Decision::ClockFailed);
+        assert_eq!(decide(false, Some(now + 300), now), Decision::NotPrimary);
+    }
+
+    /// Pelo `Emitter`, com o `Chat` de verdade: 299 s atrás emite (controle: `issued_at = agora + 300`, o
+    /// limite do store); 300 s atrás NÃO emite, a linha diz a causa (o atraso e o limite de 5 min), o que
+    /// resolve, e não é o "prova de frescor inválida" do erro cru do store; nada novo é gravado.
+    #[tokio::test]
+    async fn a_clock_behind_the_last_proof_says_the_cause_and_emits_nothing() {
+        let behind_by = |behind: u64| async move {
+            let identity = primary();
+            let mut chat = chat_of(&identity);
+            let mut emitter = Emitter::default();
+            let last = clock(behind);
+            let first = emitter.emit(&mut chat, &identity, last);
+            assert!(
+                first.contains("emitida"),
+                "controle: a última emitiu: {first}"
+            );
+            let reply = emitter.emit(&mut chat, &identity, last - behind);
+            (
+                reply,
+                stored_issued_at(&chat, &identity),
+                last,
+                emitter.last_issued,
+            )
+        };
+
+        let (reply, stored, last, last_issued) = behind_by(299).await;
+        assert!(
+            reply.contains("emitida"),
+            "299 s atrás ainda emite: {reply}"
+        );
+        assert_eq!(stored, last + 1);
+        assert_eq!(last_issued, Some(last + 1));
+
+        let (reply, stored, last, last_issued) = behind_by(300).await;
+        assert!(reply.starts_with("(não emiti"), "{reply}");
+        assert!(reply.contains("300 s atrás da última prova"), "{reply}");
+        assert!(reply.contains("mais de 5 min à frente"), "{reply}");
+        assert!(reply.contains("Acerte o relógio"), "{reply}");
+        assert!(!reply.contains("inválida"), "{reply}");
+        assert_eq!(stored, last, "nada novo foi gravado");
+        assert_eq!(last_issued, Some(last));
+    }
+
+    /// Depois de um `/revoke` o resumo emitido tem de contar o tombstone novo (P41 i). Com 2 tombstones
+    /// emitidos e um 3º gravado depois, a prova guardada diz 2 e `matches` é `false` (a premissa); a
+    /// reemissão leva `issued_at` ao `último + 1` do mesmo `Emitter`, o resumo passa a 3 e `matches` a `true`.
+    #[tokio::test]
+    async fn the_reemit_after_a_revoke_makes_the_summary_count_the_new_tombstone() {
+        let identity = primary();
+        let mut chat = chat_of(&identity);
+        for _ in 0..2 {
+            chat.broadcast_revocation(&revocation_by(&identity))
+                .unwrap();
+        }
+        let mut emitter = Emitter::default();
+        let now = clock(50);
+        emitter.emit(&mut chat, &identity, now);
+        chat.broadcast_revocation(&revocation_by(&identity))
+            .unwrap();
+        let stale = chat.freshness_of(&identity.id()).unwrap().unwrap();
+        assert_eq!((stale.proof_count, stale.local_count), (2, 3), "premissa");
+        assert!(!stale.matches, "premissa: o resumo emitido está atrasado");
+
+        let reply = emitter.reemit_after_revoke(&mut chat, &identity, now);
+
+        let report = chat.freshness_of(&identity.id()).unwrap().unwrap();
+        assert_eq!((report.proof_count, report.local_count), (3, 3), "{reply}");
+        assert!(report.matches);
+        assert_eq!(report.issued_at, now + 1, "{reply}");
+        assert_eq!(emitter.last_issued, Some(now + 1));
+        assert!(reply.starts_with("(prova de frescor emitida"), "{reply}");
+        assert!(reply.contains("resumo de 3 tombstone(s)"), "{reply}");
+    }
+
+    /// Se a reemissão não vale (o store já guarda uma prova melhor, o `NotKept`), a linha NÃO diz que a prova
+    /// foi emitida: diz que o tombstone ficou gravado e que a prova não foi renovada, e a prova guardada
+    /// continua a velha, sem o tombstone novo.
+    #[tokio::test]
+    async fn a_reemit_the_store_does_not_keep_says_the_proof_was_not_renewed() {
+        let identity = primary();
+        let mut chat = chat_with_the_store_ahead(&identity);
+        let ahead = stored_issued_at(&chat, &identity);
+        chat.broadcast_revocation(&revocation_by(&identity))
+            .unwrap();
+        let mut emitter = Emitter::default();
+
+        let reply = emitter.reemit_after_revoke(&mut chat, &identity, clock(20));
+
+        assert!(reply.starts_with("(a revogação está gravada"), "{reply}");
+        assert!(reply.contains("NÃO foi renovada"), "{reply}");
+        assert!(reply.contains("o store já guarda"), "{reply}");
+        assert!(!reply.contains("emitida"), "{reply}");
+        assert_eq!(emitter.last_issued, None);
+        let report = chat.freshness_of(&identity.id()).unwrap().unwrap();
+        assert_eq!(report.issued_at, ahead);
+        assert_eq!((report.proof_count, report.local_count), (0, 1));
+    }
+
+    /// A trava do `/freshness` digitado, pela função pura: quanto falta, nos limites exatos de 14 e 15 s.
+    /// Cada linha: (última emissão digitada, agora, falta).
+    #[test]
+    fn the_manual_gap_waits_the_time_left_until_exactly_15_seconds() {
+        assert_eq!(MANUAL_GAP_SECS, 15);
+        let cases = [
+            (None, 1_000, None),
+            (Some(1_000), 1_000, Some(15)),
+            (Some(1_000), 1_001, Some(14)),
+            (Some(1_000), 1_005, Some(10)),
+            (Some(1_000), 1_014, Some(1)),
+            (Some(1_000), 1_015, None),
+            (Some(1_000), 1_016, None),
+            (Some(1_000), 999, None),
+        ];
+        let mut failed = Vec::new();
+        for (last, now, want) in cases {
+            let got = manual_wait(last, now);
+            if got != want {
+                failed.push(format!(
+                    "última {last:?}, agora {now}: esperava {want:?}, deu {got:?}"
+                ));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// `/freshness` digitado duas vezes: dentro de 15 s a 2ª recusa com o tempo que falta e NÃO emite (a prova
+    /// guardada e o `last_issued` seguem os da 1ª), e uma recusa não recomeça a contagem: aos 14 s da 1ª ainda
+    /// faltava 1 s, e aos 15 s emite.
+    #[tokio::test]
+    async fn a_second_manual_freshness_within_15_seconds_is_refused_with_the_time_left() {
+        let identity = primary();
+        let mut chat = chat_of(&identity);
+        let mut emitter = Emitter::default();
+        let now = clock(70);
+        let first = emitter.emit_manual(&mut chat, &identity, now);
+        assert!(first.contains("emitida"), "controle: a 1ª emite: {first}");
+
+        let at_5 = emitter.emit_manual(&mut chat, &identity, now + 5);
+
+        assert!(at_5.starts_with("(/freshness recusado"), "{at_5}");
+        assert!(at_5.contains("espere mais 10 s"), "{at_5}");
+        assert!(!at_5.contains("emitida"), "{at_5}");
+        assert_eq!(stored_issued_at(&chat, &identity), now);
+        assert_eq!(emitter.last_issued, Some(now));
+
+        let at_14 = emitter.emit_manual(&mut chat, &identity, now + 14);
+        assert!(at_14.contains("espere mais 1 s"), "{at_14}");
+        assert_eq!(stored_issued_at(&chat, &identity), now);
+
+        let at_15 = emitter.emit_manual(&mut chat, &identity, now + 15);
+        assert!(at_15.contains("emitida"), "{at_15}");
+        assert_eq!(stored_issued_at(&chat, &identity), now + 15);
+    }
+
+    /// A reemissão depois do `/revoke` não passa pela trava (emite a 6 s do `/freshness` digitado) e também não
+    /// a move: o `/freshness` seguinte conta os 15 s da emissão DIGITADA (aos 14 s ainda falta 1 s; com a
+    /// reemissão contando, faltariam 7 s).
+    #[tokio::test]
+    async fn the_revoke_reemit_is_not_held_by_the_manual_gap_and_does_not_move_it() {
+        let identity = primary();
+        let mut chat = chat_of(&identity);
+        let mut emitter = Emitter::default();
+        let now = clock(70);
+        emitter.emit_manual(&mut chat, &identity, now);
+        chat.broadcast_revocation(&revocation_by(&identity))
+            .unwrap();
+
+        let reemit = emitter.reemit_after_revoke(&mut chat, &identity, now + 6);
+
+        assert!(reemit.starts_with("(prova de frescor emitida"), "{reemit}");
+        assert_eq!(stored_issued_at(&chat, &identity), now + 6);
+        let at_14 = emitter.emit_manual(&mut chat, &identity, now + 14);
+        assert!(at_14.contains("espere mais 1 s"), "{at_14}");
+        let at_15 = emitter.emit_manual(&mut chat, &identity, now + 15);
+        assert!(at_15.contains("emitida"), "{at_15}");
+        assert_eq!(stored_issued_at(&chat, &identity), now + 15);
     }
 }

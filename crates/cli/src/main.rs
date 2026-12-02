@@ -760,7 +760,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
                 if line == "/freshness" {
-                    println!("{}", emitter.emit(&mut chat, &identity, now_secs()));
+                    println!("{}", emitter.emit_manual(&mut chat, &identity, now_secs()));
                     continue;
                 }
                 if line == "/untrust" || line.starts_with("/untrust ") {
