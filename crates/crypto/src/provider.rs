@@ -439,8 +439,10 @@ fn kept_is_at_least(
     rank: (u64, u64),
 ) -> Result<bool, Error> {
     Ok(freshness_blob(conn, identity)?
-        .and_then(|bytes| Freshness::from_bytes(&bytes).ok())
-        .is_some_and(|kept| rank <= (kept.issuer.created_at, kept.issued_at)))
+        .map(|bytes| Freshness::from_bytes(&bytes).ok())
+        .is_some_and(|kept| {
+            kept.is_none_or(|kept| rank <= (kept.issuer.created_at, kept.issued_at))
+        }))
 }
 
 /// A chave de um tombstone: `(identidade, assinatura, rede, nostr)`. A identidade entra sempre: sem ela,
