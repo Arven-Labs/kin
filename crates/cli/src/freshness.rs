@@ -259,9 +259,7 @@ const ALREADY_RECORDED: &str = "(o tombstone já estava gravado e foi reenviado 
 /// bloquear o comando por horas.
 fn manual_wait(last_manual: Option<u64>, now: u64) -> Option<u64> {
     let elapsed = now.checked_sub(last_manual?)?;
-    MANUAL_GAP_SECS
-        .checked_sub(elapsed)
-        .filter(|left| *left > 0)
+    MANUAL_GAP_SECS.checked_sub(elapsed)
 }
 
 /// O texto da recusa do `/freshness` digitado: o tempo restante e por que o intervalo existe (melhor esforço,
