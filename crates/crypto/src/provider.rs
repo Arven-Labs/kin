@@ -281,7 +281,7 @@ impl Provider {
         #[cfg(test)]
         self.at_seam(Seam::Inserted);
         tx.commit().map_err(Error::storage)?;
-        Ok(if kept == Kept::Unreadable {
+        Ok(if kept != Kept::Unreadable {
             StoreOutcome::WrittenOverUnreadable
         } else {
             StoreOutcome::Written
