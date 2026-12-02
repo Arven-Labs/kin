@@ -400,12 +400,48 @@ pub struct FreshnessReport {
     /// Quantos este device tem (por tripla de chaves).
     pub local_count: u32,
     /// O resumo da prova é igual ao dos tombstones daqui. `false` não diz a direção: tanto faltar um
-    /// tombstone aqui quanto ter recebido um **depois** da emissão da prova (até 24 h) dão `false`. Quem
-    /// avisa (4e) precisa olhar `proof_count` e `local_count`, não só este campo.
+    /// tombstone aqui quanto ter recebido um **depois** da emissão da prova, e esta segunda situação dura
+    /// enquanto o primário não reemitir e esta prova não for substituída: a prova vencida continua guardada
+    /// (`expired`), então com o primário parado `matches` pode ficar `false` para sempre. O kin do primário
+    /// reemite a cada 24 h (`REISSUE_SECS`, em `crates/cli`) com ele aberto, e logo depois de um `/revoke`;
+    /// a validade é de até 7 dias (`MAX_TTL_SECS`). Não há repasse (só o device que emitiu envia), então um
+    /// receptor offline pode passar de 24 h sem a prova nova. O que as contagens permitem afirmar vem de
+    /// [`FreshnessReport::divergence`].
     pub matches: bool,
 }
 
+/// Para que lado o resumo da prova e os tombstones daqui divergem (P41 g). Só diz o que as **contagens**
+/// permitem dizer, e as duas divergências não têm o mesmo grau de certeza.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Divergence {
+    /// O resumo bate: nada a dizer.
+    InSync,
+    /// **Certo:** falta ao menos um tombstone aqui. Vale quando o resumo difere e a prova conta tantos
+    /// tombstones quanto eu, ou mais. O resumo deduplica por tripla de chaves, então com a mesma
+    /// cardinalidade e conjuntos diferentes cada lado tem algo que o outro não tem; com a prova contando
+    /// mais, ela tem algo que eu não tenho. Assume que `count` e `digest` da prova são do mesmo conjunto
+    /// assinado pela autoridade: `Freshness::verify` confere a assinatura, não essa consistência (o ADR 0048
+    /// já confia na autoridade).
+    LocalBehind,
+    /// A prova conta **menos** tombstones do que tenho. É ambíguo: pode ser só a prova velha (recebi um
+    /// tombstone depois da emissão dela) ou um tombstone ter chegado a este device antes de o primário o
+    /// conhecer, mas **não exclui** que eu também esteja atrasado (prova {X} e local {A, B}: falta X aqui).
+    /// Quem avisar não pode tratar isto como "só a prova está velha".
+    LocalAhead,
+}
+
 impl FreshnessReport {
+    /// Direção da divergência, derivada de `matches`, `proof_count` e `local_count` (pura: não lê o store).
+    pub fn divergence(&self) -> Divergence {
+        if self.matches {
+            Divergence::InSync
+        } else if self.proof_count >= self.local_count {
+            Divergence::LocalBehind
+        } else {
+            Divergence::LocalAhead
+        }
+    }
+
     /// Compara `proof` com os tombstones `local` (**já verificados e da mesma identidade**, como no
     /// `RevocationSummary::of`) e com o relógio `now` (segundos Unix).
     pub(crate) fn of(proof: &Freshness, local: &[DeviceRevocation], now: u64) -> Self {
@@ -4034,6 +4070,15 @@ impl Chat {
     /// e se o resumo dela bate com os tombstones **desta** identidade que este device tem. Só lê: o aviso
     /// ao usuário é da 4e. A prova vencida continua aqui (`expired`). Relógio que falhou (`now_secs() == 0`)
     /// é **erro**, não "não vencida" (auditoria da 4c, I2). Erro de leitura é erro, não "sem prova".
+    ///
+    /// **Identidade que não é confiável** (a minha própria é sempre confiável): devolve `None` mesmo com
+    /// prova guardada (P41 d). Só o `untrust` deixa prova guardada de uma identidade assim: a recepção
+    /// recusa a de quem nunca foi aceita. O `untrust` não apaga a prova nem os tombstones dela; só deixam de
+    /// ser reportados, e confiar de novo os traz de volta. **Assimetria aceita:** o tombstone dessa
+    /// identidade continua gravado e `is_revoked` segue dando `true` para o certificado dele (o `untrust` não
+    /// o apaga), então "sem relatório" não quer dizer "sem revogações". Que a conversa com o device revogado
+    /// continue sendo derrubada depois do `untrust` não é verificado por teste. A checagem de confiança vem
+    /// **depois** do relógio: relógio quebrado é erro para qualquer identidade.
     pub fn freshness_of(&self, identity: &IdentityId) -> Result<Option<FreshnessReport>, Error> {
         self.freshness_at(identity, now_secs())
     }
@@ -4046,6 +4091,9 @@ impl Chat {
     ) -> Result<Option<FreshnessReport>, Error> {
         if now == 0 {
             return Err(CryptoError::from(kin_identity::Error::InvalidFreshness).into());
+        }
+        if !self.is_trusted(identity) {
+            return Ok(None);
         }
         let Some(proof) = self.device.freshness(identity)? else {
             return Ok(None);
@@ -11270,6 +11318,85 @@ mod tests {
         assert!(FreshnessReport::of(&proof, &[], PROOF_AT + 3600).expired);
     }
 
+    /// P41 (g): `LocalBehind` é certo (falta ao menos um tombstone aqui) sempre que a prova tem o mesmo número
+    /// ou mais tombstones e o resumo difere: o resumo deduplica por tripla, então com a mesma cardinalidade e
+    /// conjuntos diferentes cada lado tem algo que o outro não tem. `LocalAhead` (a prova tem menos) é
+    /// ambíguo: o local pode ser superconjunto, ou a prova ser velha E faltar algo aqui (prova {X}, local
+    /// {A, B}). Cada caso monta a prova e os tombstones locais a partir de 4 tombstones verdadeiros
+    /// (`t0..t3`); o `assert` acumula os casos errados. Há 2/3 nos dois sentidos e 2/2 e 1/1 com um tombstone
+    /// diferente, que não coincidem com o 1/1 igual das outras fixtures.
+    #[test]
+    fn the_divergence_says_which_side_is_behind_by_the_counts() {
+        let authority = authority_for(&StandaloneIdentity::generate());
+        let t: Vec<DeviceRevocation> = (0..4).map(|_| authority_revocation(&authority)).collect();
+        let pick = |indexes: &[usize]| -> Vec<DeviceRevocation> {
+            indexes.iter().map(|&i| t[i].clone()).collect()
+        };
+        // (nome, tombstones na prova, tombstones daqui, esperado)
+        let cases: [(&str, &[usize], &[usize], Divergence); 10] = [
+            ("2/2 iguais", &[0, 1], &[0, 1], Divergence::InSync),
+            (
+                "3/2, local contido",
+                &[0, 1, 2],
+                &[0, 1],
+                Divergence::LocalBehind,
+            ),
+            (
+                "2/3, prova contida",
+                &[0, 1],
+                &[0, 1, 2],
+                Divergence::LocalAhead,
+            ),
+            (
+                "1/2 com local superconjunto",
+                &[0],
+                &[0, 1],
+                Divergence::LocalAhead,
+            ),
+            (
+                "2/2 com um diferente",
+                &[0, 1],
+                &[0, 3],
+                Divergence::LocalBehind,
+            ),
+            ("1/1 com um diferente", &[0], &[1], Divergence::LocalBehind),
+            ("1/0", &[0], &[], Divergence::LocalBehind),
+            ("0/1", &[], &[0], Divergence::LocalAhead),
+            ("2/1 disjuntos", &[0, 1], &[2], Divergence::LocalBehind),
+            ("1/2 disjuntos", &[2], &[0, 1], Divergence::LocalAhead),
+        ];
+
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter_map(|(name, in_proof, local, want)| {
+                let proof = authority
+                    .issue_freshness(PROOF_AT, 3600, &pick(in_proof))
+                    .unwrap();
+                let report = FreshnessReport::of(&proof, &pick(local), PROOF_AT);
+                let counts = (report.proof_count, report.local_count);
+                let got = report.divergence();
+                // A propriedade que o enum afirma, conferida nos dados do caso: `LocalBehind` só quando a
+                // prova tem algo que o local não tem; `LocalAhead` só quando ela conta menos que o local.
+                let property_holds = match want {
+                    Divergence::InSync => true,
+                    Divergence::LocalBehind => !in_proof.iter().all(|i| local.contains(i)),
+                    Divergence::LocalAhead => report.proof_count < report.local_count,
+                };
+                (got != *want
+                    || counts != (in_proof.len() as u32, local.len() as u32)
+                    || !property_holds)
+                    .then(|| {
+                        format!(
+                            "{name}: {got:?} (queria {want:?}), contagens {counts:?}, \
+                             propriedade {property_holds}"
+                        )
+                    })
+            })
+            .collect();
+
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A prova de uma identidade aceita, vinda de um contato, é gravada e o relatório a devolve.
     #[tokio::test]
     async fn a_proof_of_a_trusted_identity_is_stored_and_reported() {
@@ -11465,7 +11592,8 @@ mod tests {
 
     /// Relógio que falhou (`now == 0`): o relatório recusa em vez de dizer "não vencida" (auditoria da 4c,
     /// I2), como o store. Com o relógio certo o mesmo estado responde. A recusa vem antes de ler o store: a
-    /// identidade sem prova também recebe o erro.
+    /// identidade sem prova também recebe o erro. Vem também antes do filtro de confiança: a `Some(..)` da
+    /// Ana confiável vira erro com o relógio 0, e a estranha (não confiável) recebe o erro, não `None`.
     #[tokio::test]
     async fn a_broken_clock_makes_the_report_refuse_instead_of_saying_not_expired() {
         let Household {
@@ -11496,6 +11624,83 @@ mod tests {
         let Household { bia, ana_key, .. } = household();
 
         assert!(bia.freshness_of(&ana_key.id()).unwrap().is_none());
+    }
+
+    /// P41 (d): quem deixou de ser confiável não é reportado, mas a prova continua guardada (`untrust` não
+    /// a apaga): confiar de novo a devolve, com o resumo dos tombstones que a Bia ainda tem. Começa pelo
+    /// estado confiável, para o efeito existir.
+    #[tokio::test]
+    async fn an_untrusted_identitys_proof_is_not_reported_and_trusting_again_brings_it_back() {
+        let Household {
+            mut bia,
+            ana_key,
+            ana_device: (ana_peer, mut ana_raw),
+            ..
+        } = household();
+        bia.trust(ana_key.id()).unwrap();
+        let authority = authority_for(&ana_key);
+        let revocations = [
+            authority_revocation(&authority),
+            authority_revocation(&authority),
+        ];
+        for revocation in &revocations {
+            bia.device.store_revocation(revocation).unwrap();
+        }
+        let proof = fresh_proof(&authority, 17, &revocations);
+        bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &proof))
+            .unwrap();
+        let trusted = bia.freshness_of(&ana_key.id()).unwrap().unwrap();
+        assert_eq!(trusted.issued_at, proof.issued_at, "o efeito existe");
+
+        bia.untrust(&ana_key.id()).unwrap();
+
+        assert_eq!(bia.freshness_of(&ana_key.id()).unwrap(), None);
+        bia.trust(ana_key.id()).unwrap();
+        assert_eq!(
+            bia.freshness_of(&ana_key.id()).unwrap(),
+            Some(trusted),
+            "a prova e os tombstones continuaram guardados"
+        );
+    }
+
+    /// P41 (d): o relógio quebrado continua erro antes de qualquer coisa, também para quem deixou de ser
+    /// confiável e tem prova guardada (a checagem de confiança não vem antes do relógio).
+    #[tokio::test]
+    async fn a_broken_clock_is_an_error_even_for_an_untrusted_identity_with_a_stored_proof() {
+        let Household {
+            mut bia,
+            ana_key,
+            ana_device: (ana_peer, mut ana_raw),
+            ..
+        } = household();
+        bia.trust(ana_key.id()).unwrap();
+        let proof = fresh_proof(&authority_for(&ana_key), 0, &[]);
+        bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &proof))
+            .unwrap();
+        bia.untrust(&ana_key.id()).unwrap();
+
+        let broken = bia.freshness_at(&ana_key.id(), 0);
+        let working = bia.freshness_at(&ana_key.id(), now_secs());
+
+        assert!(broken.is_err(), "{broken:?}");
+        assert_eq!(working.unwrap(), None);
+    }
+
+    /// P41 (d): `untrust` não apaga o tombstone: o certificado revogado continua revogado (a assimetria que o
+    /// doc de `freshness_of` descreve). Começa por confiar e gravar, para o efeito existir.
+    #[tokio::test]
+    async fn a_tombstone_stays_recorded_after_untrust() {
+        let Household { mut bia, .. } = household();
+        let carol = StandaloneIdentity::generate();
+        bia.trust(carol.id()).unwrap();
+        let (revocation, certificate) = revocation_by(&carol);
+        bia.device.store_revocation(&revocation).unwrap();
+        assert!(bia.is_revoked(&certificate).unwrap(), "o efeito existe");
+
+        bia.untrust(&carol.id()).unwrap();
+
+        assert!(!bia.is_trusted(&carol.id()), "o `untrust` de fato rodou");
+        assert!(bia.is_revoked(&certificate).unwrap());
     }
 
     // ---- P30 3c-i: tombstone de device recebido pelo canal MLS ----
