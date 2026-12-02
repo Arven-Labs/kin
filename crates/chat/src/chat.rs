@@ -693,8 +693,9 @@ pub struct Chat {
     freshness_seen: HashMap<PeerId, (Instant, u32)>,
     /// A última prova que **este** device emitiu e o store aceitou (P30, 4d; `broadcast_freshness`). Só em
     /// memória, de propósito: é a única que `announce_freshness` reenvia. Uma prova recebida de outro device
-    /// fica no store, mas não sai daqui (sem repasse, decisão do dono, ADR 0048). Quem emite (a CLI do
-    /// primário) a reemite ao subir, então não precisa sobreviver a um reinício.
+    /// fica no store, mas não sai daqui (sem repasse, decisão do dono, ADR 0048). **Limite:** não sobrevive a
+    /// um reinício; a CLI emite ao subir e isso a refaz, mas se o relógio voltou para antes do `issued_at`
+    /// guardado, o store devolve `NotKept` e esta fica vazia (nada é reenviado) até uma emissão aceita.
     emitted_freshness: Option<Freshness>,
     /// Quando reenviei a prova a cada peer (4d): no máximo um reenvio por `revocation_resend_gap` por peer.
     /// Separado de `revocations_sent`: a cota do receptor para prova é própria (`FRESHNESS_PER_WINDOW`).
@@ -3812,26 +3813,33 @@ impl Chat {
 
     /// Emite uma prova de frescor **já assinada** (a CLI do primário a monta; o `Chat` nunca tem a chave de
     /// autoridade): grava aqui (o store confere assinatura, cadeia e validade) e a envia a todos os destinos,
-    /// os mesmos do tombstone (`revocation_targets`). Só de identidade aceita (a minha, ou `trust`), como na
-    /// recepção.
+    /// os mesmos do tombstone (`revocation_targets`). **Só da MINHA identidade**: a prova de um contato aceito
+    /// também é recusada (`UnauthorizedFreshness`), o que fecha o repasse por construção (decisão do dono, ADR
+    /// 0048); o tombstone, ao contrário, aceita identidade aceita.
     ///
     /// **Só envia o que o store aceitou como a prova guardada.** Uma prova igual à guardada, ou de rank menor
-    /// (autoridade mais velha, ou `issued_at` menor), volta `Ok(())` **sem enviar**: o receptor usa a mesma
-    /// regra de rank e, se já tem uma igual ou melhor, a descarta em silêncio depois de gastar uma das 4
-    /// provas da janela dele. Diferente do tombstone, não há "reenvio explícito" por aqui: a mesma prova só
-    /// volta a sair pelo reenvio ao conectar. O chamador não recebe sinal de que nada saiu (P41 a, o mesmo
-    /// silêncio de `on_freshness`).
+    /// (autoridade mais velha, ou `issued_at` menor), volta [`FreshnessBroadcast::NotKept`] **sem gravar nem
+    /// enviar**: o receptor usa a mesma regra de rank e, se já tem uma igual ou melhor, a descarta em silêncio
+    /// depois de gastar uma das 4 provas da janela dele. Diferente do tombstone, não há "reenvio explícito"
+    /// por aqui: a mesma prova só volta a sair pelo reenvio ao conectar.
+    ///
+    /// Cada destino que recebeu fica marcado em `freshness_sent`: reconectar dentro do intervalo não gasta
+    /// mais uma das 4 vagas do receptor com a mesma prova. Limite: um destino que recebeu a prova anterior e
+    /// ficou offline na emissão seguinte, e volta dentro do intervalo, só a recebe na conexão seguinte ao
+    /// intervalo (ou na próxima emissão).
     pub fn broadcast_freshness(&mut self, proof: &Freshness) -> Result<FreshnessBroadcast, Error> {
-        if !self.is_trusted(proof.identity()) {
+        if proof.identity() != self.device.identity() {
             return Err(Error::UnauthorizedFreshness);
         }
         if !self.device.store_freshness(proof, now_secs())? {
-            // Esqueleto da 4d-ajustes (commit só de testes): ainda não distingue `NotKept`.
-            return Ok(FreshnessBroadcast::Sent);
+            return Ok(FreshnessBroadcast::NotKept);
         }
+        // Só depois de o store aceitar: uma prova `NotKept` nunca vira a emitida que o reenvio manda.
         self.emitted_freshness = Some(proof.clone());
+        let now = Instant::now();
         for target in self.revocation_targets(proof.identity(), None) {
             self.send_freshness(target, proof);
+            self.freshness_sent.insert(target, now);
         }
         Ok(FreshnessBroadcast::Sent)
     }
@@ -3854,9 +3862,10 @@ impl Chat {
         self.announce_freshness_at(peer, now_secs());
     }
 
-    /// `announce_freshness` com o relógio `now` dado (o teste fixa o relógio). Esqueleto da 4d-ajustes
-    /// (commit só de testes): ainda ignora `now`.
-    fn announce_freshness_at(&mut self, peer: PeerId, _now: u64) {
+    /// `announce_freshness` com o relógio `now` dado (o teste fixa o relógio). Prova com `now >= not_after`
+    /// (vencida, a mesma regra de `FreshnessReport::of`) não é reenviada: o receptor a recusaria depois de
+    /// gastar uma das 4 vagas dele. A avaliação da conexão conta mesmo assim.
+    fn announce_freshness_at(&mut self, peer: PeerId, now_unix: u64) {
         if !self.connected.contains(&peer) {
             return;
         }
@@ -3869,6 +3878,9 @@ impl Chat {
         let Some(proof) = self.emitted_freshness.clone() else {
             return;
         };
+        if now_unix >= proof.not_after {
+            return;
+        }
         if !self.accepts_identity(&who, proof.identity()) {
             return;
         }

@@ -1,41 +1,41 @@
 //! Emissão da prova de frescor pelo primário (P30 fatia 4d, ADR 0048).
 //!
 //! Só o primário tem a chave de autoridade, então só ele assina; o `Chat` grava e entrega, nunca assina.
-//! O primário emite ao subir e a cada 24 h (o braço de intervalo do laço do `main`) e à mão com
-//! `/freshness`. Quando emitir e com que `issued_at` é a função pura [`decide`]; [`Emitter`] guarda o
-//! último `issued_at` emitido e faz o efeito (monta o resumo, assina e entrega ao `Chat`).
+//! O primário emite ao subir e depois que passa 1 dia pelo **relógio de parede** (o laço do `main` confere a
+//! cada 10 minutos, [`due`]) e à mão com `/freshness`. Quando emitir e com que `issued_at` é a função pura
+//! [`decide`]; [`Emitter`] guarda o último `issued_at` emitido e faz o efeito (monta o resumo, assina e
+//! entrega ao `Chat`).
 
 use std::time::Duration;
 
-use kin_chat::Chat;
+use kin_chat::{Chat, FreshnessBroadcast};
 use kin_identity::{AuthorityIdentity, Freshness};
 
 use crate::keys::LocalIdentity;
 
-/// De quanto em quanto tempo o primário reemite.
-pub const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-
 /// Validade de cada prova: o teto do formato (7 dias).
 pub const TTL_SECS: u64 = kin_identity::MAX_TTL_SECS;
 
-// Esqueleto da 4d-ajustes (commit só de testes): os itens abaixo ainda não são usados.
-
-/// Depois de quanto tempo, pelo relógio de parede, a prova emitida está "devida" para reemissão.
-#[allow(dead_code)]
+/// Depois de quanto tempo, pelo relógio de parede, a prova emitida está devida para reemissão.
 pub const REISSUE_SECS: u64 = 24 * 60 * 60;
 
-/// De quanto em quanto tempo o laço do `main` confere se a reemissão está devida.
-#[allow(dead_code)]
+/// De quanto em quanto tempo o laço do `main` confere se a reemissão está devida. Curto de propósito: o
+/// `tokio::time::interval` conta pelo relógio monotônico do processo (`tokio::time::Instant` embrulha
+/// `std::time::Instant`, `tokio-1.54.1/src/time/instant.rs`; no Linux o `std` lê `CLOCK_MONOTONIC`,
+/// `library/std/src/sys/time/unix.rs`), e esse relógio **não conta a suspensão** da máquina (isto é do
+/// `clock_gettime(2)`; **não lido aqui**, e o `std` diz que contar ou não a suspensão não é garantido). Um
+/// período de 24 h poderia então se estender por dias de máquina suspensa; com tique curto o atraso é de
+/// no máximo 10 minutos depois de a máquina acordar.
 pub const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
 
-/// Resposta de `/freshness` fora do primário.
-#[allow(dead_code)]
+/// Resposta de `/freshness` fora do primário (não a de `/devices` e `/revoke`, que fala de devices).
 pub const NOT_PRIMARY: &str = "(só o primário emite a prova de frescor: rode a CLI no diretório com authority.key; este device não tem a chave de autoridade)";
 
-/// Esqueleto: nunca devida.
-#[allow(dead_code)]
-pub fn due(_last_issued: Option<u64>, _now: u64) -> bool {
-    false
+/// A reemissão está devida? Sim se nada foi emitido nesta execução, ou se o relógio de parede `now` chegou a
+/// `último + 24 h`. Relógio **atrás** do último emitido (ou em 0) não está devida, e a soma satura (não
+/// estoura).
+pub fn due(last_issued: Option<u64>, now: u64) -> bool {
+    last_issued.is_none_or(|last| now >= last.saturating_add(REISSUE_SECS))
 }
 
 /// O que fazer num evento de emissão (o relógio do timer ou o `/freshness`).
@@ -70,15 +70,14 @@ pub struct Emitter {
 }
 
 impl Emitter {
-    /// Esqueleto: nunca emite.
-    #[allow(dead_code)]
+    /// O braço do timer: emite só se [`due`] e devolve a linha; `None` se ainda não é a hora.
     pub fn emit_if_due(
         &mut self,
-        _chat: &mut Chat,
-        _identity: &LocalIdentity,
-        _now: u64,
+        chat: &mut Chat,
+        identity: &LocalIdentity,
+        now: u64,
     ) -> Option<String> {
-        None
+        due(self.last_issued, now).then(|| self.emit(chat, identity, now))
     }
 
     /// Emite uma prova agora, se `identity` for o primário, e devolve a linha para o usuário (sucesso ou
@@ -94,15 +93,18 @@ impl Emitter {
         ) {
             (Decision::Emit { issued_at }, Some(authority)) => {
                 match issue(chat, authority, issued_at) {
-                    Ok(proof) => {
+                    Ok(Some(proof)) => {
                         self.last_issued = Some(issued_at);
                         format!(
-                            "(prova de frescor emitida: resumo de {} tombstone(s), válida por {} dias; enviada a quem \
-                             está conectado e aceita esta identidade, e a quem conectar depois)",
+                            "(prova de frescor emitida: resumo de {} tombstone(s), válida por {} dias; enviada aos contatos \
+                             que aceitam esta identidade, os conectados agora e os que conectarem depois, enquanto o kin \
+                             estiver aberto)",
                             proof.revocations.count,
                             TTL_SECS / (24 * 60 * 60),
                         )
                     }
+                    // `last_issued` não anda: não houve emissão.
+                    Ok(None) => not_kept_reply(chat, identity),
                     Err(e) => format!("(não emiti a prova de frescor: {e})"),
                 }
             }
@@ -110,24 +112,42 @@ impl Emitter {
                 "(não emiti a prova de frescor: o relógio do sistema falhou (devolveu 0))"
                     .to_string()
             }
-            _ => crate::NOT_PRIMARY.to_string(),
+            _ => NOT_PRIMARY.to_string(),
         }
     }
 }
 
+/// O texto de quando o store já guarda uma prova igual ou melhor: não emitiu, e (se der para ler) qual
+/// `issued_at` está guardado. O relógio atrás do guardado é a causa provável depois de um reinício.
+fn not_kept_reply(chat: &Chat, identity: &LocalIdentity) -> String {
+    let kept = match chat.freshness_of(&identity.id()) {
+        Ok(Some(report)) => format!(" (issued_at {})", report.issued_at),
+        _ => String::new(),
+    };
+    format!(
+        "(não emiti a prova de frescor: o store já guarda uma prova igual ou melhor{kept}; nada foi gravado nem \
+         enviado. Se o relógio do sistema está atrás da última prova, acerte-o e use /freshness)"
+    )
+}
+
 /// Monta o resumo dos tombstones da PRÓPRIA identidade, assina com a autoridade e entrega ao `Chat`.
+/// `None` se o store já guarda uma prova igual ou melhor (nada foi gravado nem enviado).
 fn issue(
     chat: &mut Chat,
     authority: &AuthorityIdentity,
     issued_at: u64,
-) -> Result<Freshness, String> {
+) -> Result<Option<Freshness>, String> {
     let revocations = chat.own_revocations().map_err(|e| e.to_string())?;
     let proof = authority
         .issue_freshness(issued_at, TTL_SECS, &revocations)
         .map_err(|e| e.to_string())?;
-    chat.broadcast_freshness(&proof)
-        .map_err(|e| e.to_string())?;
-    Ok(proof)
+    match chat
+        .broadcast_freshness(&proof)
+        .map_err(|e| e.to_string())?
+    {
+        FreshnessBroadcast::Sent => Ok(Some(proof)),
+        FreshnessBroadcast::NotKept => Ok(None),
+    }
 }
 
 #[cfg(test)]
