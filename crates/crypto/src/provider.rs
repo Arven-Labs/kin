@@ -36,7 +36,7 @@ impl Codec for JsonCodec {
 /// O que `store_freshness` fez com a prova que recebeu (P41 a/s). Só descreve o resultado; quem decide o que
 /// fazer com ele (avisar o usuário, repassar) é o chamador.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stored {
+pub enum StoreOutcome {
     /// A prova passou a ser a guardada: não havia linha, ou a linha legível era de rank menor.
     Written,
     /// A prova passou a ser a guardada **por cima de uma linha que não decodificava** (corrompida, vazia ou
@@ -210,9 +210,9 @@ impl Provider {
     /// autoridade já substituída, mas com a chave ainda em mãos, não a desloca; quem só viu a velha guarda a
     /// velha. O `created_at` da autoridade (assinado pela mestra, sem teto no certificado) também não pode
     /// passar de `now` mais a folga de 5 minutos: sem isso um valor enorme prenderia o frescor da identidade
-    /// àquela autoridade (auditoria da 4c, I1). Devolve [`Stored::Written`] se a prova passou a ser a guardada,
-    /// [`Stored::WrittenOverUnreadable`] se passou a ser a guardada **por cima de uma linha ilegível** e
-    /// [`Stored::KeptBetter`] se já havia uma igual ou melhor (idempotente; o chamador, e não esta função,
+    /// àquela autoridade (auditoria da 4c, I1). Devolve [`StoreOutcome::Written`] se a prova passou a ser a guardada,
+    /// [`StoreOutcome::WrittenOverUnreadable`] se passou a ser a guardada **por cima de uma linha ilegível** e
+    /// [`StoreOutcome::KeptBetter`] se já havia uma igual ou melhor (idempotente; o chamador, e não esta função,
     /// decide o que fazer com o sinal). Prova vencida é recusada ao gravar, mas a já gravada **não** é apagada
     /// ao vencer.
     ///
@@ -234,7 +234,11 @@ impl Provider {
     /// **Custo:** o caminho de gravação pode esperar até 5 s pelo lock de outro processo (o `busy_timeout`
     /// padrão do rusqlite 0.37, `inner_connection.rs`; o `open_db` não o muda) e depois vira `Error::Storage`
     /// (`SQLITE_BUSY`): falha fechada, nunca um `Ok(KeptBetter)` por não ter conseguido gravar.
-    pub(crate) fn store_freshness(&self, proof: &Freshness, now: u64) -> Result<Stored, Error> {
+    pub(crate) fn store_freshness(
+        &self,
+        proof: &Freshness,
+        now: u64,
+    ) -> Result<StoreOutcome, Error> {
         if now == 0 {
             return Err(kin_identity::Error::InvalidFreshness.into());
         }
@@ -246,7 +250,7 @@ impl Provider {
         let rank = (proof.issuer.created_at, proof.issued_at);
         // Caminho rápido, sem lock: a guardada, se legível, é igual ou melhor.
         if kept_against(&self.conn, identity, rank)? == Kept::AtLeastAsGood {
-            return Ok(Stored::KeptBetter);
+            return Ok(StoreOutcome::KeptBetter);
         }
         #[cfg(test)]
         self.at_seam(Seam::UnlockedRead);
@@ -264,7 +268,7 @@ impl Provider {
         // mudado a linha entre as duas.
         let kept = kept_against(&tx, identity, rank)?;
         if kept == Kept::AtLeastAsGood {
-            return Ok(Stored::KeptBetter);
+            return Ok(StoreOutcome::KeptBetter);
         }
         #[cfg(test)]
         self.at_seam(Seam::LockedReread);
@@ -278,9 +282,9 @@ impl Provider {
         self.at_seam(Seam::Inserted);
         tx.commit().map_err(Error::storage)?;
         Ok(if kept == Kept::Unreadable {
-            Stored::WrittenOverUnreadable
+            StoreOutcome::WrittenOverUnreadable
         } else {
-            Stored::Written
+            StoreOutcome::Written
         })
     }
 
@@ -869,7 +873,7 @@ mod tests {
         assert!(provider.freshness(&ana.id()).unwrap().is_none());
         assert_eq!(
             provider.store_freshness(&ana_proof, NOW).unwrap(),
-            Stored::Written
+            StoreOutcome::Written
         );
 
         assert_eq!(provider.freshness(&ana.id()).unwrap(), Some(ana_proof));
@@ -883,12 +887,12 @@ mod tests {
         let ana_proof = proof(&authority_of(&ana), NOW, 3600);
         assert_eq!(
             provider.store_freshness(&ana_proof, NOW).unwrap(),
-            Stored::Written
+            StoreOutcome::Written
         );
 
         assert_eq!(
             provider.store_freshness(&ana_proof, NOW).unwrap(),
-            Stored::KeptBetter
+            StoreOutcome::KeptBetter
         );
 
         assert_eq!(freshness_rows(&provider), 1);
@@ -930,7 +934,7 @@ mod tests {
             provider
                 .store_freshness(&proof(&ana, NOW - 100, 101), NOW)
                 .unwrap(),
-            Stored::Written
+            StoreOutcome::Written
         );
     }
 
@@ -954,7 +958,7 @@ mod tests {
             provider
                 .store_freshness(&proof(&ana, NOW + 300, 3600), NOW)
                 .unwrap(),
-            Stored::Written
+            StoreOutcome::Written
         );
     }
 
@@ -984,7 +988,7 @@ mod tests {
             provider
                 .store_freshness(&proof(&edge, NOW, 3600), NOW)
                 .unwrap(),
-            Stored::Written
+            StoreOutcome::Written
         );
     }
 
@@ -1019,11 +1023,11 @@ mod tests {
         let provider = Provider::open(None, None).unwrap();
         assert_eq!(
             provider.store_freshness(&from_new, NOW + 100).unwrap(),
-            Stored::Written
+            StoreOutcome::Written
         );
         assert_eq!(
             provider.store_freshness(&from_old, NOW + 100).unwrap(),
-            Stored::KeptBetter
+            StoreOutcome::KeptBetter
         );
         assert_eq!(
             provider.freshness(&master.id()).unwrap(),
@@ -1034,11 +1038,11 @@ mod tests {
         let provider = Provider::open(None, None).unwrap();
         assert_eq!(
             provider.store_freshness(&from_old, NOW + 100).unwrap(),
-            Stored::Written
+            StoreOutcome::Written
         );
         assert_eq!(
             provider.store_freshness(&from_new, NOW + 100).unwrap(),
-            Stored::Written
+            StoreOutcome::Written
         );
         assert_eq!(provider.freshness(&master.id()).unwrap(), Some(from_new));
         assert_eq!(freshness_rows(&provider), 1);
@@ -1057,12 +1061,12 @@ mod tests {
         );
         assert_eq!(
             provider.store_freshness(&first, NOW + 20).unwrap(),
-            Stored::Written
+            StoreOutcome::Written
         );
 
         assert_eq!(
             provider.store_freshness(&older, NOW + 20).unwrap(),
-            Stored::KeptBetter
+            StoreOutcome::KeptBetter
         );
         assert_eq!(
             provider.freshness(&master.id()).unwrap(),
@@ -1070,7 +1074,7 @@ mod tests {
         );
         assert_eq!(
             provider.store_freshness(&later, NOW + 20).unwrap(),
-            Stored::Written
+            StoreOutcome::Written
         );
         assert_eq!(provider.freshness(&master.id()).unwrap(), Some(later));
         assert_eq!(freshness_rows(&provider), 1);
@@ -1086,7 +1090,7 @@ mod tests {
             let provider = Provider::open(Some(&path), None).unwrap();
             assert_eq!(
                 provider.store_freshness(&ana_proof, NOW).unwrap(),
-                Stored::Written
+                StoreOutcome::Written
             );
         }
 
@@ -1131,13 +1135,22 @@ mod tests {
         );
         let now = NOW + 20;
 
-        assert_eq!(a.store_freshness(&mid, now).unwrap(), Stored::Written);
-        assert_eq!(b.store_freshness(&low, now).unwrap(), Stored::KeptBetter);
+        assert_eq!(a.store_freshness(&mid, now).unwrap(), StoreOutcome::Written);
+        assert_eq!(
+            b.store_freshness(&low, now).unwrap(),
+            StoreOutcome::KeptBetter
+        );
         assert_eq!(a.freshness(&master.id()).unwrap(), Some(mid.clone()));
         assert_eq!(b.freshness(&master.id()).unwrap(), Some(mid));
 
-        assert_eq!(b.store_freshness(&high, now).unwrap(), Stored::Written);
-        assert_eq!(a.store_freshness(&low, now).unwrap(), Stored::KeptBetter);
+        assert_eq!(
+            b.store_freshness(&high, now).unwrap(),
+            StoreOutcome::Written
+        );
+        assert_eq!(
+            a.store_freshness(&low, now).unwrap(),
+            StoreOutcome::KeptBetter
+        );
         assert_eq!(a.freshness(&master.id()).unwrap(), Some(high.clone()));
         assert_eq!(b.freshness(&master.id()).unwrap(), Some(high));
         assert_eq!(freshness_rows(&a), 1);
@@ -1173,7 +1186,10 @@ mod tests {
             proof(&authority, NOW + 20, 3600),
         );
         let now = NOW + 20;
-        assert_eq!(a.store_freshness(&kept, now).unwrap(), Stored::Written);
+        assert_eq!(
+            a.store_freshness(&kept, now).unwrap(),
+            StoreOutcome::Written
+        );
         // Outra identidade, sem linha; e uma terceira, com linha ilegível.
         let empty = proof(&authority_of(&StandaloneIdentity::generate()), NOW, 3600);
         let broken_owner = StandaloneIdentity::generate();
@@ -1189,7 +1205,7 @@ mod tests {
         let mut problems = Vec::new();
         for (name, attempt) in [("worse", &worse), ("equal", &kept)] {
             let got = b.store_freshness(attempt, now);
-            if !matches!(got, Ok(Stored::KeptBetter)) {
+            if !matches!(got, Ok(StoreOutcome::KeptBetter)) {
                 problems.push(format!("{name}: esperava Ok(KeptBetter), veio {got:?}"));
             }
         }
@@ -1207,8 +1223,14 @@ mod tests {
         assert_eq!(a.freshness(&master.id()).unwrap(), Some(kept));
         a.conn.execute_batch("ROLLBACK").unwrap();
 
-        assert_eq!(b.store_freshness(&better, now).unwrap(), Stored::Written);
-        assert_eq!(b.store_freshness(&worse, now).unwrap(), Stored::KeptBetter);
+        assert_eq!(
+            b.store_freshness(&better, now).unwrap(),
+            StoreOutcome::Written
+        );
+        assert_eq!(
+            b.store_freshness(&worse, now).unwrap(),
+            StoreOutcome::KeptBetter
+        );
         assert_eq!(a.freshness(&master.id()).unwrap(), Some(better));
     }
 
@@ -1245,7 +1267,10 @@ mod tests {
         let master = StandaloneIdentity::generate();
         let valid = proof(&authority_created_at(&master, 1_000), NOW, 3600);
 
-        assert_eq!(a.store_freshness(&valid, NOW).unwrap(), Stored::Written);
+        assert_eq!(
+            a.store_freshness(&valid, NOW).unwrap(),
+            StoreOutcome::Written
+        );
 
         let seen = seen.borrow();
         for wanted in [Seam::LockedReread, Seam::Inserted] {
@@ -1287,7 +1312,7 @@ mod tests {
             if point == Seam::UnlockedRead {
                 assert_eq!(
                     other.store_freshness(&racing, now).unwrap(),
-                    Stored::Written
+                    StoreOutcome::Written
                 );
             }
         });
@@ -1295,7 +1320,7 @@ mod tests {
         let result = a.store_freshness(&mid, now);
 
         assert!(calls.borrow().contains(&Seam::UnlockedRead), "{calls:?}");
-        assert!(matches!(result, Ok(Stored::KeptBetter)), "{result:?}");
+        assert!(matches!(result, Ok(StoreOutcome::KeptBetter)), "{result:?}");
         assert_eq!(a.freshness(&master.id()).unwrap(), Some(high));
     }
 
@@ -1325,13 +1350,13 @@ mod tests {
                 "no row, then garbage",
                 None,
                 vec![0u8],
-                Stored::WrittenOverUnreadable,
+                StoreOutcome::WrittenOverUnreadable,
             ),
             (
                 "garbage, then a readable lower rank",
                 Some(vec![0u8]),
                 low.to_bytes(),
-                Stored::Written,
+                StoreOutcome::Written,
             ),
         ];
         let mut problems: Vec<String> = Vec::new();
@@ -1413,7 +1438,7 @@ mod tests {
             let other_proof = proof(&authority_of(&other), NOW, 3600);
             assert_eq!(
                 provider.store_freshness(&other_proof, NOW).unwrap(),
-                Stored::Written
+                StoreOutcome::Written
             );
             provider
                 .conn
@@ -1431,7 +1456,7 @@ mod tests {
             }
 
             let stored = provider.store_freshness(&valid, NOW);
-            if !matches!(stored, Ok(Stored::WrittenOverUnreadable)) {
+            if !matches!(stored, Ok(StoreOutcome::WrittenOverUnreadable)) {
                 problems.push(format!("{name}: store_freshness: {stored:?}"));
             }
             if provider.freshness(&master.id()).ok().flatten().as_ref() != Some(&valid) {
@@ -1445,7 +1470,7 @@ mod tests {
             }
             // Com a linha boa de volta, o rank volta a valer: uma prova pior não a desloca.
             let worse = provider.store_freshness(&proof(&authority, NOW - 10, 3600), NOW);
-            if !matches!(worse, Ok(Stored::KeptBetter)) {
+            if !matches!(worse, Ok(StoreOutcome::KeptBetter)) {
                 problems.push(format!("{name}: prova pior depois da troca: {worse:?}"));
             }
         }

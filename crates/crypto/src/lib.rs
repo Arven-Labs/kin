@@ -23,4 +23,4 @@ pub use db::{DbKind, check_db, db_kind, migrate_to_encrypted, open_db};
 pub use device::CryptoDevice;
 pub use error::Error;
 pub use pending::{PAIR_REQUEST_TTL_SECS, PendingDevice};
-pub use provider::Stored;
+pub use provider::StoreOutcome;
