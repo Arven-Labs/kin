@@ -201,6 +201,21 @@ struct ResendCursor {
     head: DeviceRevocation,
 }
 
+/// Esqueleto (P41 l): o comportamento antigo, avanço fixo de um lote cheio; a extração da decisão a corrige.
+#[allow(dead_code)]
+fn cursor_after(
+    skip: usize,
+    _sent: usize,
+    _batch_len: usize,
+    _list_len: usize,
+    head: &DeviceRevocation,
+) -> Option<ResendCursor> {
+    Some(ResendCursor {
+        next: skip + REVOCATIONS_RESEND_MAX,
+        head: head.clone(),
+    })
+}
+
 /// Por que uma conversa é derrubada (P30 3e-ii-b, ADR 0032): decide o texto do `SendFailed` e o evento.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reason {
@@ -12449,31 +12464,71 @@ mod tests {
         assert_eq!(third, newest[0..4].to_vec(), "3º reenvio: recomeça");
     }
 
-    /// Um cursor que ficou além do fim da lista (aqui montado à mão, com o primeiro tombstone verdadeiro) não
-    /// pode fatiar além do fim nem mandar um lote vazio: o reenvio recomeça do início, sem pânico.
+    /// Um cursor que ficou no fim da lista ou além dele (aqui montado à mão, com o primeiro tombstone
+    /// verdadeiro) não pode fatiar além do fim nem mandar um lote vazio: o reenvio recomeça do início, sem
+    /// pânico. `9` é a borda (`next == tamanho da lista`: o lote sairia vazio e o cursor ficaria preso) e `99`
+    /// vai além. Cada volta com uma fixture nova, o `assert` dentro do laço.
     #[tokio::test]
-    async fn a_cursor_past_the_end_of_the_list_restarts_the_resend_without_panicking() {
-        let Fanout {
-            mut bia,
-            bia_key,
-            ana: (ana_peer, mut ana_raw),
-            ..
-        } = fanout();
-        let newest = newest_first(&store_and_keep(&bia, &bia_key, 9));
-        bia.revocations_cursor.insert(
-            ana_peer,
-            ResendCursor {
-                next: 99,
-                head: newest[0].clone(),
-            },
-        );
+    async fn a_cursor_at_or_past_the_end_of_the_list_restarts_the_resend_without_panicking() {
+        for next in [9, 99] {
+            let Fanout {
+                mut bia,
+                bia_key,
+                ana: (ana_peer, mut ana_raw),
+                ..
+            } = fanout();
+            let newest = newest_first(&store_and_keep(&bia, &bia_key, 9));
+            bia.revocations_cursor.insert(
+                ana_peer,
+                ResendCursor {
+                    next,
+                    head: newest[0].clone(),
+                },
+            );
 
-        let got = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
+            let got = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
 
-        assert_eq!(got, newest[0..4].to_vec(), "recomeça do início");
-        let cursor = &bia.revocations_cursor[&ana_peer];
-        assert_eq!(cursor.next, 4);
-        assert_eq!(cursor.head, newest[0]);
+            assert_eq!(
+                got,
+                newest[0..4].to_vec(),
+                "cursor em {next}: recomeça do início"
+            );
+            let cursor = &bia.revocations_cursor[&ana_peer];
+            assert_eq!(cursor.next, 4, "cursor em {next}");
+            assert_eq!(cursor.head, newest[0], "cursor em {next}");
+        }
+    }
+
+    /// A decisão do cursor depois de um lote, sem rede: `next` anda pelo número de itens ENVIADOS (uma falha
+    /// no meio do lote o deixa menor que um lote cheio) e o cursor só some se o lote esgotou a lista E saiu
+    /// inteiro. Colunas: (começo do lote, enviados, tamanho do lote, tamanho da lista) → o `next` esperado.
+    #[test]
+    fn the_cursor_after_a_batch_advances_by_what_was_sent_and_ends_with_the_list() {
+        let head = revocation_by(&StandaloneIdentity::generate()).0;
+        let cases = [
+            (0, 2, 4, 9, Some(2)),
+            (4, 2, 4, 9, Some(6)),
+            (4, 4, 4, 9, Some(8)),
+            (8, 1, 1, 9, None),
+            (8, 1, 2, 10, Some(9)),
+            (4, 4, 4, 8, None),
+            (4, 3, 4, 8, Some(7)),
+        ];
+        let mut failures = Vec::new();
+
+        for (skip, sent, batch_len, list_len, expected) in cases {
+            let got = cursor_after(skip, sent, batch_len, list_len, &head);
+            let label = format!("({skip}, {sent}, {batch_len}, {list_len})");
+            if got.as_ref().map(|c| c.next) != expected {
+                let next = got.as_ref().map(|c| c.next);
+                failures.push(format!("{label}: esperava {expected:?}, veio {next:?}"));
+            }
+            if got.as_ref().is_some_and(|c| c.head != head) {
+                failures.push(format!("{label}: o cursor perdeu o `head`"));
+            }
+        }
+
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// Um reenvio barrado pelo intervalo (`revocation_resend_gap`) não sai e NÃO move o cursor: com o intervalo
@@ -12534,9 +12589,10 @@ mod tests {
             "a cifra falhou: nada saiu"
         );
         let after_failure = events(&mut bia);
-        assert!(
-            dropped_for_pending_proposal(&after_failure, peer),
-            "{after_failure:?}"
+        assert_eq!(
+            dropped_count_for_pending_proposal(&after_failure, peer),
+            1,
+            "o lote para na 1ª falha: exatamente um Dropped, {after_failure:?}"
         );
         assert!(
             !bia.revocations_cursor.contains_key(&peer),
@@ -13120,12 +13176,20 @@ mod tests {
         );
     }
 
+    /// Quantas vezes o `Chat` descartou algo de `peer` por causa da cifra recusada (proposta pendente).
+    fn dropped_count_for_pending_proposal(events: &[ChatEvent], peer: PeerId) -> usize {
+        events
+            .iter()
+            .filter(|e| {
+                matches!(e, ChatEvent::Dropped { peer: p, reason }
+                    if *p == peer && reason.contains("pending proposal"))
+            })
+            .count()
+    }
+
     /// O `Chat` descartou algo de `peer` por causa da cifra recusada (proposta pendente)?
     fn dropped_for_pending_proposal(events: &[ChatEvent], peer: PeerId) -> bool {
-        events.iter().any(|e| {
-            matches!(e, ChatEvent::Dropped { peer: p, reason }
-                if *p == peer && reason.contains("pending proposal"))
-        })
+        dropped_count_for_pending_proposal(events, peer) > 0
     }
 
     /// Reenvio da prova com a cifra falhando: nada sai, o `Chat` descarta (`Dropped`, pela causa certa) e o
