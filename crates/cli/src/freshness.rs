@@ -506,7 +506,10 @@ impl Warned {
         let mut seen = HashSet::new();
         identities
             .into_iter()
-            .filter(|identity| seen.insert(identity.to_base58()))
+            .filter(|identity| {
+                seen.insert(identity.to_base58());
+                true
+            })
             .filter_map(|identity| {
                 let reading = read(identity);
                 self.check(identity, reading, now)
