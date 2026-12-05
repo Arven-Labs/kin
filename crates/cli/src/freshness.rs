@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use kin_chat::{Chat, FreshnessBroadcast, FreshnessReport};
+use kin_chat::{Chat, Divergence, FreshnessBroadcast, FreshnessReport};
 use kin_identity::{AuthorityIdentity, DeviceRevocation, Freshness, IdentityId};
 
 use crate::keys::LocalIdentity;
@@ -337,68 +337,138 @@ fn issue(
     }
 }
 
-// --- 4e: aviso de prova vencida ou atrasada (ESQUELETO: compila e falha por asserção) ---
+// --- 4e: aviso de prova vencida ou atrasada (P30, ADR 0048) ---
+//
+// O vencimento é o relógio passando, não um evento: um tique do `main` lê o ESTADO da prova que este device
+// guarda de cada identidade que viu (`Chat::freshness_of`) e compara com o que já avisou. Só avisa; nada
+// é bloqueado (ADR 0048, decisão 3).
 
-/// Em que pé está a prova que **eu** guardo de uma identidade (P30 4e).
-#[allow(dead_code)]
+/// Em que pé está a prova que **eu** guardo de uma identidade.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Standing {
+    /// Nada a dizer: a prova vale e o resumo bate, ou a divergência é ambígua (`LocalAhead`).
     Ok,
+    /// A prova que guardo venceu. Tem precedência: com o primário parado, `matches` pode ficar `false` para
+    /// sempre e isso não diz nada de tombstone.
     Expired,
+    /// A prova vale, mas o resumo dela diz que falta ao menos um tombstone aqui (`LocalBehind`).
     Behind,
 }
 
-#[allow(dead_code)]
-pub fn standing_of(_report: &FreshnessReport) -> Standing {
-    Standing::Ok
+/// O pé da prova a partir do relatório do `Chat`.
+pub fn standing_of(report: &FreshnessReport) -> Standing {
+    if report.expired {
+        Standing::Expired
+    } else if report.divergence() == Divergence::LocalBehind {
+        Standing::Behind
+    } else {
+        Standing::Ok
+    }
 }
 
-#[allow(dead_code)]
-pub fn days_expired(_not_after: u64, _now: u64) -> u64 {
-    0
+/// Dias inteiros (para baixo) desde `not_after`. Relógio atrás do vencimento dá 0, sem estourar.
+pub fn days_expired(not_after: u64, now: u64) -> u64 {
+    now.saturating_sub(not_after) / 86_400
 }
 
-#[allow(dead_code)]
-pub fn expired_notice(_identity: &str, _days: u64) -> String {
-    String::new()
+/// A prova que **eu** guardo de `identity` venceu. Não diz que a identidade foi comprometida, nem que o
+/// primário está fora, nem que falta tombstone. O que a faz sumir é o primário mandar uma prova nova.
+pub fn expired_notice(identity: &str, days: u64) -> String {
+    let since = match days {
+        0 => "há menos de 1 dia".to_string(),
+        1 => "há 1 dia".to_string(),
+        n => format!("há {n} dias"),
+    };
+    format!(
+        "(a prova de frescor de {identity} que guardo venceu {since}; nada foi bloqueado e a conversa segue. \
+         O aviso some quando o primário dessa identidade, com o kin aberto, me mandar uma prova nova: ele \
+         reemite a cada 24 h e reenvia ao conectar. Sem isso, volta quando eu reiniciar o kin e reconectar com \
+         ela)"
+    )
 }
 
-#[allow(dead_code)]
-pub fn behind_notice(_identity: &str) -> String {
-    String::new()
+/// O resumo da prova de `identity` diz que há ao menos um tombstone que **este** device não tem. Não diz
+/// qual nem de quem.
+pub fn behind_notice(identity: &str) -> String {
+    format!(
+        "(a prova de frescor de {identity} diz que há ao menos um tombstone (device revogado) que este device \
+         ainda não tem; nada foi bloqueado. O aviso some quando o tombstone chegar, por push ou reenvio ao \
+         conectar)"
+    )
 }
 
-#[allow(dead_code)]
-pub fn unreadable_notice(_identity: &str, _reason: &str) -> String {
-    String::new()
+/// Não deu para ler a prova de `identity`: falha fechada, que não vira "tudo certo".
+pub fn unreadable_notice(identity: &str, reason: &str) -> String {
+    format!(
+        "(não consegui ler a prova de frescor de {identity}: {reason}; sem aviso de vencimento para ela até a \
+         leitura voltar)"
+    )
 }
 
-/// O que já avisei nesta execução, por identidade.
-#[allow(dead_code)]
+/// O que já avisei nesta execução, por identidade (base58). Em memória: reiniciar o kin reavisa.
 #[derive(Debug, Default)]
 pub struct Warned {
+    /// O último estado avisado (`Expired` ou `Behind`); `Ok` não fica guardado.
     marks: HashMap<String, Standing>,
+    /// Identidades cuja última leitura falhou e já foi dita.
     unreadable: HashSet<String>,
 }
 
-#[allow(dead_code)]
 impl Warned {
+    /// Uma leitura de `identity` (`Chat::freshness_of`, já com o erro em texto) e o relógio `now` (para os
+    /// dias). Devolve a linha a imprimir, se houver. Avisa na **transição** para `Expired` ou `Behind`; o mesmo
+    /// estado não repete; voltar a `Ok` (ou a "sem prova") limpa a marca. Erro de leitura mantém a marca e diz
+    /// uma vez que não leu.
     pub fn check(
         &mut self,
-        _identity: &IdentityId,
-        _reading: Result<Option<FreshnessReport>, String>,
-        _now: u64,
+        identity: &IdentityId,
+        reading: Result<Option<FreshnessReport>, String>,
+        now: u64,
     ) -> Option<String> {
-        None
+        let key = identity.to_base58();
+        let report = match reading {
+            Err(reason) => {
+                return self
+                    .unreadable
+                    .insert(key.clone())
+                    .then(|| unreadable_notice(&key, &reason));
+            }
+            Ok(None) => {
+                self.marks.remove(&key);
+                self.unreadable.remove(&key);
+                return None;
+            }
+            Ok(Some(report)) => report,
+        };
+        self.unreadable.remove(&key);
+        let standing = standing_of(&report);
+        if standing == Standing::Ok {
+            self.marks.remove(&key);
+            return None;
+        }
+        if self.marks.insert(key.clone(), standing) == Some(standing) {
+            return None;
+        }
+        Some(match standing {
+            Standing::Expired => expired_notice(&key, days_expired(report.not_after, now)),
+            _ => behind_notice(&key),
+        })
     }
 
+    /// `check` para cada identidade, lendo do `chat`. É o que o tique do `main` chama.
     pub fn check_contacts<'a>(
         &mut self,
-        _chat: &Chat,
-        _identities: impl IntoIterator<Item = &'a IdentityId>,
-        _now: u64,
+        chat: &Chat,
+        identities: impl IntoIterator<Item = &'a IdentityId>,
+        now: u64,
     ) -> Vec<String> {
-        Vec::new()
+        identities
+            .into_iter()
+            .filter_map(|identity| {
+                let reading = chat.freshness_of(identity).map_err(|e| e.to_string());
+                self.check(identity, reading, now)
+            })
+            .collect()
     }
 }
 

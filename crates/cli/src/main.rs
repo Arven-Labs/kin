@@ -40,7 +40,9 @@
 //! frescor** da identidade (ADR 0048): ao subir e depois que passa 1 dia (relógio de parede, conferido a cada
 //! 10 min), válida por 7 dias, com o resumo dos tombstones; `/freshness` a reemite na hora (no máximo um a
 //! cada 15 s) e um `/revoke` bem-sucedido a reemite sozinho, para o resumo contar o tombstone novo. Só o
-//! primário emite (nos demais, `/freshness` diz isso).
+//! primário emite (nos demais, `/freshness` diz isso). Todo device avisa (a cada 10 min, uma vez por estado)
+//! quando a prova que guarda de uma identidade vista nesta execução venceu ou diz que falta um tombstone
+//! (P30 4e); só avisa, nada é bloqueado.
 //! Device pareado sem copiar a mestra: `kin pair request/answer/accept` (ADR 0020) e depois `kin --data-dir DIR`
 //! normal; o diretório com `primary.id` abre como device da identidade do primário (ADR 0021).
 //! O `/pair` antigo (copiar a chave mestra por `kin://pair/...` e `--pair`) foi **removido** (ADR 0035): a CLI no modo
@@ -704,10 +706,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let is_primary = matches!(identity, keys::LocalIdentity::Primary(_));
     let mut emitter = freshness::Emitter::default();
     let mut freshness_tick = tokio::time::interval(freshness::CHECK_EVERY);
+    // Aviso de prova vencida ou atrasada (P30 4e): vale para todo device, e só olha as identidades vistas
+    // nesta execução (`met`); não há lista de identidades com prova no store.
+    let mut warned = freshness::Warned::default();
+    let mut warn_tick = tokio::time::interval(freshness::CHECK_EVERY);
 
     loop {
         tokio::select! {
             event = chat.next_event() => on_event(event, &mut current, &mut seen, &mut met, &own),
+            _ = warn_tick.tick() => {
+                for line in warned.check_contacts(&chat, met.iter().map(|(_, id)| id), now_secs()) {
+                    println!("{line}");
+                }
+            }
             _ = freshness_tick.tick(), if is_primary => {
                 if let Some(line) = emitter.emit_if_due(&mut chat, &identity, now_secs()) {
                     println!("{line}");
