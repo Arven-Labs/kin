@@ -496,6 +496,7 @@ impl Warned {
         mut read: impl FnMut(&IdentityId) -> Result<Option<FreshnessReport>, String>,
     ) -> Vec<String> {
         if now == 0 {
+            self.marks.clear();
             return if std::mem::replace(&mut self.clock_noted, true) {
                 Vec::new()
             } else {
