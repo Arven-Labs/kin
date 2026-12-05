@@ -495,7 +495,7 @@ impl Warned {
         now: u64,
         mut read: impl FnMut(&IdentityId) -> Result<Option<FreshnessReport>, String>,
     ) -> Vec<String> {
-        if now == 0 {
+        if now == u64::MAX {
             return if std::mem::replace(&mut self.clock_noted, true) {
                 Vec::new()
             } else {
