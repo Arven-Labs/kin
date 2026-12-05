@@ -20,7 +20,9 @@ pub const TTL_SECS: u64 = kin_identity::MAX_TTL_SECS;
 /// Depois de quanto tempo, pelo relógio de parede, a prova emitida está devida para reemissão.
 pub const REISSUE_SECS: u64 = 24 * 60 * 60;
 
-/// De quanto em quanto tempo o laço do `main` confere se a reemissão está devida. Curto de propósito: o
+/// De quanto em quanto tempo o laço do `main` confere se a reemissão está devida **e** se a prova guardada
+/// de algum contato venceu (aviso da 4e; o primeiro aviso só sai no tique seguinte a conhecer o contato,
+/// até 10 min depois). Curto de propósito: o
 /// `tokio::time::interval` conta pelo relógio monotônico do processo (`tokio::time::Instant` embrulha
 /// `std::time::Instant`, `tokio-1.54.1/src/time/instant.rs`; no Linux o `std` lê `CLOCK_MONOTONIC`,
 /// `library/std/src/sys/time/unix.rs`), e esse relógio **não conta a suspensão** da máquina (isto é do
@@ -371,8 +373,11 @@ pub fn days_expired(not_after: u64, now: u64) -> u64 {
     now.saturating_sub(not_after) / 86_400
 }
 
-/// A prova que **eu** guardo de `identity` venceu. Não diz que a identidade foi comprometida, nem que o
-/// primário está fora, nem que falta tombstone. O que a faz sumir é o primário mandar uma prova nova.
+/// A prova que **eu** guardo de `identity` venceu, pelo relógio deste computador. Não diz que a identidade
+/// foi comprometida, nem que o primário está fora, nem que falta tombstone. O que a faz sumir: eu conectado
+/// ao **primário** dessa identidade (um device pareado não entrega prova, P41 n), com o kin dele aberto e ele
+/// me aceitando (`accepts_identity` no `chat`: se ele me deu `/untrust`, a prova não chega), e a entrega é
+/// só a quem está conectado (P41 p). `/untrust` dela também tira o aviso (`freshness_of` devolve `None`).
 pub fn expired_notice(identity: &str, days: u64) -> String {
     let since = match days {
         0 => "há menos de 1 dia".to_string(),
@@ -380,21 +385,29 @@ pub fn expired_notice(identity: &str, days: u64) -> String {
         n => format!("há {n} dias"),
     };
     format!(
-        "(a prova de frescor de {identity} que guardo venceu {since}; nada foi bloqueado e a conversa segue. \
-         O aviso some quando o primário dessa identidade, com o kin aberto, me mandar uma prova nova: ele \
-         reemite a cada 24 h e reenvia ao conectar. Sem isso, volta quando eu reiniciar o kin e reconectar com \
-         ela)"
+        "(a prova de frescor de {identity} que guardo venceu {since}, pelo relógio deste computador; nada foi \
+         bloqueado e a conversa segue. O aviso some quando eu estiver conectado ao primário dessa identidade, \
+         com o kin dele aberto e me aceitando, e ele me mandar uma prova nova (reemite a cada 24 h e reenvia \
+         ao conectar); /untrust dessa identidade também o tira. Sem isso, volta quando eu reiniciar o kin e \
+         reconectar)"
     )
 }
 
 /// O resumo da prova de `identity` diz que há ao menos um tombstone que **este** device não tem. Não diz
-/// qual nem de quem.
+/// qual nem de quem. O reenvio ao conectar é em lotes de 4 e espaçado (`REVOCATIONS_RESEND_MAX` e
+/// `revocation_resend_gap` no `chat`), então pode ser preciso reconectar mais de uma vez.
 pub fn behind_notice(identity: &str) -> String {
     format!(
         "(a prova de frescor de {identity} diz que há ao menos um tombstone (device revogado) que este device \
          ainda não tem; nada foi bloqueado. O aviso some quando o tombstone chegar, por push ou reenvio ao \
-         conectar)"
+         conectar; o reenvio é em lotes de 4 e espaçado, então pode ser preciso reconectar mais de uma vez)"
     )
+}
+
+/// O relógio do sistema devolveu 0: sem leitura nem aviso de vencimento até ele voltar.
+pub fn clock_notice() -> String {
+    "(o relógio do sistema devolveu 0: sem aviso de vencimento da prova de frescor até ele voltar)"
+        .into()
 }
 
 /// Não deu para ler a prova de `identity`: falha fechada, que não vira "tudo certo".
@@ -412,6 +425,8 @@ pub struct Warned {
     marks: HashMap<String, Standing>,
     /// Identidades cuja última leitura falhou e já foi dita.
     unreadable: HashSet<String>,
+    /// O relógio em 0 já foi dito (volta a `false` quando o relógio volta).
+    clock_noted: bool,
 }
 
 impl Warned {
@@ -462,10 +477,35 @@ impl Warned {
         identities: impl IntoIterator<Item = &'a IdentityId>,
         now: u64,
     ) -> Vec<String> {
+        self.check_all(identities, now, |identity| {
+            chat.freshness_of(identity).map_err(|e| e.to_string())
+        })
+    }
+
+    /// O laço de `check_contacts` com a leitura injetada (o teste não precisa de um `Chat` com relógio
+    /// controlado). Cada identidade é lida **uma vez** por varredura (`met` repete a identidade por device).
+    /// Relógio em 0 (`now == 0`): uma linha só, e nenhuma leitura (o `Chat` a recusaria para cada identidade
+    /// com um erro que não diz a causa).
+    pub fn check_all<'a>(
+        &mut self,
+        identities: impl IntoIterator<Item = &'a IdentityId>,
+        now: u64,
+        mut read: impl FnMut(&IdentityId) -> Result<Option<FreshnessReport>, String>,
+    ) -> Vec<String> {
+        if now == 0 {
+            return if std::mem::replace(&mut self.clock_noted, true) {
+                Vec::new()
+            } else {
+                vec![clock_notice()]
+            };
+        }
+        self.clock_noted = false;
+        let mut seen = HashSet::new();
         identities
             .into_iter()
+            .filter(|identity| seen.insert(identity.to_base58()))
             .filter_map(|identity| {
-                let reading = chat.freshness_of(identity).map_err(|e| e.to_string());
+                let reading = read(identity);
                 self.check(identity, reading, now)
             })
             .collect()
@@ -1473,6 +1513,9 @@ mod tests {
         assert!(notice.contains("primário"), "{notice}");
         assert!(notice.contains("aberto"), "{notice}");
         assert!(notice.contains("24 h"), "{notice}");
+        assert!(notice.contains("me aceitando"), "{notice}");
+        assert!(notice.contains("/untrust"), "{notice}");
+        assert!(notice.contains("relógio deste computador"), "{notice}");
     }
 
     #[test]
@@ -1483,6 +1526,8 @@ mod tests {
         assert!(notice.contains("ainda não tem"), "{notice}");
         assert!(notice.contains("nada foi bloqueado"), "{notice}");
         assert!(notice.contains("push ou reenvio"), "{notice}");
+        assert!(notice.contains("lotes de 4"), "{notice}");
+        assert!(notice.contains("mais de uma vez"), "{notice}");
         assert!(!notice.contains("venceu"), "{notice}");
     }
 
@@ -1571,6 +1616,7 @@ mod tests {
             (vec![expired(), broken(), expired()], "EU-"),
             (vec![broken(), broken(), broken()], "U--"),
             (vec![broken(), in_sync(), broken()], "U-U"),
+            (vec![broken(), Ok(None), broken()], "U-U"),
             (vec![broken(), expired()], "UE"),
         ];
         let mut failed = Vec::new();
@@ -1596,6 +1642,72 @@ mod tests {
         assert!(first.is_some_and(|l| l.contains(&a.to_base58())));
         assert!(other.is_some_and(|l| l.contains(&b.to_base58())));
         assert!(again.is_none());
+    }
+
+    /// A varredura passa o relógio dado a cada identidade (os dias saem dele) e devolve uma linha por
+    /// identidade com aviso, não só a primeira. Cada leitura traz o `not_after` de 1_000; o relógio é 3 dias
+    /// depois.
+    #[test]
+    fn the_sweep_uses_the_given_clock_for_every_identity() {
+        let (a, b, c) = (primary().id(), primary().id(), primary().id());
+        let mut warned = Warned::default();
+        let now = 1_000 + 3 * 86_400;
+
+        let lines = warned.check_all([&a, &b, &c], now, |id| {
+            if *id == c {
+                Ok(None)
+            } else {
+                Ok(Some(report(true, false, 0, 0, 1_000)))
+            }
+        });
+
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains(&a.to_base58()), "{lines:?}");
+        assert!(lines[1].contains(&b.to_base58()), "{lines:?}");
+        assert!(lines.iter().all(|l| l.contains("há 3 dias")), "{lines:?}");
+    }
+
+    /// `met` repete a identidade (um peer por device): a varredura lê cada identidade uma vez.
+    #[test]
+    fn the_sweep_reads_each_identity_once() {
+        let (a, b) = (primary().id(), primary().id());
+        let mut warned = Warned::default();
+        let mut reads = Vec::new();
+
+        warned.check_all([&a, &b, &a, &a, &b], 1_000, |id| {
+            reads.push(id.to_base58());
+            Ok(None)
+        });
+
+        assert_eq!(reads, vec![a.to_base58(), b.to_base58()]);
+    }
+
+    /// Relógio em 0: uma linha que diz isso (não "prova inválida" por identidade), nenhuma leitura, e só uma
+    /// vez; quando o relógio volta, a varredura lê de novo, e um novo 0 diz outra vez.
+    #[test]
+    fn a_clock_at_zero_says_so_once_and_reads_nothing() {
+        let (a, b) = (primary().id(), primary().id());
+        let mut warned = Warned::default();
+        let mut reads = 0;
+        let mut sweep = |warned: &mut Warned, now: u64| {
+            warned.check_all([&a, &b], now, |_| {
+                reads += 1;
+                Ok(None)
+            })
+        };
+
+        let first = sweep(&mut warned, 0);
+        let second = sweep(&mut warned, 0);
+
+        assert_eq!(first, vec![clock_notice()]);
+        assert!(second.is_empty(), "{second:?}");
+        assert!(clock_notice().contains("relógio do sistema devolveu 0"));
+        assert!(sweep(&mut warned, 1_000).is_empty());
+        assert_eq!(sweep(&mut warned, 0), vec![clock_notice()]);
+        assert_eq!(
+            reads, 2,
+            "só a varredura com relógio bom leu (2 identidades)"
+        );
     }
 
     /// O texto da linha traz os dias contados com o relógio dado.
@@ -1654,14 +1766,15 @@ mod tests {
         assert!(lines.is_empty(), "{lines:?}");
     }
 
-    /// Uma prova que vence de verdade (emitida há `TTL - 2` s, vence em 2 s; o teste espera 3 s) vira a linha
+    /// Uma prova que vence de verdade (emitida há `TTL - 3` s, vence em 3 s; o teste espera 4 s, para o
+    /// segundo truncado de `now_secs` e um CI lento não derrubarem o controle "ainda vale") vira a linha
     /// de vencida, e a linha traz o texto, uma vez só. É o único teste que usa tempo real: o relógio de
     /// `freshness_of` não é injetável.
     #[tokio::test]
     async fn a_proof_that_expires_in_a_real_chat_says_so_once() {
         let identity = primary();
         let mut chat = chat_of(&identity);
-        let reply = Emitter::default().emit(&mut chat, &identity, crate::now_secs() - TTL_SECS + 2);
+        let reply = Emitter::default().emit(&mut chat, &identity, crate::now_secs() - TTL_SECS + 3);
         assert!(
             reply.starts_with("(prova de frescor emitida"),
             "controle: {reply}"
@@ -1670,7 +1783,7 @@ mod tests {
         let before = warned.check_contacts(&chat, [&identity.id()], crate::now_secs());
         assert!(before.is_empty(), "controle: ainda vale: {before:?}");
 
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
         let lines = warned.check_contacts(&chat, [&identity.id()], crate::now_secs());
         let again = warned.check_contacts(&chat, [&identity.id()], crate::now_secs());
 
