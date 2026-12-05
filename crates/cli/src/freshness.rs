@@ -377,7 +377,10 @@ pub fn days_expired(not_after: u64, now: u64) -> u64 {
 /// foi comprometida, nem que o primário está fora, nem que falta tombstone. O que a faz sumir: eu conectado
 /// ao **primário** dessa identidade (um device pareado não entrega prova, P41 n), com o kin dele aberto e ele
 /// me aceitando (`accepts_identity` no `chat`: se ele me deu `/untrust`, a prova não chega), e a entrega é
-/// só a quem está conectado (P41 p). `/untrust` dela também tira o aviso (`freshness_of` devolve `None`).
+/// só a quem está conectado (P41 p). Para um **contato**, `/untrust` também tira o aviso (`freshness_of`
+/// devolve `None`), mas o texto não o sugere: ele apaga `contact_devices` e `expected`, um efeito grande
+/// para um aviso que diz que nada foi bloqueado; e para a identidade **própria** o `/untrust` é recusado
+/// (`Error::OwnIdentity`).
 pub fn expired_notice(identity: &str, days: u64) -> String {
     let since = match days {
         0 => "há menos de 1 dia".to_string(),
@@ -388,14 +391,14 @@ pub fn expired_notice(identity: &str, days: u64) -> String {
         "(a prova de frescor de {identity} que guardo venceu {since}, pelo relógio deste computador; nada foi \
          bloqueado e a conversa segue. O aviso some quando eu estiver conectado ao primário dessa identidade, \
          com o kin dele aberto e me aceitando, e ele me mandar uma prova nova (reemite a cada 24 h e reenvia \
-         ao conectar); /untrust dessa identidade também o tira. Sem isso, volta quando eu reiniciar o kin e \
-         reconectar)"
+         ao conectar). Sem isso, volta quando eu reiniciar o kin e reconectar)"
     )
 }
 
 /// O resumo da prova de `identity` diz que há ao menos um tombstone que **este** device não tem. Não diz
 /// qual nem de quem. O reenvio ao conectar é em lotes de 4 e espaçado (`REVOCATIONS_RESEND_MAX` e
-/// `revocation_resend_gap` no `chat`), então pode ser preciso reconectar mais de uma vez.
+/// `revocation_resend_gap` no `chat`), então pode ser preciso reconectar mais de uma vez. O "4" do texto é
+/// **escrito à mão**: a constante é privada do `chat` e nenhum teste a prende.
 pub fn behind_notice(identity: &str) -> String {
     format!(
         "(a prova de frescor de {identity} diz que há ao menos um tombstone (device revogado) que este device \
@@ -1514,7 +1517,10 @@ mod tests {
         assert!(notice.contains("aberto"), "{notice}");
         assert!(notice.contains("24 h"), "{notice}");
         assert!(notice.contains("me aceitando"), "{notice}");
-        assert!(notice.contains("/untrust"), "{notice}");
+        assert!(
+            !notice.contains("/untrust"),
+            "para a identidade própria o /untrust é recusado: {notice}"
+        );
         assert!(notice.contains("relógio deste computador"), "{notice}");
     }
 
@@ -1708,6 +1714,23 @@ mod tests {
             reads, 2,
             "só a varredura com relógio bom leu (2 identidades)"
         );
+    }
+
+    /// Com o relógio em 0 as marcas ficam como estão: a mesma prova vencida não reavisa quando o relógio
+    /// volta, e o "ilegível" já dito também não.
+    #[test]
+    fn a_clock_at_zero_leaves_the_marks_as_they_are() {
+        let (a, b) = (primary().id(), primary().id());
+        let mut warned = Warned::default();
+        let expired_a = |id: &IdentityId| if *id == a { expired() } else { broken() };
+
+        let first = warned.check_all([&a, &b], 1_000, expired_a);
+        let zero = warned.check_all([&a, &b], 0, expired_a);
+        let third = warned.check_all([&a, &b], 1_000, expired_a);
+
+        assert_eq!(first.len(), 2, "controle: {first:?}");
+        assert_eq!(zero, vec![clock_notice()]);
+        assert!(third.is_empty(), "as marcas tinham de continuar: {third:?}");
     }
 
     /// O texto da linha traz os dias contados com o relógio dado.
