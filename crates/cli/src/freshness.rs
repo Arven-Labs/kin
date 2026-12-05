@@ -359,7 +359,7 @@ pub enum Standing {
 
 /// O pé da prova a partir do relatório do `Chat`.
 pub fn standing_of(report: &FreshnessReport) -> Standing {
-    if report.expired {
+    if report.expired && report.not_after == u64::MAX {
         Standing::Expired
     } else if report.divergence() == Divergence::LocalBehind {
         Standing::Behind
