@@ -1815,4 +1815,29 @@ mod tests {
         assert!(lines[0].contains(&identity.id().to_base58()), "{lines:?}");
         assert!(again.is_empty(), "{again:?}");
     }
+
+    /// `check_contacts` repassa o `now` que recebe: os dias do texto saem dele, não do relógio do `Chat`
+    /// (que só decide SE venceu). Com a prova vencida de verdade, `now = not_after + 3 dias` dá "há 3 dias";
+    /// um `check_contacts` que ignorasse o `now` (passasse `1`, por exemplo) daria "há menos de 1 dia".
+    #[tokio::test]
+    async fn check_contacts_counts_the_days_from_the_clock_it_is_given() {
+        let identity = primary();
+        let mut chat = chat_of(&identity);
+        let reply = Emitter::default().emit(&mut chat, &identity, crate::now_secs() - TTL_SECS + 3);
+        assert!(
+            reply.starts_with("(prova de frescor emitida"),
+            "controle: {reply}"
+        );
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let report = chat.freshness_of(&identity.id()).unwrap().unwrap();
+        assert!(report.expired, "controle: a prova venceu: {report:?}");
+        let mut warned = Warned::default();
+
+        let lines = warned.check_contacts(&chat, [&identity.id()], report.not_after + 3 * 86_400);
+        let again = warned.check_contacts(&chat, [&identity.id()], report.not_after + 3 * 86_400);
+
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("venceu há 3 dias"), "{lines:?}");
+        assert!(again.is_empty(), "{again:?}");
+    }
 }
