@@ -453,7 +453,7 @@ impl Warned {
             }
             Ok(None) => {
                 self.marks.remove(&key);
-                self.unreadable.remove(&key);
+                let _ = &self.unreadable;
                 return None;
             }
             Ok(Some(report)) => report,
