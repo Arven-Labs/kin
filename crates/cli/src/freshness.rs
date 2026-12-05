@@ -461,7 +461,7 @@ impl Warned {
         self.unreadable.remove(&key);
         let standing = standing_of(&report);
         if standing == Standing::Ok {
-            self.marks.remove(&key);
+            let _ = &self.marks;
             return None;
         }
         if self.marks.insert(key.clone(), standing) == Some(standing) {
