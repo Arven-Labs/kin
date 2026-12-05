@@ -361,7 +361,7 @@ pub enum Standing {
 pub fn standing_of(report: &FreshnessReport) -> Standing {
     if report.expired {
         Standing::Expired
-    } else if report.divergence() == Divergence::LocalBehind {
+    } else if report.divergence() != Divergence::InSync {
         Standing::Behind
     } else {
         Standing::Ok
