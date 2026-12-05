@@ -6,10 +6,11 @@
 //! [`decide`]; [`Emitter`] guarda o último `issued_at` emitido e faz o efeito (monta o resumo, assina e
 //! entrega ao `Chat`).
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use kin_chat::{Chat, FreshnessBroadcast};
-use kin_identity::{AuthorityIdentity, DeviceRevocation, Freshness};
+use kin_chat::{Chat, Divergence, FreshnessBroadcast, FreshnessReport};
+use kin_identity::{AuthorityIdentity, DeviceRevocation, Freshness, IdentityId};
 
 use crate::keys::LocalIdentity;
 
@@ -19,7 +20,9 @@ pub const TTL_SECS: u64 = kin_identity::MAX_TTL_SECS;
 /// Depois de quanto tempo, pelo relógio de parede, a prova emitida está devida para reemissão.
 pub const REISSUE_SECS: u64 = 24 * 60 * 60;
 
-/// De quanto em quanto tempo o laço do `main` confere se a reemissão está devida. Curto de propósito: o
+/// De quanto em quanto tempo o laço do `main` confere se a reemissão está devida **e** se a prova guardada
+/// de algum contato venceu (aviso da 4e; o primeiro aviso só sai no tique seguinte a conhecer o contato,
+/// até 10 min depois). Curto de propósito: o
 /// `tokio::time::interval` conta pelo relógio monotônico do processo (`tokio::time::Instant` embrulha
 /// `std::time::Instant`, `tokio-1.54.1/src/time/instant.rs`; no Linux o `std` lê `CLOCK_MONOTONIC`,
 /// `library/std/src/sys/time/unix.rs`), e esse relógio **não conta a suspensão** da máquina (isto é do
@@ -333,6 +336,182 @@ fn issue(
     {
         FreshnessBroadcast::Stored => Ok(Some(proof)),
         FreshnessBroadcast::NotKept => Ok(None),
+    }
+}
+
+// --- 4e: aviso de prova vencida ou atrasada (P30, ADR 0048) ---
+//
+// O vencimento é o relógio passando, não um evento: um tique do `main` lê o ESTADO da prova que este device
+// guarda de cada identidade que viu (`Chat::freshness_of`) e compara com o que já avisou. Só avisa; nada
+// é bloqueado (ADR 0048, decisão 3).
+
+/// Em que pé está a prova que **eu** guardo de uma identidade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// Nada a dizer: a prova vale e o resumo bate, ou a divergência é ambígua (`LocalAhead`).
+    Ok,
+    /// A prova que guardo venceu. Tem precedência: com o primário parado, `matches` pode ficar `false` para
+    /// sempre e isso não diz nada de tombstone.
+    Expired,
+    /// A prova vale, mas o resumo dela diz que falta ao menos um tombstone aqui (`LocalBehind`).
+    Behind,
+}
+
+/// O pé da prova a partir do relatório do `Chat`.
+pub fn standing_of(report: &FreshnessReport) -> Standing {
+    if report.expired {
+        Standing::Expired
+    } else if report.divergence() == Divergence::LocalBehind {
+        Standing::Behind
+    } else {
+        Standing::Ok
+    }
+}
+
+/// Dias inteiros (para baixo) desde `not_after`. Relógio atrás do vencimento dá 0, sem estourar.
+pub fn days_expired(not_after: u64, now: u64) -> u64 {
+    now.saturating_sub(not_after) / 86_400
+}
+
+/// A prova que **eu** guardo de `identity` venceu, pelo relógio deste computador. Não diz que a identidade
+/// foi comprometida, nem que o primário está fora, nem que falta tombstone. O que a faz sumir: eu conectado
+/// ao **primário** dessa identidade (um device pareado não entrega prova, P41 n), com o kin dele aberto e ele
+/// me aceitando (`accepts_identity` no `chat`: se ele me deu `/untrust`, a prova não chega), e a entrega é
+/// só a quem está conectado (P41 p). Para um **contato**, `/untrust` também tira o aviso (`freshness_of`
+/// devolve `None`), mas o texto não o sugere: ele apaga `contact_devices` e `expected`, um efeito grande
+/// para um aviso que diz que nada foi bloqueado; e para a identidade **própria** o `/untrust` é recusado
+/// (`Error::OwnIdentity`).
+pub fn expired_notice(identity: &str, days: u64) -> String {
+    let since = match days {
+        0 => "há menos de 1 dia".to_string(),
+        1 => "há 1 dia".to_string(),
+        n => format!("há {n} dias"),
+    };
+    format!(
+        "(a prova de frescor de {identity} que guardo venceu {since}, pelo relógio deste computador; nada foi \
+         bloqueado e a conversa segue. O aviso some quando eu estiver conectado ao primário dessa identidade, \
+         com o kin dele aberto e me aceitando, e ele me mandar uma prova nova (reemite a cada 24 h e reenvia \
+         ao conectar). Sem isso, volta quando eu reiniciar o kin e reconectar)"
+    )
+}
+
+/// O resumo da prova de `identity` diz que há ao menos um tombstone que **este** device não tem. Não diz
+/// qual nem de quem. O reenvio ao conectar é em lotes de 4 e espaçado (`REVOCATIONS_RESEND_MAX` e
+/// `revocation_resend_gap` no `chat`), então pode ser preciso reconectar mais de uma vez. O "4" do texto é
+/// **escrito à mão**: a constante é privada do `chat` e nenhum teste a prende.
+pub fn behind_notice(identity: &str) -> String {
+    format!(
+        "(a prova de frescor de {identity} diz que há ao menos um tombstone (device revogado) que este device \
+         ainda não tem; nada foi bloqueado. O aviso some quando o tombstone chegar, por push ou reenvio ao \
+         conectar; o reenvio é em lotes de 4 e espaçado, então pode ser preciso reconectar mais de uma vez)"
+    )
+}
+
+/// O relógio do sistema devolveu 0: sem leitura nem aviso de vencimento até ele voltar.
+pub fn clock_notice() -> String {
+    "(o relógio do sistema devolveu 0: sem aviso de vencimento da prova de frescor até ele voltar)"
+        .into()
+}
+
+/// Não deu para ler a prova de `identity`: falha fechada, que não vira "tudo certo".
+pub fn unreadable_notice(identity: &str, reason: &str) -> String {
+    format!(
+        "(não consegui ler a prova de frescor de {identity}: {reason}; sem aviso de vencimento para ela até a \
+         leitura voltar)"
+    )
+}
+
+/// O que já avisei nesta execução, por identidade (base58). Em memória: reiniciar o kin reavisa.
+#[derive(Debug, Default)]
+pub struct Warned {
+    /// O último estado avisado (`Expired` ou `Behind`); `Ok` não fica guardado.
+    marks: HashMap<String, Standing>,
+    /// Identidades cuja última leitura falhou e já foi dita.
+    unreadable: HashSet<String>,
+    /// O relógio em 0 já foi dito (volta a `false` quando o relógio volta).
+    clock_noted: bool,
+}
+
+impl Warned {
+    /// Uma leitura de `identity` (`Chat::freshness_of`, já com o erro em texto) e o relógio `now` (para os
+    /// dias). Devolve a linha a imprimir, se houver. Avisa na **transição** para `Expired` ou `Behind`; o mesmo
+    /// estado não repete; voltar a `Ok` (ou a "sem prova") limpa a marca. Erro de leitura mantém a marca e diz
+    /// uma vez que não leu.
+    pub fn check(
+        &mut self,
+        identity: &IdentityId,
+        reading: Result<Option<FreshnessReport>, String>,
+        now: u64,
+    ) -> Option<String> {
+        let key = identity.to_base58();
+        let report = match reading {
+            Err(reason) => {
+                return self
+                    .unreadable
+                    .insert(key.clone())
+                    .then(|| unreadable_notice(&key, &reason));
+            }
+            Ok(None) => {
+                self.marks.remove(&key);
+                self.unreadable.remove(&key);
+                return None;
+            }
+            Ok(Some(report)) => report,
+        };
+        self.unreadable.remove(&key);
+        let standing = standing_of(&report);
+        if standing == Standing::Ok {
+            self.marks.remove(&key);
+            return None;
+        }
+        if self.marks.insert(key.clone(), standing) == Some(standing) {
+            return None;
+        }
+        Some(match standing {
+            Standing::Expired => expired_notice(&key, days_expired(report.not_after, now)),
+            _ => behind_notice(&key),
+        })
+    }
+
+    /// `check` para cada identidade, lendo do `chat`. É o que o tique do `main` chama.
+    pub fn check_contacts<'a>(
+        &mut self,
+        chat: &Chat,
+        identities: impl IntoIterator<Item = &'a IdentityId>,
+        now: u64,
+    ) -> Vec<String> {
+        self.check_all(identities, now, |identity| {
+            chat.freshness_of(identity).map_err(|e| e.to_string())
+        })
+    }
+
+    /// O laço de `check_contacts` com a leitura injetada (o teste não precisa de um `Chat` com relógio
+    /// controlado). Cada identidade é lida **uma vez** por varredura (`met` repete a identidade por device).
+    /// Relógio em 0 (`now == 0`): uma linha só, e nenhuma leitura (o `Chat` a recusaria para cada identidade
+    /// com um erro que não diz a causa).
+    pub fn check_all<'a>(
+        &mut self,
+        identities: impl IntoIterator<Item = &'a IdentityId>,
+        now: u64,
+        mut read: impl FnMut(&IdentityId) -> Result<Option<FreshnessReport>, String>,
+    ) -> Vec<String> {
+        if now == 0 {
+            return if std::mem::replace(&mut self.clock_noted, true) {
+                Vec::new()
+            } else {
+                vec![clock_notice()]
+            };
+        }
+        self.clock_noted = false;
+        let mut seen = HashSet::new();
+        identities
+            .into_iter()
+            .filter(|identity| seen.insert(identity.to_base58()))
+            .filter_map(|identity| {
+                let reading = read(identity);
+                self.check(identity, reading, now)
+            })
+            .collect()
     }
 }
 
@@ -1241,5 +1420,399 @@ mod tests {
             without_last.contains("tenta de novo sozinho a cada 10 min"),
             "{without_last}"
         );
+    }
+
+    // --- 4e: aviso de prova vencida ou atrasada ---
+
+    /// Um relatório à mão (a função pura não lê o store).
+    fn report(
+        expired: bool,
+        matches: bool,
+        proof_count: u32,
+        local_count: u32,
+        not_after: u64,
+    ) -> FreshnessReport {
+        FreshnessReport {
+            issued_at: 1,
+            not_after,
+            expired,
+            proof_count,
+            local_count,
+            matches,
+        }
+    }
+
+    /// O pé da prova: vencida manda (com a prova vencida e o primário parado, `matches` pode ficar `false` para
+    /// sempre, então não diz nada de tombstone); válida com o resumo diferente e a prova contando tantos
+    /// tombstones quanto eu, ou mais, é `Behind`; a prova contando menos que eu é ambígua e fica `Ok`.
+    /// Cada linha: (vencida, bate, na prova, aqui, esperado).
+    #[test]
+    fn the_standing_is_expired_first_then_behind_only_when_the_proof_counts_as_many_or_more() {
+        let cases = [
+            (false, true, 2, 2, Standing::Ok),
+            (false, false, 2, 2, Standing::Behind),
+            (false, false, 3, 2, Standing::Behind),
+            (false, false, 1, 2, Standing::Ok),
+            (true, true, 2, 2, Standing::Expired),
+            (true, false, 3, 2, Standing::Expired),
+            (true, false, 1, 2, Standing::Expired),
+            (true, false, 2, 2, Standing::Expired),
+        ];
+        let mut failed = Vec::new();
+        for (expired, matches, proof, local, expected) in cases {
+            let got = standing_of(&report(expired, matches, proof, local, 10));
+            if got != expected {
+                failed.push(format!(
+                    "vencida {expired}, bate {matches}, prova {proof}, aqui {local}: esperava {expected:?}, deu {got:?}"
+                ));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// Dias inteiros desde o vencimento (`not_after`), arredondando para baixo, e relógio atrás não estoura.
+    /// Cada linha: (not_after, agora, dias).
+    #[test]
+    fn the_days_since_expiry_are_whole_days_rounded_down() {
+        let cases = [
+            (1_000, 1_000, 0),
+            (1_000, 1_000 + 86_399, 0),
+            (1_000, 1_000 + 86_400, 1),
+            (1_000, 1_000 + 3 * 86_400 + 5, 3),
+            (1_000, 500, 0),
+        ];
+        let mut failed = Vec::new();
+        for (not_after, now, expected) in cases {
+            let got = days_expired(not_after, now);
+            if got != expected {
+                failed.push(format!(
+                    "not_after {not_after}, agora {now}: esperava {expected}, deu {got}"
+                ));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// O texto diz o fato (a prova que EU guardo venceu, há quanto), que nada foi bloqueado e o que o faz
+    /// sumir (o primário, com o kin aberto, mandar uma prova nova). Cada linha: (dias, trecho de tempo).
+    #[test]
+    fn the_expired_notice_says_how_long_what_was_not_blocked_and_what_makes_it_go_away() {
+        let cases = [(0, "há menos de 1 dia"), (1, "há 1 dia"), (3, "há 3 dias")];
+        let mut failed = Vec::new();
+        for (days, when) in cases {
+            let notice = expired_notice("IdBase58", days);
+            if !(notice.contains("IdBase58") && notice.contains(when)) {
+                failed.push(format!("{days} dias: {notice}"));
+            }
+            if days == 1 && notice.contains("há 1 dias") {
+                failed.push(format!("plural errado: {notice}"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+        let notice = expired_notice("IdBase58", 3);
+        assert!(notice.contains("venceu"), "{notice}");
+        assert!(notice.contains("guardo"), "{notice}");
+        assert!(notice.contains("nada foi bloqueado"), "{notice}");
+        assert!(notice.contains("primário"), "{notice}");
+        assert!(notice.contains("aberto"), "{notice}");
+        assert!(notice.contains("24 h"), "{notice}");
+        assert!(notice.contains("me aceitando"), "{notice}");
+        assert!(
+            !notice.contains("/untrust"),
+            "para a identidade própria o /untrust é recusado: {notice}"
+        );
+        assert!(notice.contains("relógio deste computador"), "{notice}");
+    }
+
+    #[test]
+    fn the_behind_notice_says_a_tombstone_is_missing_here_and_what_makes_it_go_away() {
+        let notice = behind_notice("IdBase58");
+        assert!(notice.contains("IdBase58"), "{notice}");
+        assert!(notice.contains("ao menos um tombstone"), "{notice}");
+        assert!(notice.contains("ainda não tem"), "{notice}");
+        assert!(notice.contains("nada foi bloqueado"), "{notice}");
+        assert!(notice.contains("push ou reenvio"), "{notice}");
+        assert!(notice.contains("lotes de 4"), "{notice}");
+        assert!(notice.contains("mais de uma vez"), "{notice}");
+        assert!(!notice.contains("venceu"), "{notice}");
+    }
+
+    #[test]
+    fn the_unreadable_notice_says_the_reason_and_that_there_is_no_expiry_warning() {
+        let notice = unreadable_notice("IdBase58", "relógio do sistema em 0");
+        assert!(notice.contains("IdBase58"), "{notice}");
+        assert!(notice.contains("relógio do sistema em 0"), "{notice}");
+        assert!(notice.contains("sem aviso de vencimento"), "{notice}");
+    }
+
+    fn expired() -> Result<Option<FreshnessReport>, String> {
+        Ok(Some(report(true, false, 2, 2, 10)))
+    }
+
+    fn behind() -> Result<Option<FreshnessReport>, String> {
+        Ok(Some(report(false, false, 2, 2, 10)))
+    }
+
+    fn in_sync() -> Result<Option<FreshnessReport>, String> {
+        Ok(Some(report(false, true, 2, 2, 10)))
+    }
+
+    fn broken() -> Result<Option<FreshnessReport>, String> {
+        Err("leitura falhou".into())
+    }
+
+    /// Roda uma sequência de leituras pela mesma identidade e diz, para cada uma, que aviso saiu
+    /// (`E` vencida, `B` atrasada, `U` ilegível, `-` nada).
+    fn run(readings: Vec<Result<Option<FreshnessReport>, String>>) -> String {
+        let id = primary().id();
+        let mut warned = Warned::default();
+        let mut out = String::new();
+        for reading in readings {
+            let letter = match warned.check(&id, reading, 10 + 3 * 86_400) {
+                None => '-',
+                Some(line) if line.contains("venceu") => 'E',
+                Some(line) if line.contains("ainda não tem") => 'B',
+                Some(line) if line.contains("leitura falhou") => 'U',
+                Some(line) => panic!("linha inesperada: {line}"),
+            };
+            out.push(letter);
+        }
+        out
+    }
+
+    /// A marca é por identidade e por ESTADO: avisa na transição, não repete o mesmo estado, volta a avisar se
+    /// a prova sai do estado e piora de novo. Cada linha: (leituras, o que saiu).
+    #[test]
+    fn a_warning_is_printed_once_per_state_and_again_after_the_state_clears() {
+        let cases = [
+            (vec![expired(), expired(), expired()], "E--"),
+            (vec![behind(), behind()], "B-"),
+            (vec![in_sync(), in_sync()], "--"),
+            (vec![expired(), in_sync(), expired()], "E-E"),
+            (vec![behind(), in_sync(), behind()], "B-B"),
+            (vec![expired(), behind()], "EB"),
+            (vec![behind(), expired()], "BE"),
+            (vec![expired(), behind(), behind(), expired()], "EB-E"),
+        ];
+        let mut failed = Vec::new();
+        for (readings, expected) in cases {
+            let label = format!("{readings:?}");
+            let got = run(readings);
+            if got != expected {
+                failed.push(format!("{label}: esperava {expected}, deu {got}"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// Sem prova (ou identidade não confiável): silêncio, e a marca some, então a prova que aparece e vence
+    /// depois avisa de novo.
+    #[test]
+    fn no_proof_is_silent_and_clears_the_mark() {
+        assert_eq!(run(vec![Ok(None), Ok(None)]), "--");
+        assert_eq!(run(vec![expired(), Ok(None), expired()]), "E-E");
+    }
+
+    /// Erro de leitura NÃO é "tudo certo": mantém a marca (a mesma prova vencida não reavisa depois de um
+    /// erro), diz uma vez só que não deu para ler, e uma leitura boa limpa o "ilegível" (um 2º erro avisa de
+    /// novo).
+    #[test]
+    fn a_failed_read_keeps_the_mark_says_so_once_and_a_good_read_clears_it() {
+        let cases = [
+            (vec![expired(), broken(), expired()], "EU-"),
+            (vec![broken(), broken(), broken()], "U--"),
+            (vec![broken(), in_sync(), broken()], "U-U"),
+            (vec![broken(), Ok(None), broken()], "U-U"),
+            (vec![broken(), expired()], "UE"),
+        ];
+        let mut failed = Vec::new();
+        for (readings, expected) in cases {
+            let label = format!("{readings:?}");
+            let got = run(readings);
+            if got != expected {
+                failed.push(format!("{label}: esperava {expected}, deu {got}"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// Duas identidades não dividem a marca.
+    #[test]
+    fn each_identity_has_its_own_mark() {
+        let (a, b) = (primary().id(), primary().id());
+        let mut warned = Warned::default();
+        let first = warned.check(&a, expired(), 100);
+        let other = warned.check(&b, expired(), 100);
+        let again = warned.check(&a, expired(), 100);
+
+        assert!(first.is_some_and(|l| l.contains(&a.to_base58())));
+        assert!(other.is_some_and(|l| l.contains(&b.to_base58())));
+        assert!(again.is_none());
+    }
+
+    /// A varredura passa o relógio dado a cada identidade (os dias saem dele) e devolve uma linha por
+    /// identidade com aviso, não só a primeira. Cada leitura traz o `not_after` de 1_000; o relógio é 3 dias
+    /// depois.
+    #[test]
+    fn the_sweep_uses_the_given_clock_for_every_identity() {
+        let (a, b, c) = (primary().id(), primary().id(), primary().id());
+        let mut warned = Warned::default();
+        let now = 1_000 + 3 * 86_400;
+
+        let lines = warned.check_all([&a, &b, &c], now, |id| {
+            if *id == c {
+                Ok(None)
+            } else {
+                Ok(Some(report(true, false, 0, 0, 1_000)))
+            }
+        });
+
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains(&a.to_base58()), "{lines:?}");
+        assert!(lines[1].contains(&b.to_base58()), "{lines:?}");
+        assert!(lines.iter().all(|l| l.contains("há 3 dias")), "{lines:?}");
+    }
+
+    /// `met` repete a identidade (um peer por device): a varredura lê cada identidade uma vez.
+    #[test]
+    fn the_sweep_reads_each_identity_once() {
+        let (a, b) = (primary().id(), primary().id());
+        let mut warned = Warned::default();
+        let mut reads = Vec::new();
+
+        warned.check_all([&a, &b, &a, &a, &b], 1_000, |id| {
+            reads.push(id.to_base58());
+            Ok(None)
+        });
+
+        assert_eq!(reads, vec![a.to_base58(), b.to_base58()]);
+    }
+
+    /// Relógio em 0: uma linha que diz isso (não "prova inválida" por identidade), nenhuma leitura, e só uma
+    /// vez; quando o relógio volta, a varredura lê de novo, e um novo 0 diz outra vez.
+    #[test]
+    fn a_clock_at_zero_says_so_once_and_reads_nothing() {
+        let (a, b) = (primary().id(), primary().id());
+        let mut warned = Warned::default();
+        let mut reads = 0;
+        let mut sweep = |warned: &mut Warned, now: u64| {
+            warned.check_all([&a, &b], now, |_| {
+                reads += 1;
+                Ok(None)
+            })
+        };
+
+        let first = sweep(&mut warned, 0);
+        let second = sweep(&mut warned, 0);
+
+        assert_eq!(first, vec![clock_notice()]);
+        assert!(second.is_empty(), "{second:?}");
+        assert!(clock_notice().contains("relógio do sistema devolveu 0"));
+        assert!(sweep(&mut warned, 1_000).is_empty());
+        assert_eq!(sweep(&mut warned, 0), vec![clock_notice()]);
+        assert_eq!(
+            reads, 2,
+            "só a varredura com relógio bom leu (2 identidades)"
+        );
+    }
+
+    /// Com o relógio em 0 as marcas ficam como estão: a mesma prova vencida não reavisa quando o relógio
+    /// volta, e o "ilegível" já dito também não.
+    #[test]
+    fn a_clock_at_zero_leaves_the_marks_as_they_are() {
+        let (a, b) = (primary().id(), primary().id());
+        let mut warned = Warned::default();
+        let expired_a = |id: &IdentityId| if *id == a { expired() } else { broken() };
+
+        let first = warned.check_all([&a, &b], 1_000, expired_a);
+        let zero = warned.check_all([&a, &b], 0, expired_a);
+        let third = warned.check_all([&a, &b], 1_000, expired_a);
+
+        assert_eq!(first.len(), 2, "controle: {first:?}");
+        assert_eq!(zero, vec![clock_notice()]);
+        assert!(third.is_empty(), "as marcas tinham de continuar: {third:?}");
+    }
+
+    /// O texto da linha traz os dias contados com o relógio dado.
+    #[test]
+    fn the_expired_line_counts_the_days_from_the_proofs_not_after() {
+        let id = primary().id();
+        let mut warned = Warned::default();
+
+        let now = 1_000 + 2 * 86_400 + 7;
+        let line = warned
+            .check(&id, Ok(Some(report(true, false, 0, 0, 1_000))), now)
+            .unwrap();
+
+        assert!(line.contains("há 2 dias"), "{line}");
+        assert!(line.contains(&id.to_base58()), "{line}");
+    }
+
+    /// Ponta a ponta com um `Chat` de verdade: prova emitida agora, o resumo bate, nada a dizer; e identidade
+    /// que o store não conhece, silêncio.
+    #[tokio::test]
+    async fn a_fresh_proof_and_an_unknown_identity_say_nothing_through_a_real_chat() {
+        let identity = primary();
+        let stranger = primary().id();
+        let mut chat = chat_of(&identity);
+        let reply = Emitter::default().emit(&mut chat, &identity, clock(0));
+        assert!(
+            reply.starts_with("(prova de frescor emitida"),
+            "controle: {reply}"
+        );
+        let mut warned = Warned::default();
+
+        let lines = warned.check_contacts(&chat, [&identity.id(), &stranger], crate::now_secs());
+
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    /// Uma prova atrás da minha contagem (a de 2, eu com 3) é ambígua (`LocalAhead`): silêncio.
+    #[tokio::test]
+    async fn a_proof_that_counts_fewer_tombstones_than_mine_says_nothing_through_a_real_chat() {
+        let identity = primary();
+        let mut chat = chat_of(&identity);
+        for _ in 0..2 {
+            chat.broadcast_revocation(&revocation_by(&identity))
+                .unwrap();
+        }
+        Emitter::default().emit(&mut chat, &identity, clock(0));
+        chat.broadcast_revocation(&revocation_by(&identity))
+            .unwrap();
+        let ahead = chat.freshness_of(&identity.id()).unwrap().unwrap();
+        assert_eq!((ahead.proof_count, ahead.local_count), (2, 3), "premissa");
+        assert!(!ahead.matches && !ahead.expired, "premissa");
+        let mut warned = Warned::default();
+
+        let lines = warned.check_contacts(&chat, [&identity.id()], crate::now_secs());
+
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    /// Uma prova que vence de verdade (emitida há `TTL - 3` s, vence em 3 s; o teste espera 4 s, para o
+    /// segundo truncado de `now_secs` e um CI lento não derrubarem o controle "ainda vale") vira a linha
+    /// de vencida, e a linha traz o texto, uma vez só. É o único teste que usa tempo real: o relógio de
+    /// `freshness_of` não é injetável.
+    #[tokio::test]
+    async fn a_proof_that_expires_in_a_real_chat_says_so_once() {
+        let identity = primary();
+        let mut chat = chat_of(&identity);
+        let reply = Emitter::default().emit(&mut chat, &identity, crate::now_secs() - TTL_SECS + 3);
+        assert!(
+            reply.starts_with("(prova de frescor emitida"),
+            "controle: {reply}"
+        );
+        let mut warned = Warned::default();
+        let before = warned.check_contacts(&chat, [&identity.id()], crate::now_secs());
+        assert!(before.is_empty(), "controle: ainda vale: {before:?}");
+
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let lines = warned.check_contacts(&chat, [&identity.id()], crate::now_secs());
+        let again = warned.check_contacts(&chat, [&identity.id()], crate::now_secs());
+
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("venceu há menos de 1 dia"), "{lines:?}");
+        assert!(lines[0].contains(&identity.id().to_base58()), "{lines:?}");
+        assert!(again.is_empty(), "{again:?}");
     }
 }
