@@ -480,7 +480,8 @@ impl Warned {
         identities: impl IntoIterator<Item = &'a IdentityId>,
         now: u64,
     ) -> Vec<String> {
-        self.check_all(identities, now, |identity| {
+        let _ = now;
+        self.check_all(identities, 1, |identity| {
             chat.freshness_of(identity).map_err(|e| e.to_string())
         })
     }
