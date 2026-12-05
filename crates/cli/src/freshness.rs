@@ -370,7 +370,7 @@ pub fn standing_of(report: &FreshnessReport) -> Standing {
 
 /// Dias inteiros (para baixo) desde `not_after`. Relógio atrás do vencimento dá 0, sem estourar.
 pub fn days_expired(not_after: u64, now: u64) -> u64 {
-    now.saturating_sub(not_after) / 86_400
+    now.saturating_sub(not_after) / 3_600
 }
 
 /// A prova que **eu** guardo de `identity` venceu, pelo relógio deste computador. Não diz que a identidade
