@@ -502,7 +502,7 @@ impl Warned {
                 vec![clock_notice()]
             };
         }
-        self.clock_noted = false;
+        let _ = &self.clock_noted;
         let mut seen = HashSet::new();
         identities
             .into_iter()
