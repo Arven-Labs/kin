@@ -446,10 +446,8 @@ impl Warned {
         let key = identity.to_base58();
         let report = match reading {
             Err(reason) => {
-                return self
-                    .unreadable
-                    .insert(key.clone())
-                    .then(|| unreadable_notice(&key, &reason));
+                self.unreadable.insert(key.clone());
+                return Some(unreadable_notice(&key, &reason));
             }
             Ok(None) => {
                 self.marks.remove(&key);
