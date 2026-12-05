@@ -452,7 +452,7 @@ impl Warned {
                     .then(|| unreadable_notice(&key, &reason));
             }
             Ok(None) => {
-                self.marks.remove(&key);
+                let _ = &self.marks;
                 self.unreadable.remove(&key);
                 return None;
             }
