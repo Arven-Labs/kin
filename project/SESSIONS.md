@@ -2955,3 +2955,14 @@ Um PR só (#586), um teste: `check_contacts_counts_the_days_from_the_clock_it_is
 - **Descartado, e por quê** (plano aprovado; mudança minha que só reduz escopo): o gatilho extra em `ConversationReady` e depois de `/trust`. `on_freshness` (`chat.rs`) não grava prova de identidade não aceita, então `/trust` não faz prova aparecer; e o primário reenvia a prova ao conectar, então checar em `ConversationReady` leria a prova velha e daria falso alarme.
 - **Não verificado:** a fiação do `warn_tick` em `main.rs` (continua sem teste); o aviso ao vivo num terminal real; o Lab dos SHAs de mutação; que o primeiro tique do `tokio::interval` dispara na hora (da doc do tokio, não lida).
 - **Aprendizado:** a recomendação que dei ao dono ("gatilho extra") saiu errada por eu não ter lido `on_freshness` antes; o plano a corrigiu. Antes de recomendar um novo ponto de disparo de aviso, ler o que a recepção faz com o dado nesse instante.
+
+### 2026-12-06 — Sessão 70: P41 (ee), a fiação do `warn_tick` vira limite escrito (individual)
+
+Só registro, sem código. O item era "a fiação do `warn_tick` em `main.rs` não tem teste"; a leitura mostrou que ele não é testável como está, e o dono escolheu escrever o limite (opção B) em vez de mexer em produção.
+
+- **O que li** (`crates/cli/src/main.rs:717-721`, `crates/cli/src/freshness.rs:477-514`): o braço do `select!` só chama `warned.check_contacts(&chat, met.iter().map(|(_, id)| id), now_secs())` e imprime cada linha. `check_contacts` e `check_all` já têm teste (a leitura é injetada). A passagem de `met` é tipada, então o compilador a cobre. O `crates/cli` não tem pasta `tests/`.
+- **Por que não dá para testar:** sobra provar que o braço existe e imprime. O `warn_tick` é um `interval` de 10 min (`CHECK_EVERY`) dentro do `async fn main`, não injetável; o 1º tique roda com `met` vazio e não imprime. Só um teste de processo prova (dois `kin`, prova vencida, espera de 10 min).
+- **Descartado, e por quê:** (A) extrair o corpo do braço para uma função e testá-la: mexe em produção e prova pouco, porque a mutação "apagar o braço" continua sobrevivendo; (C) tornar `CHECK_EVERY` parâmetro para um teste de processo: é a única prova real, mas muda `main` e monta dois processos por uma linha.
+- **Decisão do dono:** B, limite escrito no P41 (ee). Mitigação: o aviso ao vivo num terminal real, que só o dono consegue (a VM não tem terminal).
+- **Não verificado:** o aviso ao vivo; que o 1º tique do `tokio::interval` dispara na hora (da doc do tokio, não lida).
+- **Aprendizado:** o item do PENDING dizia "sem teste" como se fosse tarefa; a leitura do braço (5 linhas) mostrou que a lógica já estava coberta e que o resto só se prova com processo. Antes de abrir tarefa de "fiação sem teste", ler o que o braço faz além de chamar o que já tem teste.
