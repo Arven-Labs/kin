@@ -35,6 +35,11 @@ pub enum Error {
     /// grava (P30, 4c; mesma regra do tombstone).
     #[error("prova de frescor recusada: identidade não aceita")]
     UnauthorizedFreshness,
+    /// Uma prova de frescor chegou de um device que não é da identidade da prova (P30 4f, restrição do
+    /// remetente): não grava. Sem isto, quem guarda uma prova antiga genuína de X a entregaria a quem não
+    /// guarda nenhuma, e X passaria de "ausente" para barrado.
+    #[error("prova de frescor recusada: o remetente não é um device da identidade da prova")]
+    FreshnessNotFromIdentity,
     /// Provas de frescor demais deste peer na janela; o excedente é descartado.
     #[error("prova de frescor descartada: limite de taxa")]
     FreshnessRateLimited,
