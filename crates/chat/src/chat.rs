@@ -4232,7 +4232,6 @@ impl Chat {
     /// ler a prova": nesse caso a barra está ativa sem o aviso de vencida (limite escrito no ADR 0048).
     fn identity_proof_expired(&self, identity: &IdentityId, now: u64) -> bool {
         identity != self.device.identity()
-            && self.is_trusted(identity)
             && matches!(self.device.freshness(identity), Ok(Some(proof)) if now >= proof.not_after)
     }
 
