@@ -708,7 +708,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut freshness_tick = tokio::time::interval(freshness::CHECK_EVERY);
     // Aviso de prova vencida ou atrasada (P30 4e): vale para todo device, e só olha as identidades vistas
     // nesta execução (`met`); não há lista de identidades com prova no store.
-    let mut warned = freshness::Warned::default();
+    let mut warned = freshness::Warned::for_identity(own.clone());
     let mut warn_tick = tokio::time::interval(freshness::CHECK_EVERY);
 
     loop {
@@ -1315,8 +1315,13 @@ fn on_event(
                 freshness_row_replaced_notice(&peer.to_string(), &identity.to_base58())
             );
         }
-        // P30 4f: esqueleto; a linha entra na implementação.
-        ChatEvent::MessageBlockedByFreshness { .. } => {}
+        // P30 4f: mensagem descartada porque a prova de frescor guardada do remetente venceu.
+        ChatEvent::MessageBlockedByFreshness { peer, identity } => {
+            println!(
+                "{}",
+                freshness::message_blocked_notice(&peer.to_string(), &identity.to_base58())
+            );
+        }
         // O evento só existe com `--require-approval` (`set_require_approval`).
         ChatEvent::AdmissionRequested { peer, identity } => {
             println!(

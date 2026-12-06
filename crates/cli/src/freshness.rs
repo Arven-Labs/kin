@@ -379,19 +379,40 @@ pub fn days_expired(not_after: u64, now: u64) -> u64 {
 /// me aceitando (`accepts_identity` no `chat`: se ele me deu `/untrust`, a prova não chega), e a entrega é
 /// só a quem está conectado (P41 p). Para um **contato**, `/untrust` também tira o aviso (`freshness_of`
 /// devolve `None`), mas o texto não o sugere: ele apaga `contact_devices` e `expected`, um efeito grande
-/// para um aviso que diz que nada foi bloqueado; e para a identidade **própria** o `/untrust` é recusado
-/// (`Error::OwnIdentity`).
-pub fn expired_notice(identity: &str, days: u64) -> String {
+/// para um aviso que diz o que foi barrado; e para a identidade **própria** o `/untrust` é recusado
+/// (`Error::OwnIdentity`). `blocking`: P30 4f. Um **contato** com a prova vencida tem o que manda descartado e
+/// o que se envia a ele recusado (`Chat::identity_proof_expired`); a identidade **própria** nunca é barrada
+/// (`blocking = false`, o texto antigo: nada foi bloqueado).
+pub fn expired_notice(identity: &str, days: u64, blocking: bool) -> String {
     let since = match days {
         0 => "há menos de 1 dia".to_string(),
         1 => "há 1 dia".to_string(),
         n => format!("há {n} dias"),
     };
+    let effect = if blocking {
+        "por isso descarto o que ela me manda (quem escreveu vê \"entregue\" e a mensagem não é reenviada) e \
+         recuso o que eu enviar a ela; a conversa e as mensagens guardadas não foram apagadas"
+    } else {
+        "nada foi bloqueado e a conversa segue"
+    };
     format!(
-        "(a prova de frescor de {identity} que guardo venceu {since}, pelo relógio deste computador; nada foi \
-         bloqueado e a conversa segue. O aviso some quando eu estiver conectado ao primário dessa identidade, \
+        "(a prova de frescor de {identity} que guardo venceu {since}, pelo relógio deste computador; {effect}. \
+         O aviso some quando eu estiver conectado ao primário dessa identidade, \
          com o kin dele aberto e me aceitando, e ele me mandar uma prova nova (reemite a cada 24 h e reenvia \
          ao conectar). Sem isso, volta quando eu reiniciar o kin e reconectar)"
+    )
+}
+
+/// P30 4f: descartei uma mensagem de `identity` (recebida de `peer`) porque a prova de frescor que guardo dela
+/// venceu. Diz o fato, o que se perde (o remetente viu "entregue") e o que faz voltar (prova nova do primário).
+/// Uma vez por conexão e por peer.
+pub fn message_blocked_notice(peer: &str, identity: &str) -> String {
+    format!(
+        "(descartei uma mensagem de {identity} (via {peer}): a prova de frescor que guardo dessa identidade \
+         venceu, pelo relógio deste computador. Quem escreveu a viu como entregue e ela não será reenviada; \
+         o que eu enviar a essa identidade também é recusado até lá. A conversa não foi apagada. Volta quando \
+         eu estiver conectado ao primário dessa identidade, com o kin dele aberto e me aceitando, e ele me \
+         mandar uma prova nova. Este aviso sai uma vez por conexão)"
     )
 }
 
@@ -430,9 +451,20 @@ pub struct Warned {
     unreadable: HashSet<String>,
     /// O relógio em 0 já foi dito (volta a `false` quando o relógio volta).
     clock_noted: bool,
+    /// A minha identidade (P30 4f): a única que **nunca** é barrada, então o aviso de vencida dela diz que nada
+    /// foi bloqueado. `None` (o `Default`): toda identidade é tratada como contato.
+    own: Option<IdentityId>,
 }
 
 impl Warned {
+    /// Um `Warned` que sabe qual é a minha identidade (a que nunca é barrada).
+    pub fn for_identity(own: IdentityId) -> Self {
+        Self {
+            own: Some(own),
+            ..Self::default()
+        }
+    }
+
     /// Uma leitura de `identity` (`Chat::freshness_of`, já com o erro em texto) e o relógio `now` (para os
     /// dias). Devolve a linha a imprimir, se houver. Avisa na **transição** para `Expired` ou `Behind`; o mesmo
     /// estado não repete; voltar a `Ok` (ou a "sem prova") limpa a marca. Erro de leitura mantém a marca e diz
@@ -468,7 +500,11 @@ impl Warned {
             return None;
         }
         Some(match standing {
-            Standing::Expired => expired_notice(&key, days_expired(report.not_after, now)),
+            Standing::Expired => expired_notice(
+                &key,
+                days_expired(report.not_after, now),
+                self.own.as_ref() != Some(identity),
+            ),
             _ => behind_notice(&key),
         })
     }
@@ -1500,7 +1536,7 @@ mod tests {
         let cases = [(0, "há menos de 1 dia"), (1, "há 1 dia"), (3, "há 3 dias")];
         let mut failed = Vec::new();
         for (days, when) in cases {
-            let notice = expired_notice("IdBase58", days);
+            let notice = expired_notice("IdBase58", days, false);
             if !(notice.contains("IdBase58") && notice.contains(when)) {
                 failed.push(format!("{days} dias: {notice}"));
             }
@@ -1509,7 +1545,7 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "{failed:#?}");
-        let notice = expired_notice("IdBase58", 3);
+        let notice = expired_notice("IdBase58", 3, false);
         assert!(notice.contains("venceu"), "{notice}");
         assert!(notice.contains("guardo"), "{notice}");
         assert!(notice.contains("nada foi bloqueado"), "{notice}");
@@ -1543,6 +1579,75 @@ mod tests {
         assert!(notice.contains("IdBase58"), "{notice}");
         assert!(notice.contains("relógio do sistema em 0"), "{notice}");
         assert!(notice.contains("sem aviso de vencimento"), "{notice}");
+    }
+
+    /// P30 4f: o aviso de vencida de um CONTATO diz o que é barrado (descarta o que ele manda, recusa o que se
+    /// envia, nada apagado) e o que faz voltar; o da identidade PRÓPRIA continua dizendo que nada foi bloqueado,
+    /// porque ela nunca é barrada.
+    #[test]
+    fn the_expired_notice_of_a_contact_says_what_is_blocked_and_the_own_one_does_not() {
+        let contact = expired_notice("IdBase58", 3, true);
+        for part in [
+            "venceu",
+            "descarto",
+            "recuso",
+            "entregue",
+            "não foram apagadas",
+            "primário",
+            "me aceitando",
+            "24 h",
+            "relógio deste computador",
+        ] {
+            assert!(contact.contains(part), "falta {part:?}: {contact}");
+        }
+        assert!(!contact.contains("nada foi bloqueado"), "{contact}");
+        assert!(!contact.contains("/untrust"), "{contact}");
+
+        let own = expired_notice("IdBase58", 3, false);
+        assert!(own.contains("nada foi bloqueado"), "{own}");
+        assert!(
+            !own.contains("descarto") && !own.contains("recuso"),
+            "{own}"
+        );
+    }
+
+    /// P30 4f: o `Warned` sabe qual é a identidade própria: a vencida dela sai sem a barra, a de qualquer outra
+    /// (e a de um `Warned` que não sabe a própria) sai com ela.
+    #[test]
+    fn the_warned_says_blocked_for_a_contact_and_not_blocked_for_the_own_identity() {
+        let (own, contact) = (primary().id(), primary().id());
+        let mut warned = Warned::for_identity(own.clone());
+
+        let own_line = warned.check(&own, expired(), 10 + 3 * 86_400).unwrap();
+        let contact_line = warned.check(&contact, expired(), 10 + 3 * 86_400).unwrap();
+
+        assert!(own_line.contains("nada foi bloqueado"), "{own_line}");
+        assert!(contact_line.contains("descarto"), "{contact_line}");
+        let unknown = Warned::default()
+            .check(&own, expired(), 10 + 3 * 86_400)
+            .unwrap();
+        assert!(unknown.contains("descarto"), "{unknown}");
+    }
+
+    /// P30 4f: a linha do descarte diz quem, o que se perde, o que também é recusado e o que faz voltar.
+    #[test]
+    fn the_message_blocked_notice_says_what_was_lost_and_what_brings_it_back() {
+        let notice = message_blocked_notice("PeerX", "IdBase58");
+        for part in [
+            "PeerX",
+            "IdBase58",
+            "descartei",
+            "venceu",
+            "entregue",
+            "não será reenviada",
+            "recusado",
+            "não foi apagada",
+            "primário",
+            "me aceitando",
+            "uma vez por conexão",
+        ] {
+            assert!(notice.contains(part), "falta {part:?}: {notice}");
+        }
     }
 
     fn expired() -> Result<Option<FreshnessReport>, String> {

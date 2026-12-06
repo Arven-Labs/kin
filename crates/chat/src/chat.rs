@@ -510,7 +510,6 @@ const MAX_NOT_ADMITTED_NOTIFIED: usize = 64;
 const MAX_FRESHNESS_IGNORED_NOTIFIED: usize = 64;
 /// Quantos peers podem estar avisados de mensagem barrada por prova de frescor vencida ao mesmo tempo (P30
 /// 4f). Acima disso, barra sem aviso: o teto só limita a visibilidade, nunca a barra.
-#[allow(dead_code)] // esqueleto da 4f; sai na implementação
 const MAX_FRESHNESS_BLOCKED_NOTIFIED: usize = 64;
 
 /// Quantos pedidos de entrada (P18 d) podem esperar `approve`/`deny` ao mesmo tempo. Acima disso o peer cai
@@ -1578,6 +1577,12 @@ impl Chat {
         if !self.conversations.contains_key(&peer) {
             return Err(Error::NoConversation(peer));
         }
+        // P30 4f: antes de gravar qualquer coisa.
+        if let Some(contact) = self.sole_identity(&peer)
+            && self.identity_proof_expired(&contact, now_secs())
+        {
+            return Err(Error::FreshnessExpired(contact.to_base58()));
+        }
         let message = Message::new(text.into(), parent);
         // Histórico (P10a), antes de enfileirar: uma queda no meio não perde a linha. Só se a conversa
         // tem exatamente uma identidade do outro lado (a mesma regra de `device_list_for`).
@@ -1678,6 +1683,10 @@ impl Chat {
         let devices = self.devices_of(identity);
         if devices.is_empty() {
             return Err(Error::UnknownIdentity(identity.to_base58()));
+        }
+        // P30 4f: antes de gravar qualquer coisa.
+        if self.identity_proof_expired(identity, now_secs()) {
+            return Err(Error::FreshnessExpired(identity.to_base58()));
         }
         let message = Message::new(text.into(), parent);
         // Histórico (P10a): a mensagem lógica, uma vez; as cópias por device são detalhe de entrega.
@@ -1806,6 +1815,10 @@ impl Chat {
         let Some(mailbox) = self.mailbox.as_ref() else {
             return;
         };
+        // P30 4f: não deposita para quem tem a prova guardada vencida (a mensagem segue na outbox).
+        if self.peer_blocked_by_freshness(&peer) {
+            return;
+        }
         // O relay guarda por `retention`: o que foi depositado há mais da metade disso e segue sem ack
         // volta para a fila de depósito, antes de o relay esquecê-lo.
         if let Some(retention) = mailbox.retention()
@@ -1889,6 +1902,10 @@ impl Chat {
     fn send_direct(&mut self, peer: PeerId) {
         // A fila espera o `Hello` do peer (e a troca da conversa, se ele a perdeu): ver `hello_pending`.
         if self.hello_pending.contains(&peer) || self.lost_state.contains(&peer) {
+            return;
+        }
+        // P30 4f: a prova guardada venceu; o que está na fila fica nela até chegar uma prova nova.
+        if self.peer_blocked_by_freshness(&peer) {
             return;
         }
         let entries = match self.outbox.entries(&peer) {
@@ -3496,6 +3513,16 @@ impl Chat {
                 self.announce_devices(peer);
                 self.announce_revocations(peer);
                 self.announce_freshness(peer);
+                // P30 4f: a prova de frescor que guardo do remetente venceu. Só mensagem e lista de devices são
+                // descartadas; a prova nova, o tombstone e a lista de relays seguem (a prova que destrava chega
+                // por este mesmo canal, depois do `decrypt`). O transporte já confirmou a entrega, então o
+                // remetente a vê como entregue e não a reenvia.
+                if matches!(payload, Payload::Message(_) | Payload::DeviceList(_))
+                    && self.identity_proof_expired(&sender, now_secs())
+                {
+                    self.note_freshness_blocked(peer, &sender);
+                    return Ok(());
+                }
                 match payload {
                     Payload::Message(message) => {
                         // Nova tentativa do remetente = outros bytes cifrados, o MLS não vê
@@ -3648,11 +3675,16 @@ impl Chat {
                     });
                 }
             }
-            WrittenOverUnreadable => self.queue.push_back(ChatEvent::FreshnessRowReplaced {
-                peer,
-                identity: identity.clone(),
-            }),
-            Written | KeptEqual => {}
+            WrittenOverUnreadable => {
+                self.queue.push_back(ChatEvent::FreshnessRowReplaced {
+                    peer,
+                    identity: identity.clone(),
+                });
+                self.resume_sending_to(identity);
+            }
+            // P30 4f: uma prova nova gravada destrava o que ficou parado na fila dessa identidade.
+            Written => self.resume_sending_to(identity),
+            KeptEqual => {}
         }
     }
 
@@ -4183,11 +4215,43 @@ impl Chat {
         Ok(Some(FreshnessReport::of(&proof, &local, now)))
     }
 
-    /// A prova de frescor que guardo de `identity` venceu em `now`? Só a vencida: sem prova guardada (ausente), a
-    /// minha identidade, quem não aceitei e o relógio em 0 dão `false` (P30 4f).
-    #[allow(dead_code)] // esqueleto da 4f; sai na implementação
-    fn identity_proof_expired(&self, _identity: &IdentityId, _now: u64) -> bool {
-        false
+    /// A prova de frescor que guardo de `identity` venceu em `now`? Só a vencida (`now >= not_after`, a mesma conta
+    /// de [`FreshnessReport`]): sem prova guardada (ausente), a minha identidade (os meus devices são família),
+    /// quem não aceitei, o relógio em 0 e um erro de leitura do store dão `false` (P30 4f). O erro de leitura
+    /// não barra (fail-open): o aviso da 4e já diz "não consegui ler a prova".
+    fn identity_proof_expired(&self, identity: &IdentityId, now: u64) -> bool {
+        identity != self.device.identity()
+            && matches!(self.freshness_at(identity, now), Ok(Some(report)) if report.expired)
+    }
+
+    /// O outro lado da conversa com `peer` é uma identidade com a prova guardada vencida? Só quando a conversa
+    /// tem exatamente uma identidade do outro lado (a regra de [`Chat::sole_identity`]).
+    fn peer_blocked_by_freshness(&self, peer: &PeerId) -> bool {
+        self.sole_identity(peer)
+            .is_some_and(|identity| self.identity_proof_expired(&identity, now_secs()))
+    }
+
+    /// Diz à pessoa que descartei uma mensagem de `identity` (P30 4f): uma vez por conexão e por peer, com teto.
+    fn note_freshness_blocked(&mut self, peer: PeerId, identity: &IdentityId) {
+        if !self.freshness_blocked_notified.contains(&peer)
+            && self.freshness_blocked_notified.len() < MAX_FRESHNESS_BLOCKED_NOTIFIED
+        {
+            self.freshness_blocked_notified.insert(peer);
+            self.queue.push_back(ChatEvent::MessageBlockedByFreshness {
+                peer,
+                identity: identity.clone(),
+            });
+        }
+    }
+
+    /// Uma prova nova de `identity` foi gravada: o que ficou parado na fila dos devices conectados dela sai.
+    /// Os desconectados saem na reconexão.
+    fn resume_sending_to(&mut self, identity: &IdentityId) {
+        for peer in self.devices_of(identity) {
+            if self.connected.contains(&peer) {
+                self.flush(peer);
+            }
+        }
     }
 
     /// Um device irmão diz que enviou `message` a `to`. Só vale se quem **assinou esta mensagem**
