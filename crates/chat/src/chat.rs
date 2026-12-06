@@ -4233,7 +4233,7 @@ impl Chat {
     fn identity_proof_expired(&self, identity: &IdentityId, now: u64) -> bool {
         identity != self.device.identity()
             && self.is_trusted(identity)
-            && matches!(self.device.freshness(identity), Ok(Some(proof)) if now >= proof.not_after)
+            && matches!(self.device.freshness(identity), Ok(Some(proof)) if now > proof.not_after)
     }
 
     /// O outro lado da conversa com `peer` é uma identidade com a prova guardada vencida? Só quando a conversa
