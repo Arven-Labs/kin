@@ -38,6 +38,12 @@ pub enum Error {
     /// Provas de frescor demais deste peer na janela; o excedente é descartado.
     #[error("prova de frescor descartada: limite de taxa")]
     FreshnessRateLimited,
+    /// Envio recusado (P30 4f): a prova de frescor que guardo da identidade (base58) venceu pelo relógio deste
+    /// computador. Nada foi gravado nem enfileirado. Volta quando uma prova nova dessa identidade for gravada.
+    #[error(
+        "a prova de frescor de {0} que guardo venceu: envio recusado até chegar uma prova nova"
+    )]
+    FreshnessExpired(String),
     /// A sincronização de histórico com um irmão passou do teto de linhas por sessão ou não avança (o
     /// irmão devolve o mesmo cursor sem terminar): parada para não encher o disco nem girar sem fim.
     #[error("sincronização de histórico interrompida: {0}")]

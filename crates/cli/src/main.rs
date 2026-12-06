@@ -1315,6 +1315,8 @@ fn on_event(
                 freshness_row_replaced_notice(&peer.to_string(), &identity.to_base58())
             );
         }
+        // P30 4f: esqueleto; a linha entra na implementação.
+        ChatEvent::MessageBlockedByFreshness { .. } => {}
         // O evento só existe com `--require-approval` (`set_require_approval`).
         ChatEvent::AdmissionRequested { peer, identity } => {
             println!(
