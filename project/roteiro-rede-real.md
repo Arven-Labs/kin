@@ -57,6 +57,32 @@ A caixa postal Nostr **publica eventos kind 1059 em relays públicos que não d�
 
 Depende de o `paired-device`/`multi-device` já passar no lab; replique o passo a passo do `lab/run.sh` (funções dos cenários `paired-device` e `revoke-device`), com A (primário), A2 (device pareado) e C (contato) cada um numa rede. Pareamento: `kin cold init`, `kin pair request/answer/accept` (cabeçalho da CLI; o código de comparação é digitado por você). Esperado: o fan-out chega nos devices, `/trust` libera o anúncio de devices, e `/revoke PREFIXO confirmo` é aprendido por C. Anote o que muda em relação ao lab (por exemplo, A2 não achar C sem `--dial`, já que não há mDNS entre redes).
 
+## Cenário 4: aviso de prova de frescor vencida (P30 4e, ADR 0048)
+
+**Escrito em 2026-12-06 por leitura de `crates/cli/src/freshness.rs` (`CHECK_EVERY`, `Warned`, `expired_notice`) e do cabeçalho da CLI; nada foi executado, e não faz parte do critério do P33.** Cobre o que nenhum teste prova: o aviso aparecer **na tela** de um terminal real (a fiação do `warn_tick` em `main.rs` não tem teste, P41 ee).
+
+**O que se espera ver.** Em B, depois de uma prova guardada de A vencer (validade de 7 dias, `TTL_SECS`) e de A ter sido visto nesta execução, em até ~10 min (um tique de `CHECK_EVERY`), uma linha começando com `(a prova de frescor de <identidade de A> que guardo venceu há N dias, pelo relógio deste computador; nada foi bloqueado ...`. **Uma vez por identidade e estado**: o mesmo estado não repete até o kin reiniciar.
+
+**O difícil é o vencimento.** Não há controle de relógio no `kin` nem cenário de vencimento no lab (conferi `lab/` e `crates/cli/src`). Duas formas, e **a segunda é hipótese, não testada**:
+
+1. **Espera real:** A (primário) e B conversam e B guarda a prova; encerre os dois; passados mais de 7 dias, suba B de novo. Funciona, mas leva uma semana.
+2. **Relógio de B adiantado** (mais de 7 dias) com uma ferramenta que mude só o relógio do processo (por exemplo `faketime` da libfaketime, se existir na máquina). Não sei se o `kin` (Rust, `SystemTime`) respeita essa ferramenta: se o aviso não sair, não conclua que o aviso está quebrado, confira antes se o relógio visto pelo processo mudou. Mudar o relógio do sistema inteiro afeta TLS e outros programas: evite.
+
+**Por que o primário reenvia a prova e some com o aviso.** O primário reenvia a prova ao conectar (`expired_notice` diz isso). Para o aviso aparecer, B precisa **ver** a identidade de A (`ConversationReady`, é o que põe a identidade em `met`) e **não receber** a prova nova. Dois caminhos, ambos por leitura do `expired_notice` e da regra de `accepts_identity`, **nenhum medido**:
+
+- **4a: A me deu `/untrust`.** Em A, `/untrust` no contato B antes de B subir; B reconecta, vê A e a prova não chega. Se A recusar a conversa depois do `/untrust` (não li), o 4b é o caminho.
+- **4b: o par é um device pareado.** B conversa com A2, device pareado da identidade de A (monte como no Cenário 3): o device pareado não entrega prova (P41 n).
+
+**Passos (com o 4a ou o 4b escolhido):**
+
+1. Com A e B conversando, B guarda a prova. Anote a hora (`date -u +%FT%T`).
+2. Encerre B. Faça A ficar sem entregar a prova (4a ou 4b). Faça o relógio de B passar de `emitido + 7 dias` (espera real ou `faketime`).
+3. Suba B com o mesmo `--data-dir` e reconecte a A. Deixe o terminal aberto por **mais de 10 min** e **não digite nada** (o aviso sai no tique, sem comando).
+4. **Medir:** o instante em que a linha apareceu (use o filtro com `date -u` do Cenário 2, a CLI não imprime horário), o número de dias na linha, e se a linha **repetiu** nos 10 min seguintes (esperado: não).
+5. **Some?** Faça A voltar a me aceitar e ser o primário conectado (desfaça o `/untrust` no 4a). Esperado, pelo texto do aviso: B recebe prova nova e o aviso não repete; se B reiniciar sem a prova nova, volta.
+
+**Fica sem teste de propósito:** `Behind` (falta tombstone). Não li o que provoca esse estado em rede real; o `check_all` o cobre por unitário com leitura injetada.
+
 ## Resultado (preencher na execução)
 
 | Cenário | Data | Redes / NAT / operadora | Direta? (n de N) | Tempo até conectar | Observações |
@@ -68,6 +94,7 @@ Depende de o `paired-device`/`multi-device` já passar no lab; replique o passo 
 | 2 (fila e reconexão) | | | | | |
 | 2.4 (atraso depois do reset, P38; n ≥ 10) | | | | | |
 | 3 (3 devices) | | | | | |
+| 4 (aviso de prova vencida; a linha saiu? em quantos min? repetiu?) | | | | | |
 
 ## Critério de pronto do P33
 
