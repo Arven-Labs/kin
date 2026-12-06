@@ -11885,11 +11885,11 @@ mod tests {
 
         bia.flush(ana_peer);
         let early = until(&mut bia, |e| {
-            matches!(e, ChatEvent::Deposited { .. }).then_some(())
+            matches!(e, ChatEvent::Deposited { .. }).then(|| format!("{e:?}"))
         })
         .await;
 
-        assert!(early.is_none(), "vencida: veio o evento Deposited");
+        assert_eq!(early, None, "vencida: veio o evento Deposited");
         assert_eq!(
             relay.deposits().len(),
             0,
