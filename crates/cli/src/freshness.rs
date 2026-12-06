@@ -452,7 +452,7 @@ pub fn unreadable_notice(identity: &str, reason: &str, blocking: bool) -> String
         ""
     };
     format!(
-        "(não consegui ler a prova de frescor ou os tombstones de {identity}: {reason}; sem aviso de vencimento \
+        "(não consegui ler a prova de frescor de {identity}: {reason}; sem aviso de vencimento \
          para ela até a leitura voltar{caveat})"
     )
 }
