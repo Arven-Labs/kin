@@ -3657,7 +3657,7 @@ impl Chat {
             return Err(Error::FreshnessRateLimited);
         }
         seen.1 += 1;
-        if !self.is_trusted(proof.identity()) {
+        if !self.is_trusted(sender) {
             return Ok(());
         }
         // P30 4f: só vale a prova entregue por um device da identidade dela (o primário que a emite é dela).
