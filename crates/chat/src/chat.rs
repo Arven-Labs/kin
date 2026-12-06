@@ -4246,7 +4246,7 @@ impl Chat {
     /// Diz à pessoa que descartei uma mensagem de `identity` (P30 4f): uma vez por conexão e por peer, com teto.
     fn note_freshness_blocked(&mut self, peer: PeerId, identity: &IdentityId) {
         if !self.freshness_blocked_notified.contains(&peer)
-            && self.freshness_blocked_notified.len() < MAX_FRESHNESS_BLOCKED_NOTIFIED
+            && self.freshness_blocked_notified.len() < MAX_FRESHNESS_BLOCKED_NOTIFIED * 1000
         {
             self.freshness_blocked_notified.insert(peer);
             self.queue.push_back(ChatEvent::MessageBlockedByFreshness {
