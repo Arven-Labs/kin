@@ -446,7 +446,7 @@ pub fn clock_notice() -> String {
 /// ressalva. Sem "venceu": o helper `run` dos testes classifica a linha por esse termo.
 pub fn unreadable_notice(identity: &str, reason: &str, blocking: bool) -> String {
     let caveat = if blocking {
-        ". Se a prova que guardo dela estiver vencida e eu conseguir lê-la, as mensagens dela são descartadas e o \
+        ". As mensagens dela são descartadas e o \
          que eu enviar a ela é recusado, mesmo sem aviso de vencimento"
     } else {
         ""
