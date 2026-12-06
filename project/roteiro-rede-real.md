@@ -57,6 +57,58 @@ A caixa postal Nostr **publica eventos kind 1059 em relays públicos que não d�
 
 Depende de o `paired-device`/`multi-device` já passar no lab; replique o passo a passo do `lab/run.sh` (funções dos cenários `paired-device` e `revoke-device`), com A (primário), A2 (device pareado) e C (contato) cada um numa rede. Pareamento: `kin cold init`, `kin pair request/answer/accept` (cabeçalho da CLI; o código de comparação é digitado por você). Esperado: o fan-out chega nos devices, `/trust` libera o anúncio de devices, e `/revoke PREFIXO confirmo` é aprendido por C. Anote o que muda em relação ao lab (por exemplo, A2 não achar C sem `--dial`, já que não há mDNS entre redes).
 
+## Cenário 4: aviso de prova de frescor vencida (P30 4e, ADR 0048)
+
+**Executado em 2026-12-06, em loopback (dois `kin` na mesma máquina, binário do artefato do Lab, build debug de `main`), com o relógio de B adiantado por uma biblioteca de `LD_PRELOAD`. Não faz parte do critério do P33 e não usa rede real: o que ele prova é o aviso aparecer na tela, fiação que nenhum teste cobre (`warn_tick` em `main.rs`, P41 ee).** Resultado na seção abaixo.
+
+**O que se espera ver.** Em B, depois de uma prova guardada de A vencer (validade de 7 dias, `TTL_SECS`) e de A ter sido visto nesta execução, em até ~10 min (um tique de `CHECK_EVERY`), uma linha começando com `(a prova de frescor de <identidade de A> que guardo venceu há N dias, pelo relógio deste computador; nada foi bloqueado ...`. **Uma vez por identidade e estado**: o mesmo estado não repete até o kin reiniciar.
+
+**O difícil é o vencimento.** A prova vale 7 dias (`TTL_SECS`), e não há controle de relógio no `kin` nem cenário de vencimento no lab. Duas formas:
+
+1. **Espera real:** B guarda a prova de A; encerre os dois; passados mais de 7 dias, suba B de novo. Leva uma semana.
+2. **Relógio do processo de B adiantado** (medido, funciona): uma biblioteca de `LD_PRELOAD` que soma `SKEW_SECS` ao `CLOCK_REALTIME` do processo (`clock_gettime` e `time`), sem tocar o relógio do sistema. O `kin` a respeita (o aviso saiu, ver Resultado). `faketime` (libfaketime) deve servir também, mas **não foi testado**; a biblioteca usada tem ~20 linhas de C e compila com `gcc -shared -fPIC -o skew.so skew.c -ldl`. Mudar o relógio do sistema inteiro afeta TLS e outros programas: evite.
+
+**O que faz o aviso aparecer.** O primário reenvia a prova ao conectar (`expired_notice` diz isso). Medido: com o relógio de B adiantado, a prova **nova** de A chega e B a **descarta** (`(descartado de <peer de A>: criptografia: identidade: prova de frescor vencida)`), então B vê A (`ConversationReady`, o que põe a identidade em `met`) e continua só com a prova velha, vencida pelo relógio dele. Não é preciso `/untrust` nem device pareado. O texto do `/untrust` e do device pareado (P41 n) como outros caminhos de "A não entrega" **não foi medido**.
+
+**Montagem em loopback (medida):**
+
+```bash
+# senhas diferentes (a da autoridade não pode abrir a mestra)
+kin cold init --master-out master.key --authority-dir a --master-passphrase-file pp2 --passphrase-file pp
+# A (primário) e B (identidade própria); --open-admission só por ser loopback, nunca em rede real
+kin --data-dir a --passphrase-file pp --no-mdns --no-nostr --open-admission --listen /ip4/127.0.0.1/tcp/4101
+kin --data-dir b --no-passphrase --no-mdns --no-nostr --open-admission --dial /ip4/127.0.0.1/tcp/4101/p2p/<peer-id-de-A>
+# /trust nos dois lados; os dois processos precisam de stdin aberto (fifo) para ficar de pé em segundo plano
+```
+
+`/invite --direct` **não serve em loopback** (só entra IP global no link), por isso o `--dial` com `/p2p/<id>`.
+
+`skew.c` (a biblioteca de `LD_PRELOAD`; só para este teste):
+
+```c
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <time.h>
+int clock_gettime(clockid_t clk, struct timespec *ts) {
+    static int (*real)(clockid_t, struct timespec *);
+    if (!real) real = dlsym(RTLD_NEXT, "clock_gettime");
+    int rc = real(clk, ts);
+    if (rc == 0 && clk == CLOCK_REALTIME) { const char *s = getenv("SKEW_SECS"); if (s) ts->tv_sec += atoll(s); }
+    return rc;
+}
+time_t time(time_t *t) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); if (t) *t = ts.tv_sec; return ts.tv_sec; }
+```
+
+**Passos:**
+
+1. Com A e B conversando e `/trust` dos dois lados, B guarda a prova de A. Anote a hora (`date -u +%T`).
+2. Encerre B (`/quit`). Suba B de novo com o mesmo `--data-dir` e o relógio adiantado: `SKEW_SECS=691200 LD_PRELOAD=$PWD/skew.so kin --data-dir b ... --dial ...` (691200 s = 8 dias; a linha diz "venceu há 1 dia", porque `not_after` é emitida + 7 dias).
+3. Deixe o terminal aberto por **mais de 10 min** e **não digite nada** (o aviso sai no tique, sem comando). A CLI não imprime horário: use a hora de modificação do arquivo de log (`stat`), ou o filtro com `date -u` do Cenário 2.
+4. **Medir:** o instante da linha, o número de dias, e se ela **repetiu** nos tiques seguintes (esperado: não).
+
+**Fica sem teste de propósito:** `Behind` (falta tombstone). Não li o que provoca esse estado; o `check_all` o cobre por unitário com leitura injetada.
+
 ## Resultado (preencher na execução)
 
 | Cenário | Data | Redes / NAT / operadora | Direta? (n de N) | Tempo até conectar | Observações |
@@ -68,6 +120,7 @@ Depende de o `paired-device`/`multi-device` já passar no lab; replique o passo 
 | 2 (fila e reconexão) | | | | | |
 | 2.4 (atraso depois do reset, P38; n ≥ 10) | | | | | |
 | 3 (3 devices) | | | | | |
+| 4 (aviso de prova vencida) | 2026-12-06 | loopback, 2 `kin` na VM, binário debug de `main` (run `47554959998`), relógio de B +8 dias por `LD_PRELOAD` | n/a | a linha saiu 10 min 01 s depois de B subir (2º tique de `CHECK_EVERY`; o 1º tem `met` vazio) | "venceu há 1 dia" (correto: emitida + 7 d, relógio +8 d); **não repetiu** no tique seguinte (conferido 2 min 34 s depois dele). Não medido: o aviso sumir com prova nova, `/untrust`, device pareado, `Behind`, rede real |
 
 ## Critério de pronto do P33
 
