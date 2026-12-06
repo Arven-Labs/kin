@@ -1907,10 +1907,6 @@ impl Chat {
         if self.hello_pending.contains(&peer) || self.lost_state.contains(&peer) {
             return;
         }
-        // P30 4f: a prova guardada venceu; o que está na fila fica nela até chegar uma prova nova.
-        if self.peer_blocked_by_freshness(&peer) {
-            return;
-        }
         let entries = match self.outbox.entries(&peer) {
             Ok(entries) => entries,
             Err(e) => return self.drop_message(peer, e),
