@@ -4231,8 +4231,7 @@ impl Chat {
     /// desliga a barra, mas `freshness_of` (que a CLI usa) devolve `Err` e o aviso da 4e diz só "não consegui
     /// ler a prova": nesse caso a barra está ativa sem o aviso de vencida (limite escrito no ADR 0048).
     fn identity_proof_expired(&self, identity: &IdentityId, now: u64) -> bool {
-        identity != self.device.identity()
-            && self.is_trusted(identity)
+        self.is_trusted(identity)
             && matches!(self.device.freshness(identity), Ok(Some(proof)) if now >= proof.not_after)
     }
 
