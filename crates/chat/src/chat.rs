@@ -3664,7 +3664,7 @@ impl Chat {
         // Sem isto, quem guarda uma prova antiga genuína de X a entrega a quem não guarda nenhuma, e X passa de
         // "ausente" para barrado. `sender` vem da credencial MLS do remetente, não do que ele declara.
         if sender != proof.identity() {
-            return Err(Error::FreshnessNotFromIdentity);
+            return Err(Error::UnauthorizedFreshness);
         }
         let outcome = self.device.store_freshness(proof, now_secs())?;
         self.note_freshness_outcome(peer, proof.identity(), outcome);
