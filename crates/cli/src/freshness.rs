@@ -494,7 +494,7 @@ impl Warned {
         let report = match reading {
             Err(reason) => {
                 return self.unreadable.insert(key.clone()).then(|| {
-                    unreadable_notice(&key, &reason, self.own.as_ref() != Some(identity))
+                    unreadable_notice(&key, &reason, self.own.as_ref() == Some(identity))
                 });
             }
             Ok(None) => {
