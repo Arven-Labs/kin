@@ -438,11 +438,21 @@ pub fn clock_notice() -> String {
         .into()
 }
 
-/// Não deu para ler a prova de `identity`: falha fechada, que não vira "tudo certo".
-pub fn unreadable_notice(identity: &str, reason: &str, _blocking: bool) -> String {
+/// Não deu para ler a prova de `identity`: falha fechada, que não vira "tudo certo". Para um contato
+/// (`blocking`) acrescenta a ressalva da barra (P30 4f): a barra lê só a prova (`identity_proof_expired`), então
+/// uma prova guardada vencida e **legível** barra mesmo sem este aviso (é o caso do tombstone ilegível). O texto é
+/// condicional porque o mesmo erro cobre a prova ilegível, que não barra (fail-open). A identidade própria nunca é
+/// barrada, então não leva a ressalva. Sem "venceu": o helper `run` dos testes classifica a linha por esse termo.
+pub fn unreadable_notice(identity: &str, reason: &str, blocking: bool) -> String {
+    let caveat = if blocking {
+        ". Se a prova que guardo dela estiver vencida e eu conseguir lê-la, as mensagens dela são descartadas e o \
+         que eu enviar a ela é recusado mesmo sem este aviso"
+    } else {
+        ""
+    };
     format!(
         "(não consegui ler a prova de frescor de {identity}: {reason}; sem aviso de vencimento para ela até a \
-         leitura voltar)"
+         leitura voltar{caveat})"
     )
 }
 
