@@ -4260,7 +4260,9 @@ impl Chat {
     /// já trata o desconectado (deposita na caixa postal, se houver, e rediscaria).
     fn resume_sending_to(&mut self, identity: &IdentityId) {
         for peer in self.devices_of(identity) {
-            self.flush(peer);
+            if self.connected.contains(&peer) {
+                self.flush(peer);
+            }
         }
     }
 
