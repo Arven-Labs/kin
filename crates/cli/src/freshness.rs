@@ -493,9 +493,10 @@ impl Warned {
         let key = identity.to_base58();
         let report = match reading {
             Err(reason) => {
-                return self.unreadable.insert(key.clone()).then(|| {
-                    unreadable_notice(&key, &reason, self.own.as_ref() != Some(identity))
-                });
+                return self
+                    .unreadable
+                    .insert(key.clone())
+                    .then(|| unreadable_notice(&key, &reason, false));
             }
             Ok(None) => {
                 self.marks.remove(&key);
