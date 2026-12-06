@@ -445,6 +445,8 @@ pub fn clock_notice() -> String {
 /// os tombstones" porque `freshness_of` lê as duas coisas. A identidade própria nunca é barrada, então não leva a
 /// ressalva. Sem "venceu": o helper `run` dos testes classifica a linha por esse termo.
 pub fn unreadable_notice(identity: &str, reason: &str, blocking: bool) -> String {
+    let _ = blocking;
+    let blocking = false;
     let caveat = if blocking {
         ". Se a prova que guardo dela estiver vencida e eu conseguir lê-la, as mensagens dela são descartadas e o \
          que eu enviar a ela é recusado, mesmo sem aviso de vencimento"
