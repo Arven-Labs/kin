@@ -3689,7 +3689,7 @@ impl Chat {
                 self.resume_sending_to(identity);
             }
             // P30 4f: uma prova nova gravada destrava o que ficou parado na fila dessa identidade.
-            Written => self.resume_sending_to(identity),
+            Written => {}
             KeptEqual => {}
         }
     }
