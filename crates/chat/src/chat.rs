@@ -3558,7 +3558,7 @@ impl Chat {
                         self.on_history_chunk(peer, &sender, items, next, done)
                     }
                     Payload::Revocation(revocation) => self.on_revocation(peer, &revocation),
-                    Payload::Freshness(proof) => self.on_freshness(peer, &proof),
+                    Payload::Freshness(proof) => self.on_freshness(peer, &sender, &proof),
                 }
             }
             Ok(Decrypted::EpochChanged) => {
@@ -3632,14 +3632,21 @@ impl Chat {
         }
     }
 
-    /// Uma prova de frescor chegou de `peer` (P30, 4c; ADR 0048). Ordem, como no tombstone: cota do peer
-    /// (conta toda tentativa, também a recusada: a verificação custa CPU), admissão pela identidade da
-    /// **cadeia assinada** (a minha ou uma que aceitei) e só então a gravação, que confere assinatura,
-    /// cadeia e validade. Só grava: **não repassa** (decisão do dono; a emissão é da 4d). Avisa a aplicação do
-    /// que o store fez só nos dois casos de [`Self::note_freshness_outcome`] (P41 a e s). Prova de identidade
-    /// que eu não aceito é recusada **em silêncio** (`Ok`, P41 h): a cota já foi gasta, nada é gravado e nada
-    /// vai à tela nem ao peer.
-    fn on_freshness(&mut self, peer: PeerId, proof: &Freshness) -> Result<(), Error> {
+    /// Uma prova de frescor chegou de `peer`, cujo device pertence à identidade `sender` (a da credencial MLS,
+    /// P30, 4c; ADR 0048). Ordem, como no tombstone: cota do peer (conta toda tentativa, também a recusada: a
+    /// verificação custa CPU), admissão pela identidade da **cadeia assinada** (a minha ou uma que aceitei),
+    /// remetente (P30 4f: `sender` tem de ser a identidade da prova, senão `FreshnessNotFromIdentity`) e só
+    /// então a gravação, que confere assinatura, cadeia e validade. Só grava: **não repassa** (decisão do dono;
+    /// a emissão é da 4d). Avisa a aplicação do que o store fez só nos dois casos de
+    /// [`Self::note_freshness_outcome`] (P41 a e s). Prova de identidade que eu não aceito é recusada **em
+    /// silêncio** (`Ok`, P41 h), **antes** da checagem do remetente: a cota já foi gasta, nada é gravado e
+    /// nada vai à tela nem ao peer.
+    fn on_freshness(
+        &mut self,
+        peer: PeerId,
+        sender: &IdentityId,
+        proof: &Freshness,
+    ) -> Result<(), Error> {
         let now = Instant::now();
         let window = self.revocation_window;
         // A cota só expira pela janela (reconectar não a devolve); as vencidas são podadas aqui.
@@ -3652,6 +3659,12 @@ impl Chat {
         seen.1 += 1;
         if !self.is_trusted(proof.identity()) {
             return Ok(());
+        }
+        // P30 4f: só vale a prova entregue por um device da identidade dela (o primário que a emite é dela).
+        // Sem isto, quem guarda uma prova antiga genuína de X a entrega a quem não guarda nenhuma, e X passa de
+        // "ausente" para barrado. `sender` vem da credencial MLS do remetente, não do que ele declara.
+        if sender != proof.identity() {
+            return Err(Error::FreshnessNotFromIdentity);
         }
         let outcome = self.device.store_freshness(proof, now_secs())?;
         self.note_freshness_outcome(peer, proof.identity(), outcome);
@@ -12288,10 +12301,11 @@ mod tests {
         let Household {
             mut bia,
             ana_key,
-            sibling: (sibling_peer, mut sibling_raw),
             ana_device: (ana_peer, mut ana_raw),
             ..
         } = household();
+        // Outro device da Ana (e não o irmão da Bia: P30 4f restringe a prova ao device da identidade dela).
+        let (other_peer, mut other_raw) = add_device_of(&mut bia, &ana_key);
         bia.trust(ana_key.id()).unwrap();
         let authority = authority_for(&ana_key);
         for offset in 0..u64::from(FRESHNESS_PER_WINDOW) {
@@ -12309,7 +12323,7 @@ mod tests {
         let kept = bia.freshness_of(&ana_key.id()).unwrap().unwrap();
         assert_ne!(kept.issued_at, extra.issued_at, "a 5ª não grava");
         // Outro peer tem a sua própria cota.
-        bia.on_mls(sibling_peer, &freshness_wire(&mut sibling_raw, &extra))
+        bia.on_mls(other_peer, &freshness_wire(&mut other_raw, &extra))
             .unwrap();
         assert_eq!(
             bia.freshness_of(&ana_key.id()).unwrap().unwrap().issued_at,
@@ -12320,6 +12334,153 @@ mod tests {
         let later = fresh_proof(&authority, 11, &[]);
         bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &later))
             .unwrap();
+    }
+
+    /// Uma prova genuína de `authority`, válida só por mais 2 minutos (emitida há quase 7 dias): a que um
+    /// contato antigo da identidade ainda guarda e poderia entregar a quem não tem nenhuma.
+    fn nearly_expired_proof(authority: &AuthorityIdentity) -> Freshness {
+        let week = 7 * 24 * 3600;
+        authority
+            .issue_freshness(now_secs() - week + 120, week, &[])
+            .unwrap()
+    }
+
+    /// P30 4f, remetente da prova. Controle: a prova da Ana entregue por um device da Ana grava.
+    #[tokio::test]
+    async fn a_proof_delivered_by_a_device_of_its_own_identity_is_stored() {
+        let Household {
+            mut bia,
+            ana_key,
+            ana_device: (ana_peer, mut ana_raw),
+            ..
+        } = household();
+        bia.trust(ana_key.id()).unwrap();
+        let proof = nearly_expired_proof(&authority_for(&ana_key));
+
+        bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &proof))
+            .unwrap();
+
+        let kept = bia.freshness_of(&ana_key.id()).unwrap().unwrap();
+        assert_eq!(kept.issued_at, proof.issued_at, "o efeito existe");
+    }
+
+    /// P30 4f: a prova da Ana entregue por um device de OUTRA identidade (um contato, ou quem só conectou)
+    /// é recusada com o erro e o texto próprios, nada é gravado e a Ana segue "ausente": **não** fica barrada
+    /// quando a prova plantada vence (o efeito que a restrição fecha). Cada volta usa uma casa nova.
+    #[tokio::test]
+    async fn a_proof_delivered_by_a_device_of_another_identity_is_refused_and_plants_nothing() {
+        let mut problems = Vec::new();
+        for deliverer in ["contato de outra identidade", "irmão da Bia"] {
+            let Household {
+                mut bia,
+                ana_key,
+                sibling: (sibling_peer, mut sibling_raw),
+                ..
+            } = household();
+            bia.trust(ana_key.id()).unwrap();
+            // A Carol é contato ACEITO da Bia: confiar numa identidade não vale como ser device da prova.
+            let carol_key = StandaloneIdentity::generate();
+            bia.trust(carol_key.id()).unwrap();
+            let (carol_peer, mut carol_raw) = add_device_of(&mut bia, &carol_key);
+            let proof = nearly_expired_proof(&authority_for(&ana_key));
+            let (peer, wire) = match deliverer {
+                "irmão da Bia" => (sibling_peer, freshness_wire(&mut sibling_raw, &proof)),
+                _ => (carol_peer, freshness_wire(&mut carol_raw, &proof)),
+            };
+
+            let err = bia.on_mls(peer, &wire).err();
+
+            let expected =
+                "prova de frescor recusada: o remetente não é um device da identidade da prova";
+            if err.as_ref().map(ToString::to_string).as_deref() != Some(expected) {
+                problems.push(format!("{deliverer}: erro {err:?}"));
+            }
+            if bia.freshness_of(&ana_key.id()).unwrap().is_some() {
+                problems.push(format!("{deliverer}: a prova plantada foi gravada"));
+            }
+            let after_expiry = proof.not_after + 1;
+            if bia.identity_proof_expired(&ana_key.id(), after_expiry) {
+                problems.push(format!("{deliverer}: a Ana ficou barrada"));
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// P30 4f + P41 (h): a prova de uma identidade que a Bia NÃO aceita, entregue por um device de outra
+    /// identidade que ela também não aceita, é ignorada em silêncio (`Ok`): a checagem de `is_trusted` vem
+    /// ANTES da do remetente, então ninguém gera `Dropped` por uma identidade que a Bia não aceita: nem um
+    /// estranho, nem um contato aceito, nem o irmão dela. Nada é gravado. Teste de caracterização (a ordem já
+    /// era essa): a prova é a mutação de ordem e a que troca `is_trusted(proof.identity())` por
+    /// `is_trusted(sender)`.
+    #[tokio::test]
+    async fn a_proof_of_an_identity_i_do_not_accept_is_ignored_even_from_the_wrong_sender() {
+        let mut problems = Vec::new();
+        for deliverer in ["estranho", "contato aceito", "irmão da Bia"] {
+            let Household {
+                mut bia,
+                sibling: (sibling_peer, mut sibling_raw),
+                ..
+            } = household();
+            let dan_key = StandaloneIdentity::generate();
+            let carol_key = StandaloneIdentity::generate();
+            if deliverer == "contato aceito" {
+                bia.trust(carol_key.id()).unwrap();
+            }
+            let (carol_peer, mut carol_raw) = add_device_of(&mut bia, &carol_key);
+            let proof = nearly_expired_proof(&authority_for(&dan_key));
+            let (peer, wire) = if deliverer == "irmão da Bia" {
+                (sibling_peer, freshness_wire(&mut sibling_raw, &proof))
+            } else {
+                (carol_peer, freshness_wire(&mut carol_raw, &proof))
+            };
+
+            let result = bia.on_mls(peer, &wire);
+
+            if result.is_err() {
+                problems.push(format!("{deliverer}: {result:?}"));
+            }
+            if bia.freshness_of(&dan_key.id()).unwrap().is_some() {
+                problems.push(format!("{deliverer}: gravou"));
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// P30 4f: a recusa por remetente errado gasta a cota do peer (a tentativa custa o mesmo que a de
+    /// identidade não aceita): na 5ª, o erro é o da cota, não o do remetente.
+    #[tokio::test]
+    async fn a_refused_sender_still_spends_the_freshness_quota() {
+        let Household {
+            mut bia, ana_key, ..
+        } = household();
+        bia.trust(ana_key.id()).unwrap();
+        let carol_key = StandaloneIdentity::generate();
+        let (carol_peer, mut carol_raw) = add_device_of(&mut bia, &carol_key);
+        let proof = nearly_expired_proof(&authority_for(&ana_key));
+        let mut errors = Vec::new();
+
+        for _ in 0..=FRESHNESS_PER_WINDOW {
+            let err = bia
+                .on_mls(carol_peer, &freshness_wire(&mut carol_raw, &proof))
+                .err();
+            errors.push(format!("{err:?}"));
+        }
+
+        let quota = usize::try_from(FRESHNESS_PER_WINDOW).unwrap();
+        let wrong: Vec<String> = errors
+            .iter()
+            .enumerate()
+            .filter(|(i, got)| {
+                let want = if *i < quota {
+                    "Some(FreshnessNotFromIdentity)"
+                } else {
+                    "Some(FreshnessRateLimited)"
+                };
+                got.as_str() != want
+            })
+            .map(|(i, got)| format!("tentativa {}: {got}", i + 1))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// A cota conta a tentativa **antes** da admissão: provas de identidade desconhecida também a gastam
