@@ -3657,14 +3657,11 @@ impl Chat {
             return Err(Error::FreshnessRateLimited);
         }
         seen.1 += 1;
-        if !self.is_trusted(proof.identity()) {
-            return Ok(());
-        }
-        // P30 4f: só vale a prova entregue por um device da identidade dela (o primário que a emite é dela).
-        // Sem isto, quem guarda uma prova antiga genuína de X a entrega a quem não guarda nenhuma, e X passa de
-        // "ausente" para barrado. `sender` vem da credencial MLS do remetente, não do que ele declara.
         if sender != proof.identity() {
             return Err(Error::FreshnessNotFromIdentity);
+        }
+        if !self.is_trusted(proof.identity()) {
+            return Ok(());
         }
         let outcome = self.device.store_freshness(proof, now_secs())?;
         self.note_freshness_outcome(peer, proof.identity(), outcome);
