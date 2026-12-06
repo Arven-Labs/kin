@@ -3558,7 +3558,7 @@ impl Chat {
                         self.on_history_chunk(peer, &sender, items, next, done)
                     }
                     Payload::Revocation(revocation) => self.on_revocation(peer, &revocation),
-                    Payload::Freshness(proof) => self.on_freshness(peer, &proof),
+                    Payload::Freshness(proof) => self.on_freshness(peer, &sender, &proof),
                 }
             }
             Ok(Decrypted::EpochChanged) => {
@@ -3632,14 +3632,21 @@ impl Chat {
         }
     }
 
-    /// Uma prova de frescor chegou de `peer` (P30, 4c; ADR 0048). Ordem, como no tombstone: cota do peer
-    /// (conta toda tentativa, também a recusada: a verificação custa CPU), admissão pela identidade da
-    /// **cadeia assinada** (a minha ou uma que aceitei) e só então a gravação, que confere assinatura,
-    /// cadeia e validade. Só grava: **não repassa** (decisão do dono; a emissão é da 4d). Avisa a aplicação do
-    /// que o store fez só nos dois casos de [`Self::note_freshness_outcome`] (P41 a e s). Prova de identidade
-    /// que eu não aceito é recusada **em silêncio** (`Ok`, P41 h): a cota já foi gasta, nada é gravado e nada
-    /// vai à tela nem ao peer.
-    fn on_freshness(&mut self, peer: PeerId, proof: &Freshness) -> Result<(), Error> {
+    /// Uma prova de frescor chegou de `peer`, cujo device pertence à identidade `sender` (a da credencial MLS,
+    /// P30, 4c; ADR 0048). Ordem, como no tombstone: cota do peer (conta toda tentativa, também a recusada: a
+    /// verificação custa CPU), admissão pela identidade da **cadeia assinada** (a minha ou uma que aceitei),
+    /// remetente (P30 4f: `sender` tem de ser a identidade da prova, senão `FreshnessNotFromIdentity`) e só
+    /// então a gravação, que confere assinatura, cadeia e validade. Só grava: **não repassa** (decisão do dono;
+    /// a emissão é da 4d). Avisa a aplicação do que o store fez só nos dois casos de
+    /// [`Self::note_freshness_outcome`] (P41 a e s). Prova de identidade que eu não aceito é recusada **em
+    /// silêncio** (`Ok`, P41 h), **antes** da checagem do remetente: a cota já foi gasta, nada é gravado e
+    /// nada vai à tela nem ao peer.
+    fn on_freshness(
+        &mut self,
+        peer: PeerId,
+        sender: &IdentityId,
+        proof: &Freshness,
+    ) -> Result<(), Error> {
         let now = Instant::now();
         let window = self.revocation_window;
         // A cota só expira pela janela (reconectar não a devolve); as vencidas são podadas aqui.
@@ -3655,8 +3662,8 @@ impl Chat {
         }
         // P30 4f: só vale a prova entregue por um device da identidade dela (o primário que a emite é dela).
         // Sem isto, quem guarda uma prova antiga genuína de X a entrega a quem não guarda nenhuma, e X passa de
-        // "ausente" para barrado. Conversa sem uma única identidade do outro lado (`None`) não se atribui: recusa.
-        if self.conversation_identity(&peer).as_ref() != Some(proof.identity()) {
+        // "ausente" para barrado. `sender` vem da credencial MLS do remetente, não do que ele declara.
+        if sender != proof.identity() {
             return Err(Error::FreshnessNotFromIdentity);
         }
         let outcome = self.device.store_freshness(proof, now_secs())?;
@@ -12371,7 +12378,9 @@ mod tests {
                 ..
             } = household();
             bia.trust(ana_key.id()).unwrap();
+            // A Carol é contato ACEITO da Bia: confiar numa identidade não vale como ser device da prova.
             let carol_key = StandaloneIdentity::generate();
+            bia.trust(carol_key.id()).unwrap();
             let (carol_peer, mut carol_raw) = add_device_of(&mut bia, &carol_key);
             let proof = nearly_expired_proof(&authority_for(&ana_key));
             let (peer, wire) = match deliverer {
@@ -12395,6 +12404,27 @@ mod tests {
             }
         }
         assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// P30 4f + P41 (h): a prova de uma identidade que a Bia NÃO aceita, entregue por um device de outra
+    /// identidade que ela também não aceita, é ignorada em silêncio (`Ok`): a checagem de `is_trusted` vem
+    /// ANTES da do remetente, então um estranho conectado não gera `Dropped` para identidades que ninguém
+    /// aceitou. Nada é gravado.
+    #[tokio::test]
+    async fn a_proof_of_an_identity_i_do_not_accept_is_ignored_even_from_the_wrong_sender() {
+        let Household { mut bia, .. } = household();
+        let dan_key = StandaloneIdentity::generate();
+        let carol_key = StandaloneIdentity::generate();
+        let (carol_peer, mut carol_raw) = add_device_of(&mut bia, &carol_key);
+        let proof = nearly_expired_proof(&authority_for(&dan_key));
+
+        let result = bia.on_mls(carol_peer, &freshness_wire(&mut carol_raw, &proof));
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            bia.freshness_of(&dan_key.id()).unwrap().is_none(),
+            "nada gravado"
+        );
     }
 
     /// P30 4f: a recusa por remetente errado gasta a cota do peer (a tentativa custa o mesmo que a de
