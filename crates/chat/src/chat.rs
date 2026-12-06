@@ -3524,7 +3524,7 @@ impl Chat {
                 if matches!(payload, Payload::Message(_) | Payload::DeviceList(_))
                     && self.identity_proof_expired(&sender, now_secs())
                 {
-                    if matches!(payload, Payload::Message(_)) {
+                    if matches!(payload, Payload::Message(_) | Payload::DeviceList(_)) {
                         self.note_freshness_blocked(peer, &sender);
                     }
                     return Ok(());
