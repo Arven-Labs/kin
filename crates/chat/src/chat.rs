@@ -12408,23 +12408,42 @@ mod tests {
 
     /// P30 4f + P41 (h): a prova de uma identidade que a Bia NÃO aceita, entregue por um device de outra
     /// identidade que ela também não aceita, é ignorada em silêncio (`Ok`): a checagem de `is_trusted` vem
-    /// ANTES da do remetente, então um estranho conectado não gera `Dropped` para identidades que ninguém
-    /// aceitou. Nada é gravado.
+    /// ANTES da do remetente, então ninguém gera `Dropped` por uma identidade que a Bia não aceita: nem um
+    /// estranho, nem um contato aceito, nem o irmão dela. Nada é gravado. Teste de caracterização (a ordem já
+    /// era essa): a prova é a mutação de ordem e a que troca `is_trusted(proof.identity())` por
+    /// `is_trusted(sender)`.
     #[tokio::test]
     async fn a_proof_of_an_identity_i_do_not_accept_is_ignored_even_from_the_wrong_sender() {
-        let Household { mut bia, .. } = household();
-        let dan_key = StandaloneIdentity::generate();
-        let carol_key = StandaloneIdentity::generate();
-        let (carol_peer, mut carol_raw) = add_device_of(&mut bia, &carol_key);
-        let proof = nearly_expired_proof(&authority_for(&dan_key));
+        let mut problems = Vec::new();
+        for deliverer in ["estranho", "contato aceito", "irmão da Bia"] {
+            let Household {
+                mut bia,
+                sibling: (sibling_peer, mut sibling_raw),
+                ..
+            } = household();
+            let dan_key = StandaloneIdentity::generate();
+            let carol_key = StandaloneIdentity::generate();
+            if deliverer == "contato aceito" {
+                bia.trust(carol_key.id()).unwrap();
+            }
+            let (carol_peer, mut carol_raw) = add_device_of(&mut bia, &carol_key);
+            let proof = nearly_expired_proof(&authority_for(&dan_key));
+            let (peer, wire) = if deliverer == "irmão da Bia" {
+                (sibling_peer, freshness_wire(&mut sibling_raw, &proof))
+            } else {
+                (carol_peer, freshness_wire(&mut carol_raw, &proof))
+            };
 
-        let result = bia.on_mls(carol_peer, &freshness_wire(&mut carol_raw, &proof));
+            let result = bia.on_mls(peer, &wire);
 
-        assert!(result.is_ok(), "{result:?}");
-        assert!(
-            bia.freshness_of(&dan_key.id()).unwrap().is_none(),
-            "nada gravado"
-        );
+            if result.is_err() {
+                problems.push(format!("{deliverer}: {result:?}"));
+            }
+            if bia.freshness_of(&dan_key.id()).unwrap().is_some() {
+                problems.push(format!("{deliverer}: gravou"));
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
     }
 
     /// P30 4f: a recusa por remetente errado gasta a cota do peer (a tentativa custa o mesmo que a de
