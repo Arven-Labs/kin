@@ -11884,28 +11884,29 @@ mod tests {
         bia.set_mailbox(MemoryMailbox::new(&relay, bia.peer_id()));
 
         bia.flush(ana_peer);
-        let early = until(&mut bia, |e| {
-            matches!(e, ChatEvent::Deposited { .. }).then(|| format!("{e:?}"))
-        })
-        .await;
+        // O `send_to` também enfileira o espelho para o meu irmão (identidade própria, nunca barrada): o
+        // depósito dele é esperado e não conta. Só o que vai para a Ana prova a barra.
+        let to_ana = |e: ChatEvent| match e {
+            ChatEvent::Deposited { peer, .. } if peer == ana_peer => Some(()),
+            _ => None,
+        };
+        let early = until(&mut bia, to_ana).await;
 
-        assert_eq!(early, None, "vencida: veio o evento Deposited");
-        assert_eq!(
-            relay.deposits().len(),
-            0,
-            "vencida: nada é depositado (conectado: {}, bloqueado: {})",
-            bia.connected.contains(&ana_peer),
-            bia.peer_blocked_by_freshness(&ana_peer)
-        );
+        assert_eq!(early, None, "vencida: veio o evento Deposited da Ana");
+        let deposits_to_ana = |relay: &MemoryRelay| {
+            relay
+                .deposits()
+                .iter()
+                .filter(|deposit| deposit.to == ana_peer)
+                .count()
+        };
+        assert_eq!(deposits_to_ana(&relay), 0, "vencida: nada vai para a Ana");
         let fresh = fresh_proof(&authority, 0, &[]);
         bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &fresh))
             .unwrap();
-        let late = until(&mut bia, |e| {
-            matches!(e, ChatEvent::Deposited { .. }).then_some(())
-        })
-        .await;
+        let late = until(&mut bia, to_ana).await;
         assert!(late.is_some(), "prova nova: deposita");
-        assert_eq!(relay.deposits().len(), 1);
+        assert_eq!(deposits_to_ana(&relay), 1);
     }
 
     /// P30 4f: a regra do vencimento, no relógio dado. Exatamente em `not_after` está vencida, um segundo antes
