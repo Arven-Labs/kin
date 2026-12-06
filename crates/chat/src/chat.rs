@@ -3521,8 +3521,10 @@ impl Chat {
                 // por este mesmo canal, depois do `decrypt`). Pelo envio direto o transporte já confirmou a
                 // entrega, então o remetente a vê como entregue. Só a **mensagem** gera o aviso: a lista de
                 // devices o kin manda sozinho a cada conexão, sem ninguém ter escrito nada.
-                if matches!(payload, Payload::Message(_) | Payload::DeviceList(_))
-                    && self.identity_proof_expired(&sender, now_secs())
+                if matches!(
+                    payload,
+                    Payload::Message(_) | Payload::DeviceList(_) | Payload::Freshness(_)
+                ) && self.identity_proof_expired(&sender, now_secs())
                 {
                     if matches!(payload, Payload::Message(_)) {
                         self.note_freshness_blocked(peer, &sender);
