@@ -1610,7 +1610,7 @@ mod tests {
             "IdBase58",
             "leitura falhou",
             "sem aviso de vencimento",
-            "se a prova que guardo dela estiver vencida e eu conseguir lê-la",
+            "Se a prova que guardo dela estiver vencida e eu conseguir lê-la",
             "as mensagens dela são descartadas",
             "o que eu enviar a ela é recusado",
             "mesmo sem este aviso",
