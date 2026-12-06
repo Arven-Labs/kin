@@ -390,8 +390,9 @@ pub fn expired_notice(identity: &str, days: u64, blocking: bool) -> String {
         n => format!("há {n} dias"),
     };
     let effect = if blocking {
-        "por isso descarto o que ela me manda (quem escreveu vê \"entregue\" e a mensagem não é reenviada) e \
-         recuso o que eu enviar a ela; a conversa e as mensagens guardadas não foram apagadas"
+        "por isso descarto o que ela me manda (se foi enviado direto, quem escreveu vê \"entregue\" e a mensagem \
+         pode não ser reenviada) e recuso o que eu enviar a ela; a conversa e as mensagens guardadas não foram \
+         apagadas"
     } else {
         "nada foi bloqueado e a conversa segue"
     };
@@ -404,15 +405,18 @@ pub fn expired_notice(identity: &str, days: u64, blocking: bool) -> String {
 }
 
 /// P30 4f: descartei uma mensagem de `identity` (recebida de `peer`) porque a prova de frescor que guardo dela
-/// venceu. Diz o fato, o que se perde (o remetente viu "entregue") e o que faz voltar (prova nova do primário).
-/// Uma vez por conexão e por peer.
+/// venceu. Diz o fato, o que se perde (pelo envio direto o remetente viu "entregue"), o que mais é recusado e o
+/// que faz voltar (prova nova **gravada**, vinda do primário; quem só alcança um device pareado não recebe
+/// prova, P41 n). Pede para conferir o relógio: um relógio adiantado vence todas as provas. Uma vez por
+/// conexão e por peer.
 pub fn message_blocked_notice(peer: &str, identity: &str) -> String {
     format!(
         "(descartei uma mensagem de {identity} (via {peer}): a prova de frescor que guardo dessa identidade \
-         venceu, pelo relógio deste computador. Quem escreveu a viu como entregue e ela não será reenviada; \
-         o que eu enviar a essa identidade também é recusado até lá. A conversa não foi apagada. Volta quando \
-         eu estiver conectado ao primário dessa identidade, com o kin dele aberto e me aceitando, e ele me \
-         mandar uma prova nova. Este aviso sai uma vez por conexão)"
+         venceu, pelo relógio deste computador (confira se ele está certo). Se ela a enviou direto, viu \
+         \"entregue\" e a mensagem pode não ser reenviada; o que eu enviar a essa identidade também é recusado \
+         até lá. A conversa não foi apagada. Volta quando eu estiver conectado ao primário dessa identidade, \
+         com o kin dele aberto e me aceitando, e ele me mandar uma prova nova que eu grave; quem só alcança um \
+         device pareado dele não recebe prova, e nada no app resolve isso. Este aviso sai uma vez por conexão)"
     )
 }
 
@@ -1638,12 +1642,15 @@ mod tests {
             "IdBase58",
             "descartei",
             "venceu",
+            "confira se ele está certo",
             "entregue",
-            "não será reenviada",
+            "pode não ser reenviada",
             "recusado",
             "não foi apagada",
             "primário",
             "me aceitando",
+            "device pareado",
+            "nada no app resolve",
             "uma vez por conexão",
         ] {
             assert!(notice.contains(part), "falta {part:?}: {notice}");

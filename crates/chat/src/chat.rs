@@ -110,12 +110,15 @@ pub enum ChatEvent {
         peer: PeerId,
         identity: IdentityId,
     },
-    /// P30 4f: `peer` mandou uma mensagem (ou espelho, pedido ou página de histórico, lista de devices) de
-    /// `identity` e eu **a descartei** porque a prova de frescor que guardo dessa identidade venceu pelo relógio
-    /// deste computador. O descarte é definitivo: o transporte já confirmou a entrega (`Delivered` do outro lado),
-    /// então quem escreveu vê "entregue" e não reenvia. A conversa e a fila continuam; o que a faz voltar é uma
-    /// prova nova gravada. Uma vez por conexão e por peer, com teto; só local. Nada diz que a identidade foi
-    /// comprometida.
+    /// P30 4f: `peer` mandou uma **mensagem** de `identity` e eu **a descartei** porque a prova de frescor que
+    /// guardo dessa identidade venceu pelo relógio deste computador. (A lista de devices dela também é
+    /// descartada, mas em silêncio: o kin a manda sozinho a cada conexão. `Sent` e histórico só valem do meu
+    /// irmão, que nunca é barrado.) Pelo envio direto o transporte já confirmou a entrega (`Delivered` do outro
+    /// lado), então quem escreveu vê "entregue" e não reenvia; pela caixa postal a mensagem segue na outbox dele
+    /// e pode chegar depois de uma prova nova. A conversa e a fila continuam; o que a faz voltar é uma prova
+    /// nova **gravada**: uma prova de rank menor que a guardada (P41 a) não vale, e quem só alcança um device
+    /// pareado (P41 n) não recebe prova. Uma vez por conexão e por peer, com teto; só local. Nada diz que a
+    /// identidade foi comprometida.
     MessageBlockedByFreshness {
         peer: PeerId,
         identity: IdentityId,
@@ -3515,12 +3518,15 @@ impl Chat {
                 self.announce_freshness(peer);
                 // P30 4f: a prova de frescor que guardo do remetente venceu. Só mensagem e lista de devices são
                 // descartadas; a prova nova, o tombstone e a lista de relays seguem (a prova que destrava chega
-                // por este mesmo canal, depois do `decrypt`). O transporte já confirmou a entrega, então o
-                // remetente a vê como entregue e não a reenvia.
+                // por este mesmo canal, depois do `decrypt`). Pelo envio direto o transporte já confirmou a
+                // entrega, então o remetente a vê como entregue. Só a **mensagem** gera o aviso: a lista de
+                // devices o kin manda sozinho a cada conexão, sem ninguém ter escrito nada.
                 if matches!(payload, Payload::Message(_) | Payload::DeviceList(_))
                     && self.identity_proof_expired(&sender, now_secs())
                 {
-                    self.note_freshness_blocked(peer, &sender);
+                    if matches!(payload, Payload::Message(_)) {
+                        self.note_freshness_blocked(peer, &sender);
+                    }
                     return Ok(());
                 }
                 match payload {
@@ -4217,11 +4223,15 @@ impl Chat {
 
     /// A prova de frescor que guardo de `identity` venceu em `now`? Só a vencida (`now >= not_after`, a mesma conta
     /// de [`FreshnessReport`]): sem prova guardada (ausente), a minha identidade (os meus devices são família),
-    /// quem não aceitei, o relógio em 0 e um erro de leitura do store dão `false` (P30 4f). O erro de leitura
-    /// não barra (fail-open): o aviso da 4e já diz "não consegui ler a prova".
+    /// quem não aceitei, o relógio em 0 e um erro de leitura da **prova** dão `false` (P30 4f). O erro de leitura
+    /// não barra (fail-open): o aviso da 4e já diz "não consegui ler a prova". Lê só a prova, não os tombstones
+    /// (auditoria: o resumo dos tombstones, que o relatório calcula, fazia uma linha ilegível deles desligar a
+    /// barra, e custava duas consultas por mensagem).
     fn identity_proof_expired(&self, identity: &IdentityId, now: u64) -> bool {
-        identity != self.device.identity()
-            && matches!(self.freshness_at(identity, now), Ok(Some(report)) if report.expired)
+        now != 0
+            && identity != self.device.identity()
+            && self.is_trusted(identity)
+            && matches!(self.device.freshness(identity), Ok(Some(proof)) if now >= proof.not_after)
     }
 
     /// O outro lado da conversa com `peer` é uma identidade com a prova guardada vencida? Só quando a conversa
@@ -4244,13 +4254,11 @@ impl Chat {
         }
     }
 
-    /// Uma prova nova de `identity` foi gravada: o que ficou parado na fila dos devices conectados dela sai.
-    /// Os desconectados saem na reconexão.
+    /// Uma prova nova de `identity` foi gravada: o que ficou parado na fila de cada device dela sai. O `flush`
+    /// já trata o desconectado (deposita na caixa postal, se houver, e rediscaria).
     fn resume_sending_to(&mut self, identity: &IdentityId) {
         for peer in self.devices_of(identity) {
-            if self.connected.contains(&peer) {
-                self.flush(peer);
-            }
+            self.flush(peer);
         }
     }
 
@@ -11803,6 +11811,92 @@ mod tests {
         assert_eq!(received_texts(&seen), ["vale"], "{seen:?}");
         assert!(blocked_notices(&seen).is_empty());
         bia.send_to(&ana, "vale também", None).unwrap();
+    }
+
+    /// P30 4f: a lista de devices de uma identidade com a prova vencida é descartada (o contato não me faz discar
+    /// o device novo) **em silêncio**: o kin a manda sozinho a cada conexão, e dizer "descartei uma mensagem"
+    /// seria falso. A marca do aviso de mensagem não é gasta por ela. Cada volta usa uma casa nova (a lista só
+    /// age uma vez por conexão).
+    #[tokio::test]
+    async fn a_device_list_from_an_expired_identity_is_dropped_silently_and_spends_no_notice() {
+        let mut problems = Vec::new();
+        for (expired, want_learned) in [(false, true), (true, false)] {
+            let Household {
+                mut bia,
+                ana,
+                ana_key,
+                ana_device: (ana_peer, mut ana_raw),
+                ..
+            } = household();
+            bia.trust(ana.clone()).unwrap();
+            if expired {
+                store_expired_proof(&mut bia, &ana_key);
+            }
+            let device = invite_for(&ana_key);
+            let _ = events(&mut bia);
+
+            bia.on_mls(
+                ana_peer,
+                &device_list_wire(&mut ana_raw, vec![device.clone()]),
+            )
+            .unwrap();
+
+            let learned = bia.expected.get(&device.peer_id()) == Some(&ana);
+            let notices = blocked_notices(&events(&mut bia)).len();
+            if (learned, notices) != (want_learned, 0) {
+                problems.push(format!(
+                    "vencida={expired}: aprendeu {learned} (queria {want_learned}), avisos {notices} (queria 0)"
+                ));
+            }
+            if expired {
+                bia.on_mls(ana_peer, &wire(&mut ana_raw, "oi")).unwrap();
+                let after = blocked_notices(&events(&mut bia)).len();
+                if after != 1 {
+                    problems.push(format!(
+                        "a mensagem depois da lista avisou {after} vez(es), queria 1"
+                    ));
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// P30 4f: o que esperou na fila de um device **desconectado** é depositado na caixa postal quando a prova
+    /// nova é gravada, e não antes (`flush` bloqueado: nada é depositado enquanto a prova está vencida).
+    #[tokio::test]
+    async fn a_new_proof_deposits_what_waited_for_an_offline_device() {
+        let Household {
+            mut bia,
+            ana,
+            ana_key,
+            ana_device: (ana_peer, mut ana_raw),
+            ..
+        } = household();
+        bia.trust(ana.clone()).unwrap();
+        bia.send_to(&ana, "preso", None).unwrap();
+        let authority = store_expired_proof(&mut bia, &ana_key);
+        let relay = MemoryRelay::default();
+        bia.set_mailbox(MemoryMailbox::new(&relay, bia.peer_id()));
+
+        bia.flush(ana_peer);
+        let early = until(&mut bia, |e| {
+            matches!(e, ChatEvent::Deposited { .. }).then_some(())
+        })
+        .await;
+
+        assert!(
+            early.is_none() && relay.deposits().is_empty(),
+            "vencida: nada é depositado"
+        );
+        let fresh = fresh_proof(&authority, 0, &[]);
+        bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &fresh))
+            .unwrap();
+        let late = until(&mut bia, |e| {
+            matches!(e, ChatEvent::Deposited { .. }).then_some(())
+        })
+        .await;
+        assert!(late.is_some(), "prova nova: deposita");
+        assert_eq!(relay.deposits().len(), 1);
     }
 
     /// P30 4f: a regra do vencimento, no relógio dado. Exatamente em `not_after` está vencida, um segundo antes
