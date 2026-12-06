@@ -42,7 +42,8 @@
 //! cada 15 s) e um `/revoke` bem-sucedido a reemite sozinho, para o resumo contar o tombstone novo. Só o
 //! primário emite (nos demais, `/freshness` diz isso). Todo device avisa (a cada 10 min, uma vez por estado)
 //! quando a prova que guarda de uma identidade vista nesta execução venceu ou diz que falta um tombstone
-//! (P30 4e); só avisa, nada é bloqueado.
+//! (P30 4e). **Prova vencida de um contato (P30 4f):** descarta o que ele manda e recusa o que se envia a ele
+//! (nada é apagado); a identidade própria nunca é barrada, então o aviso dela só avisa.
 //! Device pareado sem copiar a mestra: `kin pair request/answer/accept` (ADR 0020) e depois `kin --data-dir DIR`
 //! normal; o diretório com `primary.id` abre como device da identidade do primário (ADR 0021).
 //! O `/pair` antigo (copiar a chave mestra por `kin://pair/...` e `--pair`) foi **removido** (ADR 0035): a CLI no modo

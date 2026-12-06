@@ -4238,7 +4238,7 @@ impl Chat {
     /// de [`FreshnessReport`]): sem prova guardada (ausente), a minha identidade (os meus devices são família),
     /// quem não aceitei, o relógio em 0 (`0 >= not_after` é falso: vale por aritmética, sem checagem própria) e um
     /// erro de leitura da **prova** dão `false` (P30 4f). O erro de leitura da prova não barra (fail-open): o
-    /// aviso da 4e já diz "não consegui ler a prova ou os tombstones". Lê só a prova, não os tombstones
+    /// aviso da 4e já diz "não consegui ler a prova de frescor ou os tombstones". Lê só a prova, não os tombstones
     /// (auditoria: o resumo dos tombstones, que o relatório calcula, fazia uma linha ilegível deles desligar a
     /// barra, e custava duas consultas por mensagem). **Consequência:** com a prova vencida e legível, um
     /// tombstone ilegível NÃO desliga a barra, mas `freshness_of` (que a CLI usa) devolve `Err`: nesse caso a
