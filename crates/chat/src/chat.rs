@@ -3653,6 +3653,12 @@ impl Chat {
         if !self.is_trusted(proof.identity()) {
             return Ok(());
         }
+        // P30 4f: só vale a prova entregue por um device da identidade dela (o primário que a emite é dela).
+        // Sem isto, quem guarda uma prova antiga genuína de X a entrega a quem não guarda nenhuma, e X passa de
+        // "ausente" para barrado. Conversa sem uma única identidade do outro lado (`None`) não se atribui: recusa.
+        if self.conversation_identity(&peer).as_ref() != Some(proof.identity()) {
+            return Err(Error::FreshnessNotFromIdentity);
+        }
         let outcome = self.device.store_freshness(proof, now_secs())?;
         self.note_freshness_outcome(peer, proof.identity(), outcome);
         Ok(())
