@@ -1581,11 +1581,6 @@ impl Chat {
             return Err(Error::NoConversation(peer));
         }
         // P30 4f: antes de gravar qualquer coisa.
-        if let Some(contact) = self.sole_identity(&peer)
-            && self.identity_proof_expired(&contact, now_secs())
-        {
-            return Err(Error::FreshnessExpired(contact.to_base58()));
-        }
         let message = Message::new(text.into(), parent);
         // Histórico (P10a), antes de enfileirar: uma queda no meio não perde a linha. Só se a conversa
         // tem exatamente uma identidade do outro lado (a mesma regra de `device_list_for`).
