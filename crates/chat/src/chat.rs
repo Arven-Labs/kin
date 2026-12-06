@@ -11876,6 +11876,11 @@ mod tests {
         bia.send_to(&ana, "preso", None).unwrap();
         let authority = store_expired_proof(&mut bia, &ana_key);
         let relay = MemoryRelay::default();
+        assert!(
+            bia.peer_blocked_by_freshness(&ana_peer) && !bia.connected.contains(&ana_peer),
+            "premissa: Ana desconectada e bloqueada"
+        );
+        assert_eq!(bia.queued(&ana_peer), 1, "premissa: 1 mensagem na fila");
         bia.set_mailbox(MemoryMailbox::new(&relay, bia.peer_id()));
 
         bia.flush(ana_peer);
