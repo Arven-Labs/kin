@@ -1818,10 +1818,6 @@ impl Chat {
         let Some(mailbox) = self.mailbox.as_ref() else {
             return;
         };
-        // P30 4f: não deposita para quem tem a prova guardada vencida (a mensagem segue na outbox).
-        if self.peer_blocked_by_freshness(&peer) {
-            return;
-        }
         // O relay guarda por `retention`: o que foi depositado há mais da metade disso e segue sem ack
         // volta para a fila de depósito, antes de o relay esquecê-lo.
         if let Some(retention) = mailbox.retention()
