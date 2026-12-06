@@ -390,7 +390,7 @@ pub fn expired_notice(identity: &str, days: u64, blocking: bool) -> String {
         n => format!("há {n} dias"),
     };
     let effect = if blocking {
-        "por isso descarto o que ela me manda (se foi enviado direto, quem escreveu vê \"entregue\" e a mensagem \
+        "por isso descarto as mensagens que ela me manda (se foi enviado direto, quem escreveu vê \"entregue\" e a mensagem \
          pode não ser reenviada) e recuso o que eu enviar a ela; a conversa e as mensagens guardadas não foram \
          apagadas"
     } else {

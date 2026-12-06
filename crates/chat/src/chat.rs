@@ -4223,13 +4223,15 @@ impl Chat {
 
     /// A prova de frescor que guardo de `identity` venceu em `now`? Só a vencida (`now >= not_after`, a mesma conta
     /// de [`FreshnessReport`]): sem prova guardada (ausente), a minha identidade (os meus devices são família),
-    /// quem não aceitei, o relógio em 0 e um erro de leitura da **prova** dão `false` (P30 4f). O erro de leitura
-    /// não barra (fail-open): o aviso da 4e já diz "não consegui ler a prova". Lê só a prova, não os tombstones
-    /// (auditoria: o resumo dos tombstones, que o relatório calcula, fazia uma linha ilegível deles desligar a
-    /// barra, e custava duas consultas por mensagem).
+    /// quem não aceitei, o relógio em 0 (`0 >= not_after` é falso: vale por aritmética, sem checagem própria) e um
+    /// erro de leitura da **prova** dão `false` (P30 4f). O erro de leitura da prova não barra (fail-open): o
+    /// aviso da 4e já diz "não consegui ler a prova". Lê só a prova, não os tombstones (auditoria: o resumo dos
+    /// tombstones, que o relatório calcula, fazia uma linha ilegível deles desligar a barra, e custava duas
+    /// consultas por mensagem). **Consequência:** com a prova vencida e legível, um tombstone ilegível NÃO
+    /// desliga a barra, mas `freshness_of` (que a CLI usa) devolve `Err` e o aviso da 4e diz só "não consegui
+    /// ler a prova": nesse caso a barra está ativa sem o aviso de vencida (limite escrito no ADR 0048).
     fn identity_proof_expired(&self, identity: &IdentityId, now: u64) -> bool {
-        now != 0
-            && identity != self.device.identity()
+        identity != self.device.identity()
             && self.is_trusted(identity)
             && matches!(self.device.freshness(identity), Ok(Some(proof)) if now >= proof.not_after)
     }
@@ -11941,6 +11943,15 @@ mod tests {
             ),
             ("relógio em 0", bia.identity_proof_expired(&ana, 0), false),
         ];
+        // `untrust` não apaga a prova nem a conversa: quem deixei de aceitar, com a prova vencida guardada, NÃO
+        // é barrado (sem o `is_trusted` a mensagem dela seria descartada e o envio recusado).
+        assert!(bia.identity_proof_expired(&ana, not_after), "controle");
+        bia.untrust(&ana).unwrap();
+        assert!(
+            !bia.identity_proof_expired(&ana, not_after + 1),
+            "quem deixei de aceitar não é barrado"
+        );
+        bia.trust(ana.clone()).unwrap();
 
         let wrong: Vec<String> = got
             .iter()
