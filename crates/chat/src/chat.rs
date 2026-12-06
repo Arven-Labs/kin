@@ -11884,9 +11884,13 @@ mod tests {
         })
         .await;
 
-        assert!(
-            early.is_none() && relay.deposits().is_empty(),
-            "vencida: nada é depositado"
+        assert!(early.is_none(), "vencida: veio o evento Deposited");
+        assert_eq!(
+            relay.deposits().len(),
+            0,
+            "vencida: nada é depositado (conectado: {}, bloqueado: {})",
+            bia.connected.contains(&ana_peer),
+            bia.peer_blocked_by_freshness(&ana_peer)
         );
         let fresh = fresh_proof(&authority, 0, &[]);
         bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &fresh))
