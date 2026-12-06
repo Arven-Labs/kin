@@ -1687,10 +1687,6 @@ impl Chat {
         if devices.is_empty() {
             return Err(Error::UnknownIdentity(identity.to_base58()));
         }
-        // P30 4f: antes de gravar qualquer coisa.
-        if self.identity_proof_expired(identity, now_secs()) {
-            return Err(Error::FreshnessExpired(identity.to_base58()));
-        }
         let message = Message::new(text.into(), parent);
         // Histórico (P10a): a mensagem lógica, uma vez; as cópias por device são detalhe de entrega.
         self.record_history(identity, true, &message)?;
