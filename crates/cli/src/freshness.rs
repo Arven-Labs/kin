@@ -440,19 +440,20 @@ pub fn clock_notice() -> String {
 
 /// Não deu para ler a prova de `identity`: falha fechada, que não vira "tudo certo". Para um contato
 /// (`blocking`) acrescenta a ressalva da barra (P30 4f): a barra lê só a prova (`identity_proof_expired`), então
-/// uma prova guardada vencida e **legível** barra mesmo sem este aviso (é o caso do tombstone ilegível). O texto é
-/// condicional porque o mesmo erro cobre a prova ilegível, que não barra (fail-open). A identidade própria nunca é
-/// barrada, então não leva a ressalva. Sem "venceu": o helper `run` dos testes classifica a linha por esse termo.
+/// uma prova guardada vencida e **legível** barra mesmo sem aviso de vencimento (é o caso do tombstone ilegível).
+/// O texto é condicional porque o mesmo erro cobre a prova ilegível, que não barra (fail-open), e diz "a prova ou
+/// os tombstones" porque `freshness_of` lê as duas coisas. A identidade própria nunca é barrada, então não leva a
+/// ressalva. Sem "venceu": o helper `run` dos testes classifica a linha por esse termo.
 pub fn unreadable_notice(identity: &str, reason: &str, blocking: bool) -> String {
     let caveat = if blocking {
         ". Se a prova que guardo dela estiver vencida e eu conseguir lê-la, as mensagens dela são descartadas e o \
-         que eu enviar a ela é recusado mesmo sem este aviso"
+         que eu enviar a ela é recusado, mesmo sem aviso de vencimento"
     } else {
         ""
     };
     format!(
-        "(não consegui ler a prova de frescor de {identity}: {reason}; sem aviso de vencimento para ela até a \
-         leitura voltar{caveat})"
+        "(não consegui ler a prova de frescor ou os tombstones de {identity}: {reason}; sem aviso de vencimento \
+         para ela até a leitura voltar{caveat})"
     )
 }
 
@@ -1589,13 +1590,11 @@ mod tests {
     #[test]
     fn the_unreadable_notice_says_the_reason_and_that_there_is_no_expiry_warning() {
         let notice = unreadable_notice("IdBase58", "relógio do sistema em 0", false);
-        assert!(notice.contains("IdBase58"), "{notice}");
-        assert!(notice.contains("relógio do sistema em 0"), "{notice}");
-        assert!(notice.contains("sem aviso de vencimento"), "{notice}");
-        // A identidade PRÓPRIA nunca é barrada: o texto dela não promete bloqueio.
-        assert!(
-            !notice.contains("descartadas") && !notice.contains("recusado"),
-            "{notice}"
+        // Texto inteiro: a identidade PRÓPRIA nunca é barrada, então não promete bloqueio.
+        assert_eq!(
+            notice,
+            "(não consegui ler a prova de frescor ou os tombstones de IdBase58: relógio do sistema em 0; \
+             sem aviso de vencimento para ela até a leitura voltar)"
         );
     }
 
@@ -1606,19 +1605,13 @@ mod tests {
     #[test]
     fn the_unreadable_notice_of_a_contact_says_an_expired_readable_proof_still_blocks() {
         let notice = unreadable_notice("IdBase58", "leitura falhou", true);
-        let missing: Vec<&str> = [
-            "IdBase58",
-            "leitura falhou",
-            "sem aviso de vencimento",
-            "Se a prova que guardo dela estiver vencida e eu conseguir lê-la",
-            "as mensagens dela são descartadas",
-            "o que eu enviar a ela é recusado",
-            "mesmo sem este aviso",
-        ]
-        .into_iter()
-        .filter(|part| !notice.contains(part))
-        .collect();
-        assert!(missing.is_empty(), "{missing:?} em {notice}");
+        assert_eq!(
+            notice,
+            "(não consegui ler a prova de frescor ou os tombstones de IdBase58: leitura falhou; \
+             sem aviso de vencimento para ela até a leitura voltar. Se a prova que guardo dela estiver \
+             vencida e eu conseguir lê-la, as mensagens dela são descartadas e o que eu enviar a ela é \
+             recusado, mesmo sem aviso de vencimento)"
+        );
         assert!(!notice.contains("venceu"), "{notice}");
     }
 
