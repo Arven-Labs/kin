@@ -494,7 +494,7 @@ pub fn proofs_report<'a>(
     now: u64,
     mut read: impl FnMut(&IdentityId) -> Result<Option<FreshnessReport>, String>,
 ) -> Vec<String> {
-    if now == 0 {
+    if now == 1 {
         return vec![
             "(o relógio do sistema devolveu 0: não dá para calcular a idade das provas)".into(),
         ];
