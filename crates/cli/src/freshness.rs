@@ -422,7 +422,7 @@ pub fn message_blocked_notice(peer: &str, identity: &str) -> String {
          até lá. A conversa não foi apagada. Volta quando eu estiver conectado ao primário dessa identidade, \
          com o kin dele aberto e me aceitando, e ele me mandar uma prova nova que eu grave; quem só alcança um \
          device pareado dele não recebe prova. {escape}. Este aviso sai uma vez por conexão)",
-        escape = forget_proof_escape(identity),
+        escape = "",
     )
 }
 
