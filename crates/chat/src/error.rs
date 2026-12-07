@@ -1,5 +1,14 @@
 use kin_transport::PeerId;
 
+/// O custo de apagar a prova de frescor guardada (P41 a, `/forget-proof`), dito igual em todos os textos que
+/// citam o comando (o erro de envio, os avisos de bloqueio e a resposta do comando, na CLI). Sem linha guardada
+/// não há rank a vencer, então a próxima prova válida grava, também a de uma autoridade que a identidade já
+/// trocou, **mesmo recém-emitida** por quem ainda tenha a chave antiga (`verify_at` só exige que não esteja
+/// vencida; ADR 0048, linha 55), e ela pode voltar a ganhar da prova nova do primário no rank.
+pub const FORGET_PROOF_COST: &str = "até chegar uma prova nova o frescor dela não é conferido, e uma prova de uma autoridade que ela já \
+     trocou volta a ser aceita, mesmo recém-emitida por quem ainda tenha a chave antiga, e pode voltar a ganhar \
+     da prova nova do primário no rank";
+
 /// Erros do crate `chat`.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -48,7 +57,8 @@ pub enum Error {
     /// quando a pessoa apaga a guardada (`Chat::forget_freshness`, `/forget-proof` na CLI). Quem só envia nunca
     /// vê o aviso do descarte, só este erro: por isso ele cita o comando e o custo, sem remeter a outro texto.
     #[error(
-        "a prova de frescor de {0} que guardo venceu: envio recusado até chegar uma prova nova; `/forget-proof {0}` apaga a prova guardada, mas até chegar uma prova nova o frescor dela não é conferido e uma prova de uma autoridade que ela já trocou volta a ser aceita"
+        "a prova de frescor de {0} que guardo venceu: envio recusado enquanto ela estiver vencida; chega uma prova nova, ou `/forget-proof {0}` a apaga. Custo de apagar: {cost}",
+        cost = FORGET_PROOF_COST
     )]
     FreshnessExpired(String),
     /// A sincronização de histórico com um irmão passou do teto de linhas por sessão ou não avança (o

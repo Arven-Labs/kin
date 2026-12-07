@@ -164,7 +164,8 @@ fn not_admitted_notice(peer: &str) -> String {
 /// guardada. Só o fato e a causa possível; **sem conselho**: como corrigir (por exemplo, uma rotação de
 /// autoridade feita com o relógio atrasado) não foi verificado no código (`cold.rs` não trata o relógio).
 /// O aviso é um **evento**, não estado: sai uma vez por conexão e por peer (a marca só some ao desconectar,
-/// mesmo que o peer mande depois uma prova de rank maior), e o aviso em si não para. O texto **não cita**
+/// mesmo que o peer mande depois uma prova de rank maior), e só para quando a guardada some (`/forget-proof`:
+/// a menor passa a gravar; volta se uma de rank maior for entregue de novo). O texto **não cita**
 /// `/forget-proof`: o evento sai também com a guardada ainda válida, onde apagá-la só tira a defesa de rank; a
 /// saída vem nos avisos de bloqueio, quando a guardada já venceu (P41 a). Limites conhecidos: um
 /// contato que reenvia uma prova antiga e ainda válida (ele a recebeu legitimamente) também o dispara, com

@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use kin_chat::{Chat, Divergence, FreshnessBroadcast, FreshnessReport};
+use kin_chat::{Chat, Divergence, FORGET_PROOF_COST, FreshnessBroadcast, FreshnessReport};
 use kin_identity::{AuthorityIdentity, DeviceRevocation, Freshness, IdentityId};
 
 use crate::keys::LocalIdentity;
@@ -425,14 +425,6 @@ pub fn message_blocked_notice(peer: &str, identity: &str) -> String {
         escape = forget_proof_escape(identity),
     )
 }
-
-/// O custo de apagar a prova guardada (P41 a), dito igual nos três textos que citam o comando: sem linha
-/// guardada não há rank a vencer, então a próxima prova válida grava, também a de uma autoridade que a
-/// identidade já trocou, **mesmo recém-emitida** por quem ainda tenha a chave antiga (`verify_at` só exige que
-/// não esteja vencida; ADR 0048, linha 55), e ela pode voltar a ganhar da prova nova do primário no rank.
-const FORGET_PROOF_COST: &str = "até chegar uma prova nova o frescor dela não é conferido, e uma prova de uma autoridade que ela já \
-     trocou volta a ser aceita, mesmo recém-emitida por quem ainda tenha a chave antiga, e pode voltar a ganhar \
-     da prova nova do primário no rank";
 
 /// Resposta a `/forget-proof` de uma identidade: diz o que foi apagado, o que mudou e o custo. Sai também
 /// quando não havia prova guardada (idempotente) ou a identidade não estava barrada: o texto não afirma nem
@@ -1705,11 +1697,7 @@ mod tests {
         }
         assert!(!contact.contains("nada foi bloqueado"), "{contact}");
         assert!(!contact.contains("/untrust"), "{contact}");
-        for part in [
-            "/forget-proof IdBase58",
-            "até chegar uma prova nova",
-            "de uma autoridade que ela já trocou",
-        ] {
+        for part in ["/forget-proof IdBase58", FORGET_PROOF_COST] {
             assert!(contact.contains(part), "falta {part:?}: {contact}");
         }
 
@@ -1761,8 +1749,7 @@ mod tests {
             "me aceitando",
             "device pareado",
             "/forget-proof IdBase58",
-            "até chegar uma prova nova",
-            "de uma autoridade que ela já trocou",
+            FORGET_PROOF_COST,
             "uma vez por conexão",
         ] {
             assert!(notice.contains(part), "falta {part:?}: {notice}");
@@ -1781,8 +1768,7 @@ mod tests {
             "tombstones ficaram",
             "Se ela estava barrada, o bloqueio caiu",
             "tombstone faltando somem",
-            "até chegar uma prova nova",
-            "de uma autoridade que ela já trocou",
+            FORGET_PROOF_COST,
             "mesmo recém-emitida",
             "voltar a ganhar da prova nova do primário",
         ] {

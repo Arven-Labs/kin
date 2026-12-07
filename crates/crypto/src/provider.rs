@@ -225,8 +225,7 @@ impl Provider {
     /// **Dois caminhos** (P41 b). *Rápido, sem lock:* lê o rank guardado sem transação e, se a guardada é
     /// legível e igual ou melhor, devolve `Ok(KeptEqual)` (igual) ou `Ok(KeptBetter)` (estritamente melhor) direto.
     /// É seguro porque, por esta função, o rank guardado
-    /// só cresce (`forget_freshness`, por ato da pessoa, apaga a linha: o caminho rápido pode devolver
-    /// `KeptBetter` sobre uma linha apagada um instante antes, e essa prova se perde até o próximo reenvio): "pior ou igual" visto sem lock continua verdadeiro, e repetir uma prova (reenvio ao
+    /// só cresce: "pior ou igual" visto sem lock continua verdadeiro, e repetir uma prova (reenvio ao
     /// conectar, replay de um contato) não toma o lock de escrita. *Com lock, só para gravar* (rank melhor,
     /// sem linha, ou linha ilegível): `BEGIN IMMEDIATE`, **relê** dentro da transação, decide de novo e grava
     /// na mesma transação; assim outro processo no mesmo arquivo não deixa a pior sobrescrever a melhor.
@@ -234,7 +233,9 @@ impl Provider {
     /// resultado é `WrittenOverUnreadable`, decidido pela releitura **sob o lock**; um erro ao ler o banco, em
     /// qualquer dos caminhos, continua erro.
     ///
-    /// **Ressalva do "rank só cresce":** vale para linhas que **este binário lê** e só para escritas feitas por
+    /// **Ressalva do "rank só cresce" (`forget_freshness`):** a pessoa pode apagar a linha (`/forget-proof`), e o
+    /// caminho rápido pode então devolver `KeptBetter` sobre uma linha apagada um instante antes; essa prova se
+    /// perde até o próximo reenvio (benigno). **Ressalva do "rank só cresce":** vale para linhas que **este binário lê** e só para escritas feitas por
     /// esta função. A substituição de uma linha ilegível **não compara rank** (é o que `WrittenOverUnreadable`
     /// sinaliza): um binário mais velho pode trocar uma prova de formato futuro, melhor, por uma v1 mais
     /// antiga, e um binário novo veria o rank cair.

@@ -98,7 +98,8 @@ pub enum ChatEvent {
     /// Uma vez por conexão e por peer (a marca é por peer, não por identidade, e só some ao desconectar), com
     /// teto; só local. **Limites:** um contato que reenvia uma prova antiga e ainda válida também o dispara
     /// (até ~4 por minuto por peer, a cota de `FRESHNESS_PER_WINDOW`); com a admissão aberta, 64 peers com
-    /// prova antiga válida enchem o teto. Nada no app faz o aviso parar.
+    /// prova antiga válida enchem o teto. O aviso só para quando a guardada some (`forget_freshness`): a de
+    /// rank menor passa a gravar e o evento não sai mais, até uma de rank maior voltar a ser entregue.
     FreshnessNotKept {
         peer: PeerId,
         identity: IdentityId,
@@ -1927,7 +1928,8 @@ impl Chat {
         if self.hello_pending.contains(&peer) || self.lost_state.contains(&peer) {
             return;
         }
-        // P30 4f: a prova guardada venceu; o que está na fila fica nela até chegar uma prova nova.
+        // P30 4f: a prova guardada venceu; o que está na fila fica nela até chegar uma prova nova ou a pessoa
+        // apagar a guardada (`forget_freshness`, que chama `resume_sending_to`).
         if self.peer_blocked_by_freshness(&peer) {
             return;
         }
@@ -11794,6 +11796,12 @@ mod tests {
                 .to_string()
                 .contains(&format!("`/forget-proof {}`", ana.to_base58())),
             "quem só envia vê só este erro, que cita a saída: {by_identity}"
+        );
+        assert!(
+            by_identity
+                .to_string()
+                .contains(crate::error::FORGET_PROOF_COST),
+            "e o custo, inteiro: {by_identity}"
         );
         assert_eq!(bia.queued(&ana_peer), 1, "nada novo na fila");
         assert_eq!(
