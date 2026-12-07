@@ -33,6 +33,8 @@
 //! prefixo): sem isso quem convidou não processa a lista de devices dele. A escolha é gravada.
 //! `/untrust [prefixo]` desfaz: o contato deixa de receber o meu anúncio e a sua lista de devices
 //! deixa de valer (um irmão que o repasse não o faz voltar); a conversa e as mensagens seguem.
+//! `/proofs` mostra, por identidade vista nesta execução e a sua, a idade da prova de frescor guardada (emitida há,
+//! vence em, ou venceu há): é o instrumento para medir quanto tempo os primários ficam fora do ar (P41). Só leitura.
 //! `/forget-proof <prefixo>` apaga a prova de frescor que guardo da identidade (P41 a): sai do bloqueio da prova
 //! vencida sem esperar uma prova nova. O prefixo é obrigatório (sem ele só explica o uso). Custo: até chegar uma
 //! prova nova, o frescor dela não é conferido, e uma prova de uma autoridade que ela já trocou volta a ser aceita.
@@ -805,6 +807,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if line == "/freshness" {
                     println!("{}", emitter.emit_manual(&mut chat, &identity, now_secs()));
+                    continue;
+                }
+                if line == "/proofs" {
+                    let identities = met.iter().map(|(_, id)| id);
+                    for line in freshness::proofs_report(identities, &own, now_secs(), |id| {
+                        chat.freshness_of(id).map_err(|e| e.to_string())
+                    }) {
+                        println!("{line}");
+                    }
                     continue;
                 }
                 if line == "/forget-proof" || line.starts_with("/forget-proof ") {

@@ -469,22 +469,73 @@ pub fn behind_notice(identity: &str) -> String {
 }
 
 /// Duração para a tela: "2 d 5 h", "3 h 10 min", "12 min", "menos de 1 min".
-#[allow(dead_code)] // TEMP do esqueleto: removido na implementação.
+/// Com dias, os minutos não aparecem; com horas, os minutos só se sobrarem.
 pub fn format_age(secs: u64) -> String {
-    let _ = secs;
-    String::new()
+    let (days, hours, minutes) = (secs / 86_400, secs % 86_400 / 3_600, secs % 3_600 / 60);
+    match (days, hours, minutes) {
+        (0, 0, 0) => "menos de 1 min".into(),
+        (0, 0, m) => format!("{m} min"),
+        (0, h, 0) => format!("{h} h"),
+        (0, h, m) => format!("{h} h {m} min"),
+        (d, 0, _) => format!("{d} d"),
+        (d, h, _) => format!("{d} d {h} h"),
+    }
 }
 
-/// `/proofs` (P41): uma linha por identidade distinta, a própria primeiro, com a idade da prova guardada.
-#[allow(dead_code)] // TEMP do esqueleto: removido na implementação.
+/// `/proofs` (P41): o que o kin viu, não o que o primário fez. Uma prova de 3 dias pode ser o primário
+/// desligado ou eu desconectado dele (a prova só vai a quem está conectado, sem caixa postal), e o relatório
+/// não distingue. A idade é `now − issued_at`; "vence em" e "venceu há" usam `not_after` (a mesma conta do
+/// `FreshnessReport::expired` e de `days_expired`). Só as identidades vistas nesta execução (`identities`, que
+/// repete a identidade por device) e a própria, cada uma lida **uma vez**; a própria sai primeiro. Relógio em
+/// 0: uma linha só, sem leitura.
 pub fn proofs_report<'a>(
     identities: impl IntoIterator<Item = &'a IdentityId>,
     own: &IdentityId,
     now: u64,
     mut read: impl FnMut(&IdentityId) -> Result<Option<FreshnessReport>, String>,
 ) -> Vec<String> {
-    let _ = (identities, own, now, &mut read);
-    Vec::new()
+    if now == 0 {
+        return vec![
+            "(o relógio do sistema devolveu 0: não dá para calcular a idade das provas)".into(),
+        ];
+    }
+    let mut ordered = vec![own.clone()];
+    for identity in identities {
+        if !ordered.contains(identity) {
+            ordered.push(identity.clone());
+        }
+    }
+    let mut lines = vec![
+        "(provas de frescor guardadas, das identidades vistas nesta execução e da sua; o primário reemite a \
+         cada 24 h com o kin aberto e reenvia ao conectar, então idade maior que isso quer dizer que não \
+         recebi prova mais nova)"
+            .to_string(),
+    ];
+    for identity in &ordered {
+        let label = if identity == own {
+            format!("{} (a sua)", identity.to_base58())
+        } else {
+            identity.to_base58()
+        };
+        let age = |since: u64| format_age(now.saturating_sub(since));
+        lines.push(match read(identity) {
+            Ok(Some(report)) if report.expired => format!(
+                "{label}: venceu há {} (emitida há {})",
+                age(report.not_after),
+                age(report.issued_at)
+            ),
+            Ok(Some(report)) => format!(
+                "{label}: emitida há {}, vence em {}",
+                age(report.issued_at),
+                format_age(report.not_after.saturating_sub(now))
+            ),
+            Ok(None) => format!("{label}: sem prova guardada (ou identidade não aceita)"),
+            Err(reason) => {
+                format!("{label}: não consegui ler a prova de frescor ou os tombstones: {reason}")
+            }
+        });
+    }
+    lines
 }
 
 /// O relógio do sistema devolveu 0: sem leitura nem aviso de vencimento até ele voltar.
