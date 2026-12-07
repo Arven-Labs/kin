@@ -477,7 +477,7 @@ pub fn format_age(secs: u64) -> String {
         (0, 0, m) => format!("{m} min"),
         (0, h, 0) => format!("{h} h"),
         (0, h, m) => format!("{h} h {m} min"),
-        (d, 0, _) => format!("{d} d"),
+        (d, 0, 0) => format!("{d} d"),
         (d, h, _) => format!("{d} d {h} h"),
     }
 }
