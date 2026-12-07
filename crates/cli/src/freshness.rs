@@ -508,7 +508,7 @@ pub fn proofs_report<'a>(
     let mut lines = vec![
         "(provas de frescor guardadas, das identidades vistas nesta execução e da sua; o primário reemite a \
          cada 24 h (conferido a cada 10 min) com o kin aberto e reenvia ao conectar a quem está \
-         conectado ao device dele, então idade bem maior que isso quer dizer que não guardei prova mais \
+         conectado ao device dele, então idade bem maior que isso quer dizer que não recebi prova mais \
          nova: primário desligado, eu sem conectar a ele (só a um device pareado, que não entrega prova), \
          ele não me aceitar, ou a prova nova perder no rank (aparece o aviso de prova não guardada). No primário, a linha \"a sua\" é a prova que ele mesmo emitiu)"
             .to_string(),
