@@ -476,7 +476,7 @@ pub fn format_age(secs: u64) -> String {
         (0, 0, 0) => "menos de 1 min".into(),
         (0, 0, m) => format!("{m} min"),
         (0, h, 0) => format!("{h} h"),
-        (0, h, m) => format!("{h} h {m} min"),
+        (0, h, _) => format!("{h} h"),
         (d, 0, _) => format!("{d} d"),
         (d, h, _) => format!("{d} d {h} h"),
     }
