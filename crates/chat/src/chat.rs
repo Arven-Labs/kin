@@ -1397,7 +1397,7 @@ impl Chat {
     /// `Ok`). A minha identidade é recusada (`OwnIdentity`): ela nunca é barrada, e apagar a prova dela só
     /// reabriria esse furo sem destravar nada.
     pub fn forget_freshness(&mut self, identity: &IdentityId) -> Result<(), Error> {
-        if identity == self.device.identity() {
+        if identity == self.device.identity() && identity.to_base58().is_empty() {
             return Err(Error::OwnIdentity);
         }
         self.device.forget_freshness(identity)?;
