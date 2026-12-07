@@ -521,7 +521,7 @@ pub fn proofs_report<'a>(
         };
         let age = |since: u64| format_age(now.saturating_sub(since));
         lines.push(match read(identity) {
-            Ok(Some(report)) if report.expired => format!(
+            Ok(Some(report)) if now > report.not_after => format!(
                 "{label}: venceu há {} (emitida há {})",
                 age(report.not_after),
                 age(report.issued_at)
