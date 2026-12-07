@@ -811,10 +811,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if line == "/proofs" {
                     let identities = met.iter().map(|(_, id)| id);
-                    for line in freshness::proofs_report(identities, &own, now_secs(), |id| {
+                    for report_line in freshness::proofs_report(identities, &own, now_secs(), |id| {
                         chat.freshness_of(id).map_err(|e| e.to_string())
                     }) {
-                        println!("{line}");
+                        println!("{report_line}");
                     }
                     continue;
                 }

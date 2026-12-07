@@ -507,8 +507,10 @@ pub fn proofs_report<'a>(
     }
     let mut lines = vec![
         "(provas de frescor guardadas, das identidades vistas nesta execução e da sua; o primário reemite a \
-         cada 24 h com o kin aberto e reenvia ao conectar, então idade maior que isso quer dizer que não \
-         recebi prova mais nova)"
+         cada 24 h (conferido a cada 10 min) com o kin aberto e reenvia ao conectar a quem está \
+         conectado ao device dele, então idade bem maior que isso quer dizer que não recebi prova mais \
+         nova: primário desligado, eu sem conectar a ele (só a um device pareado, que não entrega prova) \
+         ou ele não me aceitar. No primário, a linha \"a sua\" é a prova que ele mesmo emitiu)"
             .to_string(),
     ];
     for identity in &ordered {
@@ -529,6 +531,7 @@ pub fn proofs_report<'a>(
                 age(report.issued_at),
                 format_age(report.not_after.saturating_sub(now))
             ),
+            Ok(None) if identity == own => format!("{label}: sem prova guardada"),
             Ok(None) => format!("{label}: sem prova guardada (ou identidade não aceita)"),
             Err(reason) => {
                 format!("{label}: não consegui ler a prova de frescor ou os tombstones: {reason}")
@@ -1873,6 +1876,7 @@ mod tests {
             (86_400, "1 d"),
             (90_000, "1 d 1 h"),
             (90_060, "1 d 1 h"),
+            (86_460, "1 d"),
             (7 * 86_400, "7 d"),
         ];
         let wrong: Vec<String> = cases
@@ -1966,9 +1970,73 @@ mod tests {
             ]
         );
         assert!(
-            lines[0].contains("idade maior que isso quer dizer que não recebi prova mais nova"),
+            lines[0].contains("idade bem maior que isso quer dizer que não recebi prova mais nova")
+                && lines[0].contains("device pareado, que não entrega prova")
+                && lines[0].contains("ou ele não me aceitar"),
             "{}",
             lines[0]
+        );
+    }
+
+    /// Limites e relógio atrasado: `not_after == agora` já é vencida ("venceu há menos de 1 min", como o
+    /// `expired` com `>=`); um segundo antes ainda vale ("vence em menos de 1 min"); `issued_at` no futuro
+    /// (relógio atrasado, até o teto de 5 min do `verify_at`) não estoura a conta. A própria sem prova não
+    /// diz "identidade não aceita": ela é sempre aceita.
+    #[test]
+    fn the_proofs_report_handles_the_expiry_boundary_a_future_issue_and_an_own_identity_without_proof()
+     {
+        let (own, other) = (primary().id(), primary().id());
+        let at = |issued_at: u64, not_after: u64, expired: bool| {
+            Ok(Some(FreshnessReport {
+                issued_at,
+                not_after,
+                expired,
+                proof_count: 0,
+                local_count: 0,
+                matches: true,
+            }))
+        };
+        let lines = proofs_report([&other], &own, NOW, |id| {
+            if *id == own {
+                Ok(None)
+            } else {
+                at(NOW + 120, NOW + 120 + 7 * 86_400, false)
+            }
+        });
+        assert_eq!(
+            lines[1..],
+            [
+                format!("{} (a sua): sem prova guardada", own.to_base58()),
+                format!(
+                    "{}: emitida há menos de 1 min, vence em 7 d",
+                    other.to_base58()
+                ),
+            ]
+        );
+
+        let edge = |not_after: u64, expired: bool| {
+            proofs_report([&other], &own, NOW, |id| {
+                if *id == own {
+                    Ok(None)
+                } else {
+                    at(not_after - 7 * 86_400, not_after, expired)
+                }
+            })[2]
+                .clone()
+        };
+        assert_eq!(
+            edge(NOW, true),
+            format!(
+                "{}: venceu há menos de 1 min (emitida há 7 d)",
+                other.to_base58()
+            )
+        );
+        assert_eq!(
+            edge(NOW + 1, false),
+            format!(
+                "{}: emitida há 6 d 23 h, vence em menos de 1 min",
+                other.to_base58()
+            )
         );
     }
 
