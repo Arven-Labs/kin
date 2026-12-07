@@ -1401,7 +1401,6 @@ impl Chat {
             return Err(Error::OwnIdentity);
         }
         self.device.forget_freshness(identity)?;
-        self.resume_sending_to(identity);
         Ok(())
     }
 
