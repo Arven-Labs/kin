@@ -1654,9 +1654,20 @@ mod tests {
         }
         assert!(!contact.contains("nada foi bloqueado"), "{contact}");
         assert!(!contact.contains("/untrust"), "{contact}");
+        for part in [
+            "/forget-proof IdBase58",
+            "até chegar uma prova nova",
+            "de uma autoridade que ela já trocou",
+        ] {
+            assert!(contact.contains(part), "falta {part:?}: {contact}");
+        }
 
         let own = expired_notice("IdBase58", 3, false);
         assert!(own.contains("nada foi bloqueado"), "{own}");
+        assert!(
+            !own.contains("/forget-proof"),
+            "recusado para a própria: {own}"
+        );
         assert!(
             !own.contains("descarto") && !own.contains("recuso"),
             "{own}"
@@ -1698,11 +1709,14 @@ mod tests {
             "primário",
             "me aceitando",
             "device pareado",
-            "nada no app resolve",
+            "/forget-proof IdBase58",
+            "até chegar uma prova nova",
+            "de uma autoridade que ela já trocou",
             "uma vez por conexão",
         ] {
             assert!(notice.contains(part), "falta {part:?}: {notice}");
         }
+        assert!(!notice.contains("nada no app resolve"), "{notice}");
     }
 
     fn expired() -> Result<Option<FreshnessReport>, String> {

@@ -1384,6 +1384,12 @@ impl Chat {
         Ok(())
     }
 
+    /// Esqueço a prova de frescor que guardo de `identity` (P41 a, `/forget-proof`).
+    pub fn forget_freshness(&mut self, identity: &IdentityId) -> Result<(), Error> {
+        let _ = identity;
+        Ok(())
+    }
+
     /// Desconfio de `identity` (`untrust`)?
     fn is_distrusted(&self, identity: &IdentityId) -> bool {
         self.distrusted.contains(identity)
@@ -12344,6 +12350,119 @@ mod tests {
         authority
             .issue_freshness(now_secs() - week + 120, week, &[])
             .unwrap()
+    }
+
+    // ---- P30 4f: `/forget-proof` (ADR 0048, P41 a) ----
+
+    /// Depois de esquecer a prova vencida, a identidade volta a receber e a enviar, o que estava parado na fila
+    /// sai, e o relatório da 4e deixa de existir (o aviso some). Controle: antes, tudo barrado.
+    #[tokio::test]
+    async fn forgetting_an_expired_proof_lifts_the_block_in_both_directions() {
+        let Household {
+            mut bia,
+            ana,
+            ana_key,
+            ana_device: (ana_peer, mut ana_raw),
+            ..
+        } = household();
+        bia.trust(ana.clone()).unwrap();
+        bia.send_to(&ana, "preso", None).unwrap();
+        store_expired_proof(&mut bia, &ana_key);
+        connect_peer(&mut bia, ana_peer);
+        bia.on_mls(ana_peer, &wire(&mut ana_raw, "barrada"))
+            .unwrap();
+        let seen = events(&mut bia);
+        assert_eq!(blocked_notices(&seen).len(), 1, "controle: recebe barrado");
+        assert!(received_texts(&seen).is_empty(), "{seen:?}");
+        assert!(
+            matches!(
+                bia.send_to(&ana, "x", None),
+                Err(Error::FreshnessExpired(_))
+            ),
+            "controle: envia barrado"
+        );
+        assert_eq!(in_flight(&bia), 0, "controle: a fila não sai");
+
+        bia.forget_freshness(&ana).unwrap();
+
+        assert!(bia.freshness_of(&ana).unwrap().is_none(), "o aviso some");
+        assert_eq!(in_flight(&bia), 1, "o que estava na fila sai");
+        bia.send_to(&ana, "depois", None).unwrap();
+        bia.on_mls(ana_peer, &wire(&mut ana_raw, "livre")).unwrap();
+        let seen = events(&mut bia);
+        assert_eq!(received_texts(&seen), ["livre"], "{seen:?}");
+        assert!(blocked_notices(&seen).is_empty(), "{seen:?}");
+    }
+
+    /// P41 a: a prova guardada vencida tem rank MAIOR que a nova, que por isso é ignorada (`KeptBetter`) e nunca
+    /// destrava. Depois de esquecer, a mesma prova de rank menor é gravada e a barra cai.
+    #[tokio::test]
+    async fn a_proof_that_loses_on_rank_is_stored_after_forgetting_the_expired_one() {
+        let Household {
+            mut bia,
+            ana,
+            ana_key,
+            ana_device: (ana_peer, mut ana_raw),
+            ..
+        } = household();
+        bia.trust(ana.clone()).unwrap();
+        let authority = authority_for(&ana_key);
+        let now = now_secs();
+        let old_high = authority.issue_freshness(now - 7_200, 3_600, &[]).unwrap();
+        let _ = bia.device.store_freshness(&old_high, now - 7_190).unwrap();
+        let low_valid = authority
+            .issue_freshness(now - 10_800, 86_400, &[])
+            .unwrap();
+        bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &low_valid))
+            .unwrap();
+        let kept = bia.device.freshness(&ana_key.id()).unwrap().unwrap();
+        assert_eq!(
+            kept.issued_at, old_high.issued_at,
+            "controle: a velha ficou"
+        );
+        assert!(bia.freshness_of(&ana).unwrap().unwrap().expired, "controle");
+
+        bia.forget_freshness(&ana).unwrap();
+        bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &low_valid))
+            .unwrap();
+
+        let stored = bia.device.freshness(&ana_key.id()).unwrap().unwrap();
+        assert_eq!(stored.issued_at, low_valid.issued_at);
+        assert!(!bia.freshness_of(&ana).unwrap().unwrap().expired);
+    }
+
+    /// A identidade própria é recusada e a prova dela fica onde estava; os irmãos são família, não contatos.
+    #[tokio::test]
+    async fn forgetting_my_own_identity_is_refused_and_keeps_its_proof() {
+        let Household {
+            mut bia, bia_key, ..
+        } = household();
+        store_expired_proof(&mut bia, &bia_key);
+
+        let result = bia.forget_freshness(&bia_key.id());
+
+        assert!(matches!(result, Err(Error::OwnIdentity)), "{result:?}");
+        assert!(bia.device.freshness(&bia_key.id()).unwrap().is_some());
+    }
+
+    /// Esquecer apaga a linha; esquecer de novo (agora sem prova) é `Ok` e nada muda.
+    #[tokio::test]
+    async fn forgetting_twice_is_ok_and_the_second_has_nothing_to_remove() {
+        let Household {
+            mut bia,
+            ana,
+            ana_key,
+            ..
+        } = household();
+        bia.trust(ana.clone()).unwrap();
+        store_expired_proof(&mut bia, &ana_key);
+        assert!(bia.device.freshness(&ana).unwrap().is_some(), "controle");
+
+        bia.forget_freshness(&ana).unwrap();
+        assert!(bia.device.freshness(&ana).unwrap().is_none());
+        bia.forget_freshness(&ana).unwrap();
+
+        assert!(bia.device.freshness(&ana).unwrap().is_none());
     }
 
     /// P30 4f, remetente da prova. Controle: a prova da Ana entregue por um device da Ana grava.
