@@ -523,7 +523,7 @@ pub fn proofs_report<'a>(
         lines.push(match read(identity) {
             Ok(Some(report)) if report.expired => format!(
                 "{label}: venceu há {} (emitida há {})",
-                age(report.not_after),
+                age(report.issued_at),
                 age(report.issued_at)
             ),
             Ok(Some(report)) => format!(
