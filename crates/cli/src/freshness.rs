@@ -426,29 +426,41 @@ pub fn message_blocked_notice(peer: &str, identity: &str) -> String {
     )
 }
 
-/// Resposta a `/forget-proof` de uma identidade: diz o que foi apagado, o que mudou na hora e o custo. Sai
-/// também quando não havia prova guardada (idempotente): o texto não afirma que havia.
+/// O custo de apagar a prova guardada (P41 a), dito igual nos três textos que citam o comando: sem linha
+/// guardada não há rank a vencer, então a próxima prova válida grava, também a de uma autoridade que a
+/// identidade já trocou, **mesmo recém-emitida** por quem ainda tenha a chave antiga (`verify_at` só exige que
+/// não esteja vencida; ADR 0048, linha 55), e ela pode voltar a ganhar da prova nova do primário no rank.
+const FORGET_PROOF_COST: &str = "até chegar uma prova nova o frescor dela não é conferido, e uma prova de uma autoridade que ela já \
+     trocou volta a ser aceita, mesmo recém-emitida por quem ainda tenha a chave antiga, e pode voltar a ganhar \
+     da prova nova do primário no rank";
+
+/// Resposta a `/forget-proof` de uma identidade: diz o que foi apagado, o que mudou e o custo. Sai também
+/// quando não havia prova guardada (idempotente) ou a identidade não estava barrada: o texto não afirma nem
+/// uma coisa nem outra. O aviso de tombstone faltando (4e) também some, porque `freshness_of` dá `None`.
 pub fn forget_proof_done(identity: &str) -> String {
     format!(
-        "(a prova de frescor que eu guardava de {identity}, se havia, foi apagada; os tombstones ficaram. Ela deixa de \
-         ser barrada e o aviso some. Custo: até chegar uma prova nova o frescor dela não é conferido, e uma prova \
-         antiga de uma autoridade que ela já trocou volta a ser aceita)"
+        "(a prova de frescor que eu guardava de {identity}, se havia, foi apagada; os tombstones ficaram. Se ela \
+         estava barrada, o bloqueio caiu; o aviso de prova vencida e o de tombstone faltando somem. Custo: \
+         {FORGET_PROOF_COST})"
     )
 }
+
+/// `/forget-proof` sem argumento: não apaga nada. O alvo implícito (a conversa atual) muda sozinho quando
+/// outro contato reconecta, e a prova apagada não volta se o primário não a reenviar (decisão do dono,
+/// 2026-12-07).
+pub const FORGET_PROOF_USAGE: &str = "(use `/forget-proof <prefixo>`: o id do aviso de bloqueio serve. Apaga a prova de frescor guardada \
+     dessa identidade e não se desfaz)";
 
 /// `/forget-proof` da identidade própria: recusado (ela nunca é barrada; apagar a prova só abriria o furo).
 pub const FORGET_PROOF_OWN: &str =
     "(essa é a sua identidade: ela nunca é barrada, então não há bloqueio para levantar)";
 
-/// P41 a: a saída à mão do bloqueio e o que ela custa, para os dois avisos de bloqueio. `/forget-proof` apaga
-/// a prova guardada (`Chat::forget_freshness`): a barra cai na hora e o aviso some, mas sem linha guardada
-/// não há rank a vencer, então a próxima prova válida grava, também uma antiga de uma autoridade que a
-/// identidade já trocou (ADR 0048, linha 55).
+/// P41 a: a saída à mão do bloqueio e o que ela custa, para os avisos de bloqueio. `/forget-proof` apaga a
+/// prova guardada (`Chat::forget_freshness`): a barra cai na hora e o aviso some.
 fn forget_proof_escape(identity: &str) -> String {
     format!(
         "Para sair do bloqueio sem esperar, `/forget-proof {identity}` apaga a prova que guardo dessa identidade; \
-         o custo: até chegar uma prova nova o frescor dela não é conferido, e uma prova antiga de uma autoridade \
-         que ela já trocou volta a ser aceita"
+         o custo: {FORGET_PROOF_COST}"
     )
 }
 
@@ -478,10 +490,13 @@ pub fn clock_notice() -> String {
 /// ressalva. Sem "venceu": o helper `run` dos testes classifica a linha por esse termo.
 pub fn unreadable_notice(identity: &str, reason: &str, blocking: bool) -> String {
     let caveat = if blocking {
-        ". Se a prova que guardo dela estiver vencida e eu conseguir lê-la, as mensagens dela são descartadas e o \
-         que eu enviar a ela é recusado, mesmo sem aviso de vencimento"
+        format!(
+            ". Se a prova que guardo dela estiver vencida e eu conseguir lê-la, as mensagens dela são descartadas e o \
+             que eu enviar a ela é recusado, mesmo sem aviso de vencimento. {}",
+            forget_proof_escape(identity)
+        )
     } else {
-        ""
+        String::new()
     };
     format!(
         "(não consegui ler a prova de frescor ou os tombstones de {identity}: {reason}; sem aviso de vencimento \
@@ -1642,7 +1657,11 @@ mod tests {
             "(não consegui ler a prova de frescor ou os tombstones de IdBase58: leitura falhou; \
              sem aviso de vencimento para ela até a leitura voltar. Se a prova que guardo dela estiver \
              vencida e eu conseguir lê-la, as mensagens dela são descartadas e o que eu enviar a ela é \
-             recusado, mesmo sem aviso de vencimento)"
+             recusado, mesmo sem aviso de vencimento. Para sair do bloqueio sem esperar, \
+             `/forget-proof IdBase58` apaga a prova que guardo dessa identidade; o custo: até chegar uma prova \
+             nova o frescor dela não é conferido, e uma prova de uma autoridade que ela já trocou volta a ser \
+             aceita, mesmo recém-emitida por quem ainda tenha a chave antiga, e pode voltar a ganhar da prova \
+             nova do primário no rank)"
         );
         assert!(!notice.contains("venceu"), "{notice}");
     }
@@ -1760,13 +1779,20 @@ mod tests {
             "IdBase58",
             "se havia",
             "tombstones ficaram",
-            "deixa de ser barrada",
-            "o aviso some",
+            "Se ela estava barrada, o bloqueio caiu",
+            "tombstone faltando somem",
             "até chegar uma prova nova",
             "de uma autoridade que ela já trocou",
+            "mesmo recém-emitida",
+            "voltar a ganhar da prova nova do primário",
         ] {
             assert!(done.contains(part), "falta {part:?}: {done}");
         }
+        assert!(
+            FORGET_PROOF_USAGE.contains("/forget-proof <prefixo>")
+                && FORGET_PROOF_USAGE.contains("não se desfaz"),
+            "{FORGET_PROOF_USAGE}"
+        );
         assert!(
             FORGET_PROOF_OWN.contains("nunca é barrada"),
             "{FORGET_PROOF_OWN}"

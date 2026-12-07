@@ -44,9 +44,11 @@ pub enum Error {
     #[error("prova de frescor descartada: limite de taxa")]
     FreshnessRateLimited,
     /// Envio recusado (P30 4f): a prova de frescor que guardo da identidade (base58) venceu pelo relógio deste
-    /// computador. Nada foi gravado nem enfileirado. Volta quando uma prova nova dessa identidade for gravada.
+    /// computador. Nada foi gravado nem enfileirado. Volta quando uma prova nova dessa identidade for gravada ou
+    /// quando a pessoa apaga a guardada (`Chat::forget_freshness`, `/forget-proof` na CLI). Quem só envia nunca
+    /// vê o aviso do descarte, só este erro: por isso ele cita o comando e o custo, sem remeter a outro texto.
     #[error(
-        "a prova de frescor de {0} que guardo venceu: envio recusado até chegar uma prova nova"
+        "a prova de frescor de {0} que guardo venceu: envio recusado até chegar uma prova nova; `/forget-proof {0}` apaga a prova guardada, mas até chegar uma prova nova o frescor dela não é conferido e uma prova de uma autoridade que ela já trocou volta a ser aceita"
     )]
     FreshnessExpired(String),
     /// A sincronização de histórico com um irmão passou do teto de linhas por sessão ou não avança (o

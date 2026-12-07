@@ -33,9 +33,10 @@
 //! prefixo): sem isso quem convidou não processa a lista de devices dele. A escolha é gravada.
 //! `/untrust [prefixo]` desfaz: o contato deixa de receber o meu anúncio e a sua lista de devices
 //! deixa de valer (um irmão que o repasse não o faz voltar); a conversa e as mensagens seguem.
-//! `/forget-proof [prefixo]` apaga a prova de frescor que guardo da identidade (P41 a): sai do bloqueio da prova
-//! vencida sem esperar uma prova nova. Custo: até chegar uma, o frescor dela não é conferido, e uma prova antiga
-//! de uma autoridade que ela já trocou volta a ser aceita. Recusado para a minha própria identidade.
+//! `/forget-proof <prefixo>` apaga a prova de frescor que guardo da identidade (P41 a): sai do bloqueio da prova
+//! vencida sem esperar uma prova nova. O prefixo é obrigatório (sem ele só explica o uso). Custo: até chegar uma
+//! prova nova, o frescor dela não é conferido, e uma prova de uma autoridade que ela já trocou volta a ser aceita.
+//! Recusado para a minha própria identidade.
 //! No primário (diretório com `authority.key`): `kin pair answer` registra cada certificado emitido em
 //! `issued/`; `/devices` lista esses devices (ativo, revogado, conectado) e `/revoke PREFIXO` mostra qual
 //! é, e `/revoke PREFIXO confirmo` o revoga (tombstone assinado pela autoridade, enviado a quem aceita a
@@ -163,7 +164,9 @@ fn not_admitted_notice(peer: &str) -> String {
 /// guardada. Só o fato e a causa possível; **sem conselho**: como corrigir (por exemplo, uma rotação de
 /// autoridade feita com o relógio atrasado) não foi verificado no código (`cold.rs` não trata o relógio).
 /// O aviso é um **evento**, não estado: sai uma vez por conexão e por peer (a marca só some ao desconectar,
-/// mesmo que o peer mande depois uma prova de rank maior), e nada no app o faz parar. Limites conhecidos: um
+/// mesmo que o peer mande depois uma prova de rank maior), e o aviso em si não para. O texto **não cita**
+/// `/forget-proof`: o evento sai também com a guardada ainda válida, onde apagá-la só tira a defesa de rank; a
+/// saída vem nos avisos de bloqueio, quando a guardada já venceu (P41 a). Limites conhecidos: um
 /// contato que reenvia uma prova antiga e ainda válida (ele a recebeu legitimamente) também o dispara, com
 /// "recebida de" o peer que só a reenviou; e a marca é por peer, não por identidade.
 fn freshness_not_kept_notice(peer: &str, identity: &str) -> String {
@@ -1036,14 +1039,20 @@ fn untrust(chat: &mut Chat, prefix: &str, current: Option<PeerId>, met: &[(PeerI
 }
 
 /// `/forget-proof`: apaga a prova de frescor que guardo de uma identidade (ver `Chat::forget_freshness`),
-/// para sair do bloqueio da prova vencida sem esperar uma prova nova. Só a pessoa chama. A resposta diz o
-/// custo (`freshness::forget_proof_done`).
+/// para sair do bloqueio da prova vencida sem esperar uma prova nova. Só a pessoa chama, e **com argumento**
+/// (sem ele só explica o uso). A resposta diz o custo (`freshness::forget_proof_done`). A fiação deste
+/// comando (os ramos `Unknown`, `Ambiguous`, `OwnIdentity`, argumento vazio) não tem teste: limite (ee) do PENDING.
 fn forget_proof(
     chat: &mut Chat,
     prefix: &str,
     current: Option<PeerId>,
     met: &[(PeerId, IdentityId)],
 ) {
+    // Sem argumento não age: `current` muda sozinho quando outro contato reconecta, e a prova apagada não volta.
+    if prefix.is_empty() {
+        println!("{}", freshness::FORGET_PROOF_USAGE);
+        return;
+    }
     match resolve_identity(prefix, current, met) {
         Resolved::One(identity) => match chat.forget_freshness(&identity) {
             Ok(()) => println!("{}", freshness::forget_proof_done(&identity.to_base58())),

@@ -1388,7 +1388,11 @@ impl Chat {
     /// nenhum caminho remoto chama. Sem a prova, a identidade deixa de ser barrada (`identity_proof_expired` lê
     /// só a prova), o aviso da 4e some (`freshness_of` dá `None`) e o que estava parado na fila dela sai. **Custo
     /// aceito (ADR 0048):** sem linha guardada não há rank a vencer, então a próxima prova válida grava, inclusive
-    /// uma antiga de uma autoridade que a identidade já trocou. Os tombstones ficam. Idempotente (sem prova é
+    /// uma de uma autoridade que a identidade já trocou, mesmo recém-emitida por quem ainda tenha a chave antiga
+    /// (só um device da própria identidade a entrega, #606). **Limite:** as marcas "já avisei nesta conexão"
+    /// (`freshness_ignored_notified`, `freshness_blocked_notified`) não são limpas: depois do forget, na mesma
+    /// conexão, um novo `FreshnessNotKept` ou um novo descarte não reaviso (só `PeerDisconnected` as zera). Os
+    /// tombstones ficam. Idempotente (sem prova é
     /// `Ok`). A minha identidade é recusada (`OwnIdentity`): ela nunca é barrada, e apagar a prova dela só
     /// reabriria esse furo sem destravar nada.
     pub fn forget_freshness(&mut self, identity: &IdentityId) -> Result<(), Error> {
@@ -11785,6 +11789,12 @@ mod tests {
             );
         }
         assert!(by_identity.to_string().contains("venceu"), "{by_identity}");
+        assert!(
+            by_identity
+                .to_string()
+                .contains(&format!("`/forget-proof {}`", ana.to_base58())),
+            "quem só envia vê só este erro, que cita a saída: {by_identity}"
+        );
         assert_eq!(bia.queued(&ana_peer), 1, "nada novo na fila");
         assert_eq!(
             bia.history(&ana, None, 10).unwrap().len(),
@@ -12455,24 +12465,40 @@ mod tests {
         assert!(bia.device.freshness(&bia_key.id()).unwrap().is_some());
     }
 
-    /// Esquecer apaga a linha; esquecer de novo (agora sem prova) é `Ok` e nada muda.
+    /// Esquecer apaga só a linha da identidade pedida (a prova de outra fica) e não toca os tombstones dela;
+    /// esquecer de novo (agora sem prova) é `Ok` e nada muda.
     #[tokio::test]
     async fn forgetting_twice_is_ok_and_the_second_has_nothing_to_remove() {
         let Household {
             mut bia,
             ana,
             ana_key,
+            bia_key,
             ..
         } = household();
         bia.trust(ana.clone()).unwrap();
-        store_expired_proof(&mut bia, &ana_key);
+        let authority = store_expired_proof(&mut bia, &ana_key);
+        store_expired_proof(&mut bia, &bia_key);
+        let tombstone = authority_revocation(&authority);
+        bia.device.store_revocation(&tombstone).unwrap();
         assert!(bia.device.freshness(&ana).unwrap().is_some(), "controle");
+        let tombstones = |bia: &Chat| {
+            bia.device
+                .revocations(Some(std::slice::from_ref(&ana)), usize::MAX)
+                .unwrap()
+        };
+        assert_eq!(tombstones(&bia).len(), 1, "controle: há um tombstone");
 
         bia.forget_freshness(&ana).unwrap();
         assert!(bia.device.freshness(&ana).unwrap().is_none());
         bia.forget_freshness(&ana).unwrap();
 
         assert!(bia.device.freshness(&ana).unwrap().is_none());
+        assert_eq!(tombstones(&bia).len(), 1, "os tombstones ficam");
+        assert!(
+            bia.device.freshness(&bia_key.id()).unwrap().is_some(),
+            "a prova de outra identidade fica"
+        );
     }
 
     /// P30 4f, remetente da prova. Controle: a prova da Ana entregue por um device da Ana grava.

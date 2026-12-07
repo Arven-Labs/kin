@@ -225,7 +225,8 @@ impl Provider {
     /// **Dois caminhos** (P41 b). *Rápido, sem lock:* lê o rank guardado sem transação e, se a guardada é
     /// legível e igual ou melhor, devolve `Ok(KeptEqual)` (igual) ou `Ok(KeptBetter)` (estritamente melhor) direto.
     /// É seguro porque, por esta função, o rank guardado
-    /// só cresce: "pior ou igual" visto sem lock continua verdadeiro, e repetir uma prova (reenvio ao
+    /// só cresce (`forget_freshness`, por ato da pessoa, apaga a linha: o caminho rápido pode devolver
+    /// `KeptBetter` sobre uma linha apagada um instante antes, e essa prova se perde até o próximo reenvio): "pior ou igual" visto sem lock continua verdadeiro, e repetir uma prova (reenvio ao
     /// conectar, replay de um contato) não toma o lock de escrita. *Com lock, só para gravar* (rank melhor,
     /// sem linha, ou linha ilegível): `BEGIN IMMEDIATE`, **relê** dentro da transação, decide de novo e grava
     /// na mesma transação; assim outro processo no mesmo arquivo não deixa a pior sobrescrever a melhor.
@@ -1264,6 +1265,55 @@ mod tests {
         assert_eq!(a.freshness(&master.id()).unwrap(), Some(high.clone()));
         assert_eq!(b.freshness(&master.id()).unwrap(), Some(high));
         assert_eq!(freshness_rows(&a), 1);
+    }
+
+    /// `forget_freshness` apaga a linha **dessa** identidade e só ela (a de outra fica), inclusive uma linha
+    /// ilegível (o `DELETE` não a decodifica), e é `Ok` sem linha. Depois de apagar, a próxima prova válida grava
+    /// mesmo com rank menor que o da apagada (não há rank a vencer).
+    #[test]
+    fn forgetting_a_proof_removes_only_that_identitys_row_even_an_unreadable_one() {
+        let provider = Provider::open(None, None).unwrap();
+        let master = StandaloneIdentity::generate();
+        let authority = authority_of(&master);
+        let kept_high = proof(&authority, NOW + 100, 3600);
+        let lower = proof(&authority, NOW, 3600);
+        let other_owner = StandaloneIdentity::generate();
+        let other = proof(&authority_of(&other_owner), NOW, 3600);
+        let broken_owner = StandaloneIdentity::generate();
+        let now = NOW + 100;
+        provider.store_freshness(&kept_high, now).unwrap();
+        provider.store_freshness(&other, now).unwrap();
+        provider
+            .conn
+            .execute(
+                "INSERT INTO kin_freshness (identity, proof) VALUES (?1, x'00')",
+                [broken_owner.id().to_base58()],
+            )
+            .unwrap();
+        assert_eq!(freshness_rows(&provider), 3, "controle");
+        assert_eq!(
+            provider.store_freshness(&lower, now).unwrap(),
+            StoreOutcome::KeptBetter,
+            "controle: a de rank menor perde"
+        );
+
+        provider.forget_freshness(&master.id()).unwrap();
+        provider.forget_freshness(&broken_owner.id()).unwrap();
+        provider
+            .forget_freshness(&StandaloneIdentity::generate().id())
+            .unwrap();
+
+        assert_eq!(
+            freshness_rows(&provider),
+            1,
+            "só a de outra identidade fica"
+        );
+        assert!(provider.freshness(&other_owner.id()).unwrap().is_some());
+        assert_eq!(
+            provider.store_freshness(&lower, now).unwrap(),
+            StoreOutcome::Written,
+            "sem linha, a de rank menor grava"
+        );
     }
 
     /// Caminho rápido x caminho com lock. O outro processo é simulado por uma conexão que já segura o lock de
