@@ -508,9 +508,9 @@ pub fn proofs_report<'a>(
     let mut lines = vec![
         "(provas de frescor guardadas, das identidades vistas nesta execução e da sua; o primário reemite a \
          cada 24 h (conferido a cada 10 min) com o kin aberto e reenvia ao conectar a quem está \
-         conectado ao device dele, então idade bem maior que isso quer dizer que não recebi prova mais \
-         nova: primário desligado, eu sem conectar a ele (só a um device pareado, que não entrega prova) \
-         ou ele não me aceitar. No primário, a linha \"a sua\" é a prova que ele mesmo emitiu)"
+         conectado ao device dele, então idade bem maior que isso quer dizer que não guardei prova mais \
+         nova: primário desligado, eu sem conectar a ele (só a um device pareado, que não entrega prova), \
+         ele não me aceitar, ou a prova nova perder no rank (aparece o aviso de prova não guardada). No primário, a linha \"a sua\" é a prova que ele mesmo emitiu)"
             .to_string(),
     ];
     for identity in &ordered {
@@ -1970,21 +1970,25 @@ mod tests {
             ]
         );
         assert!(
-            lines[0].contains("idade bem maior que isso quer dizer que não recebi prova mais nova")
+            lines[0]
+                .contains("idade bem maior que isso quer dizer que não guardei prova mais nova")
                 && lines[0].contains("device pareado, que não entrega prova")
-                && lines[0].contains("ou ele não me aceitar"),
+                && lines[0].contains("ele não me aceitar")
+                && lines[0].contains("perder no rank")
+                && lines[0].contains("cada 24 h (conferido a cada 10 min)")
+                && lines[0].contains("a linha \"a sua\" é a prova que ele mesmo emitiu"),
             "{}",
             lines[0]
         );
     }
 
-    /// Limites e relógio atrasado: `not_after == agora` já é vencida ("venceu há menos de 1 min", como o
-    /// `expired` com `>=`); um segundo antes ainda vale ("vence em menos de 1 min"); `issued_at` no futuro
+    /// Só a **formatação** nos dois lados do limite (o `>=` do `expired` está em `FreshnessReport::of`, coberto
+    /// no `chat`): com `expired` dado, `not_after == agora` sai "venceu há menos de 1 min" e um segundo antes
+    /// "vence em menos de 1 min"; `issued_at` no futuro
     /// (relógio atrasado, até o teto de 5 min do `verify_at`) não estoura a conta. A própria sem prova não
     /// diz "identidade não aceita": ela é sempre aceita.
     #[test]
-    fn the_proofs_report_handles_the_expiry_boundary_a_future_issue_and_an_own_identity_without_proof()
-     {
+    fn the_proofs_report_formats_the_boundary_a_future_issue_and_an_own_identity_without_proof() {
         let (own, other) = (primary().id(), primary().id());
         let at = |issued_at: u64, not_after: u64, expired: bool| {
             Ok(Some(FreshnessReport {
