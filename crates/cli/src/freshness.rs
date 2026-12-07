@@ -529,7 +529,7 @@ pub fn proofs_report<'a>(
             Ok(Some(report)) => format!(
                 "{label}: emitida há {}, vence em {}",
                 age(report.issued_at),
-                format_age(report.not_after.saturating_sub(now))
+                format_age(now.saturating_sub(report.not_after))
             ),
             Ok(None) if identity == own => format!("{label}: sem prova guardada"),
             Ok(None) => format!("{label}: sem prova guardada (ou identidade não aceita)"),
