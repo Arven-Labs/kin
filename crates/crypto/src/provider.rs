@@ -319,6 +319,9 @@ impl Provider {
                 params![identity.to_base58()],
             )
             .map_err(Error::storage)?;
+        self.conn
+            .execute("DELETE FROM kin_revocations", [])
+            .map_err(Error::storage)?;
         Ok(())
     }
 
