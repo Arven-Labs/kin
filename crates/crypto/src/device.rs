@@ -207,6 +207,12 @@ impl CryptoDevice {
         self.0.provider.store_freshness(proof, now)
     }
 
+    /// Apaga a prova de frescor guardada de `identity`, se houver (P41 a); os tombstones ficam. Ver
+    /// `Provider::forget_freshness`. **Não confere** de quem é a identidade: quem chama decide.
+    pub fn forget_freshness(&self, identity: &IdentityId) -> Result<(), Error> {
+        self.0.provider.forget_freshness(identity)
+    }
+
     /// A prova de frescor guardada para `identity`, se houver (mesmo vencida: quem decide é o chamador).
     pub fn freshness(&self, identity: &IdentityId) -> Result<Option<Freshness>, Error> {
         self.0.provider.freshness(identity)

@@ -1384,9 +1384,19 @@ impl Chat {
         Ok(())
     }
 
-    /// Esqueço a prova de frescor que guardo de `identity` (P41 a, `/forget-proof`).
+    /// Esqueço a prova de frescor que guardo de `identity` (P41 a, `/forget-proof`), só por ato da pessoa:
+    /// nenhum caminho remoto chama. Sem a prova, a identidade deixa de ser barrada (`identity_proof_expired` lê
+    /// só a prova), o aviso da 4e some (`freshness_of` dá `None`) e o que estava parado na fila dela sai. **Custo
+    /// aceito (ADR 0048):** sem linha guardada não há rank a vencer, então a próxima prova válida grava, inclusive
+    /// uma antiga de uma autoridade que a identidade já trocou. Os tombstones ficam. Idempotente (sem prova é
+    /// `Ok`). A minha identidade é recusada (`OwnIdentity`): ela nunca é barrada, e apagar a prova dela só
+    /// reabriria esse furo sem destravar nada.
     pub fn forget_freshness(&mut self, identity: &IdentityId) -> Result<(), Error> {
-        let _ = identity;
+        if identity == self.device.identity() {
+            return Err(Error::OwnIdentity);
+        }
+        self.device.forget_freshness(identity)?;
+        self.resume_sending_to(identity);
         Ok(())
     }
 

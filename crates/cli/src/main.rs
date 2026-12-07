@@ -33,6 +33,9 @@
 //! prefixo): sem isso quem convidou não processa a lista de devices dele. A escolha é gravada.
 //! `/untrust [prefixo]` desfaz: o contato deixa de receber o meu anúncio e a sua lista de devices
 //! deixa de valer (um irmão que o repasse não o faz voltar); a conversa e as mensagens seguem.
+//! `/forget-proof [prefixo]` apaga a prova de frescor que guardo da identidade (P41 a): sai do bloqueio da prova
+//! vencida sem esperar uma prova nova. Custo: até chegar uma, o frescor dela não é conferido, e uma prova antiga
+//! de uma autoridade que ela já trocou volta a ser aceita. Recusado para a minha própria identidade.
 //! No primário (diretório com `authority.key`): `kin pair answer` registra cada certificado emitido em
 //! `issued/`; `/devices` lista esses devices (ativo, revogado, conectado) e `/revoke PREFIXO` mostra qual
 //! é, e `/revoke PREFIXO confirmo` o revoga (tombstone assinado pela autoridade, enviado a quem aceita a
@@ -800,6 +803,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("{}", emitter.emit_manual(&mut chat, &identity, now_secs()));
                     continue;
                 }
+                if line == "/forget-proof" || line.starts_with("/forget-proof ") {
+                    forget_proof(&mut chat, line.strip_prefix("/forget-proof").unwrap_or("").trim(), current, &met);
+                    continue;
+                }
                 if line == "/untrust" || line.starts_with("/untrust ") {
                     untrust(&mut chat, line.strip_prefix("/untrust").unwrap_or("").trim(), current, &met);
                     continue;
@@ -1020,6 +1027,28 @@ fn untrust(chat: &mut Chat, prefix: &str, current: Option<PeerId>, met: &[(PeerI
                 println!("(essa é a sua identidade: os seus devices são família, não contatos)");
             }
             Err(e) => println!("(não consegui gravar a desconfiança: {e})"),
+        },
+        Resolved::Unknown => {
+            println!("(nenhuma identidade conhecida assim; veja `conversa cifrada pronta`)");
+        }
+        Resolved::Ambiguous => println!("(prefixo ambíguo: digite mais caracteres)"),
+    }
+}
+
+/// `/forget-proof`: apaga a prova de frescor que guardo de uma identidade (ver `Chat::forget_freshness`),
+/// para sair do bloqueio da prova vencida sem esperar uma prova nova. Só a pessoa chama. A resposta diz o
+/// custo (`freshness::forget_proof_done`).
+fn forget_proof(
+    chat: &mut Chat,
+    prefix: &str,
+    current: Option<PeerId>,
+    met: &[(PeerId, IdentityId)],
+) {
+    match resolve_identity(prefix, current, met) {
+        Resolved::One(identity) => match chat.forget_freshness(&identity) {
+            Ok(()) => println!("{}", freshness::forget_proof_done(&identity.to_base58())),
+            Err(Error::OwnIdentity) => println!("{}", freshness::FORGET_PROOF_OWN),
+            Err(e) => println!("(não consegui apagar a prova de frescor: {e})"),
         },
         Resolved::Unknown => {
             println!("(nenhuma identidade conhecida assim; veja `conversa cifrada pronta`)");

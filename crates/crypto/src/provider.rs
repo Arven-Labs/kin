@@ -307,6 +307,19 @@ impl Provider {
             .transpose()
     }
 
+    /// Apaga a prova de frescor guardada de `identity` (P41 a, `/forget-proof`). Só a linha de `kin_freshness`:
+    /// os tombstones ficam. Sem prova guardada é `Ok` (nada a apagar). Uma linha ilegível também é apagada: o
+    /// `DELETE` não a decodifica. Erro de banco (`SQLITE_BUSY` depois do `busy_timeout`) é `Error::Storage`.
+    pub(crate) fn forget_freshness(&self, identity: &IdentityId) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "DELETE FROM kin_freshness WHERE identity = ?1",
+                params![identity.to_base58()],
+            )
+            .map_err(Error::storage)?;
+        Ok(())
+    }
+
     /// Os tombstones gravados, do mais recente ao mais antigo, até `limit` (P30, 3c-ii-b, ADR 0026). Com
     /// `identities` só os dessas identidades (o filtro é no SQL: pegar os mais recentes e filtrar depois
     /// poderia devolver zero e esconder o que o peer deveria receber); com `None`, de todas. Cada linha é

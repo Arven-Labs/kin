@@ -396,11 +396,16 @@ pub fn expired_notice(identity: &str, days: u64, blocking: bool) -> String {
     } else {
         "nada foi bloqueado e a conversa segue"
     };
+    let escape = if blocking {
+        format!(". {}", forget_proof_escape(identity))
+    } else {
+        String::new()
+    };
     format!(
         "(a prova de frescor de {identity} que guardo venceu {since}, pelo relógio deste computador; {effect}. \
          O aviso some quando eu estiver conectado ao primário dessa identidade, \
          com o kin dele aberto e me aceitando, e ele me mandar uma prova nova (reemite a cada 24 h e reenvia \
-         ao conectar). Sem isso, volta quando eu reiniciar o kin e reconectar)"
+         ao conectar). Sem isso, volta quando eu reiniciar o kin e reconectar{escape})"
     )
 }
 
@@ -416,7 +421,34 @@ pub fn message_blocked_notice(peer: &str, identity: &str) -> String {
          \"entregue\" e a mensagem pode não ser reenviada; o que eu enviar a essa identidade também é recusado \
          até lá. A conversa não foi apagada. Volta quando eu estiver conectado ao primário dessa identidade, \
          com o kin dele aberto e me aceitando, e ele me mandar uma prova nova que eu grave; quem só alcança um \
-         device pareado dele não recebe prova, e nada no app resolve isso. Este aviso sai uma vez por conexão)"
+         device pareado dele não recebe prova. {escape}. Este aviso sai uma vez por conexão)",
+        escape = forget_proof_escape(identity),
+    )
+}
+
+/// Resposta a `/forget-proof` de uma identidade: diz o que foi apagado, o que mudou na hora e o custo. Sai
+/// também quando não havia prova guardada (idempotente): o texto não afirma que havia.
+pub fn forget_proof_done(identity: &str) -> String {
+    format!(
+        "(a prova de frescor que eu guardava de {identity}, se havia, foi apagada; os tombstones ficaram. Ela deixa de \
+         ser barrada e o aviso some. Custo: até chegar uma prova nova o frescor dela não é conferido, e uma prova \
+         antiga de uma autoridade que ela já trocou volta a ser aceita)"
+    )
+}
+
+/// `/forget-proof` da identidade própria: recusado (ela nunca é barrada; apagar a prova só abriria o furo).
+pub const FORGET_PROOF_OWN: &str =
+    "(essa é a sua identidade: ela nunca é barrada, então não há bloqueio para levantar)";
+
+/// P41 a: a saída à mão do bloqueio e o que ela custa, para os dois avisos de bloqueio. `/forget-proof` apaga
+/// a prova guardada (`Chat::forget_freshness`): a barra cai na hora e o aviso some, mas sem linha guardada
+/// não há rank a vencer, então a próxima prova válida grava, também uma antiga de uma autoridade que a
+/// identidade já trocou (ADR 0048, linha 55).
+fn forget_proof_escape(identity: &str) -> String {
+    format!(
+        "Para sair do bloqueio sem esperar, `/forget-proof {identity}` apaga a prova que guardo dessa identidade; \
+         o custo: até chegar uma prova nova o frescor dela não é conferido, e uma prova antiga de uma autoridade \
+         que ela já trocou volta a ser aceita"
     )
 }
 
@@ -1717,6 +1749,28 @@ mod tests {
             assert!(notice.contains(part), "falta {part:?}: {notice}");
         }
         assert!(!notice.contains("nada no app resolve"), "{notice}");
+    }
+
+    /// P41 a: a resposta do `/forget-proof` diz o que foi apagado (sem afirmar que havia prova), o que ficou e o
+    /// custo; a da identidade própria diz por que não há o que levantar.
+    #[test]
+    fn the_forget_proof_reply_says_what_was_erased_what_stayed_and_the_cost() {
+        let done = forget_proof_done("IdBase58");
+        for part in [
+            "IdBase58",
+            "se havia",
+            "tombstones ficaram",
+            "deixa de ser barrada",
+            "o aviso some",
+            "até chegar uma prova nova",
+            "de uma autoridade que ela já trocou",
+        ] {
+            assert!(done.contains(part), "falta {part:?}: {done}");
+        }
+        assert!(
+            FORGET_PROOF_OWN.contains("nunca é barrada"),
+            "{FORGET_PROOF_OWN}"
+        );
     }
 
     fn expired() -> Result<Option<FreshnessReport>, String> {

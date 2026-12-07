@@ -63,7 +63,8 @@ pub enum Error {
     /// Já há convites vivos demais (P18, ADR 0039): revogue um ou espere vencer.
     #[error("convites vivos demais")]
     TooManyInvites,
-    /// `Chat::untrust` da minha própria identidade: os meus devices são família, não contatos.
+    /// `Chat::untrust` ou `Chat::forget_freshness` da minha própria identidade: os meus devices são família,
+    /// não contatos. O texto vale para o `untrust`; a CLI dá ao `/forget-proof` a resposta própria.
     #[error("não dá para desconfiar da própria identidade")]
     OwnIdentity,
     /// Bytes que não seguem o formato do Kin.
