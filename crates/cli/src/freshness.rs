@@ -519,7 +519,7 @@ pub fn proofs_report<'a>(
         } else {
             identity.to_base58()
         };
-        let age = |since: u64| format_age(now.saturating_sub(since));
+        let age = |since: u64| format_age(now - since);
         lines.push(match read(identity) {
             Ok(Some(report)) if report.expired => format!(
                 "{label}: venceu há {} (emitida há {})",
