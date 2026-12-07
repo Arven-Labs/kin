@@ -58,7 +58,7 @@ pub enum Error {
     /// vê o aviso do descarte, só este erro: por isso ele cita o comando e o custo, sem remeter a outro texto.
     #[error(
         "a prova de frescor de {0} que guardo venceu: envio recusado enquanto ela estiver vencida; chega uma prova nova, ou `/forget-proof {0}` a apaga. Custo de apagar: {cost}",
-        cost = FORGET_PROOF_COST
+        cost = ""
     )]
     FreshnessExpired(String),
     /// A sincronização de histórico com um irmão passou do teto de linhas por sessão ou não avança (o
