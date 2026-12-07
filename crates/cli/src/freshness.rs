@@ -468,6 +468,25 @@ pub fn behind_notice(identity: &str) -> String {
     )
 }
 
+/// Duração para a tela: "2 d 5 h", "3 h 10 min", "12 min", "menos de 1 min".
+#[allow(dead_code)] // TEMP do esqueleto: removido na implementação.
+pub fn format_age(secs: u64) -> String {
+    let _ = secs;
+    String::new()
+}
+
+/// `/proofs` (P41): uma linha por identidade distinta, a própria primeiro, com a idade da prova guardada.
+#[allow(dead_code)] // TEMP do esqueleto: removido na implementação.
+pub fn proofs_report<'a>(
+    identities: impl IntoIterator<Item = &'a IdentityId>,
+    own: &IdentityId,
+    now: u64,
+    mut read: impl FnMut(&IdentityId) -> Result<Option<FreshnessReport>, String>,
+) -> Vec<String> {
+    let _ = (identities, own, now, &mut read);
+    Vec::new()
+}
+
 /// O relógio do sistema devolveu 0: sem leitura nem aviso de vencimento até ele voltar.
 pub fn clock_notice() -> String {
     "(o relógio do sistema devolveu 0: sem aviso de vencimento da prova de frescor até ele voltar)"
@@ -1782,6 +1801,142 @@ mod tests {
         assert!(
             FORGET_PROOF_OWN.contains("nunca é barrada"),
             "{FORGET_PROOF_OWN}"
+        );
+    }
+
+    // --- `/proofs` (P41): a idade das provas guardadas ---
+
+    /// A duração na tela: dias (com horas se sobrar), horas (com minutos se sobrar), minutos, ou "menos de 1
+    /// min". Com dias, os minutos não aparecem. Cada linha: (segundos, esperado). Os limites 59/60,
+    /// 3599/3600 e 86399/86400 e um valor com dias e minutos (os minutos somem) estão na tabela.
+    #[test]
+    fn the_age_is_days_hours_minutes_or_less_than_a_minute() {
+        let cases = [
+            (0, "menos de 1 min"),
+            (59, "menos de 1 min"),
+            (60, "1 min"),
+            (3_599, "59 min"),
+            (3_600, "1 h"),
+            (3_660, "1 h 1 min"),
+            (86_399, "23 h 59 min"),
+            (86_400, "1 d"),
+            (90_000, "1 d 1 h"),
+            (90_060, "1 d 1 h"),
+            (7 * 86_400, "7 d"),
+        ];
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter(|(secs, want)| format_age(*secs) != *want)
+            .map(|(secs, want)| {
+                format!("{secs} s: esperado {want:?}, veio {:?}", format_age(*secs))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    const NOW: u64 = 1_800_000_000;
+
+    /// Uma prova com a validade de 7 dias (`TTL_SECS`) emitida `age` segundos antes de `NOW`.
+    fn aged(age: u64) -> Result<Option<FreshnessReport>, String> {
+        let issued_at = NOW - age;
+        let not_after = issued_at + 7 * 86_400;
+        Ok(Some(FreshnessReport {
+            issued_at,
+            not_after,
+            expired: NOW >= not_after,
+            proof_count: 0,
+            local_count: 0,
+            matches: true,
+        }))
+    }
+
+    /// Uma linha por identidade distinta, a própria primeiro e marcada, depois a dos contatos na ordem em que
+    /// aparecem; a repetida (`met` tem uma entrada por device) sai uma vez e a própria dentro de `met` também.
+    /// Cada caso: válida (idade e quanto falta), vencida (há quanto tempo e a idade), sem prova ou não aceita,
+    /// e erro de leitura. Valores: 1 d 2 h = 93 600 s; vence em 7 d − 1 d 2 h = 5 d 22 h; vencida há 2 d 1 h
+    /// quando a idade é 9 d 1 h = 781 200 s.
+    #[test]
+    fn the_proofs_report_has_one_line_per_distinct_identity_with_the_age_of_the_stored_proof() {
+        let (own, fresh, stale, none, broken) = (
+            primary().id(),
+            primary().id(),
+            primary().id(),
+            primary().id(),
+            primary().id(),
+        );
+        let seen = [
+            fresh.clone(),
+            stale.clone(),
+            fresh.clone(),
+            own.clone(),
+            none.clone(),
+            broken.clone(),
+        ];
+        let mut reads = 0;
+        let lines = proofs_report(seen.iter(), &own, NOW, |id| {
+            reads += 1;
+            if *id == own {
+                aged(3 * 3_600)
+            } else if *id == fresh {
+                aged(93_600)
+            } else if *id == stale {
+                aged(781_200)
+            } else if *id == none {
+                Ok(None)
+            } else {
+                Err("boom".into())
+            }
+        });
+
+        assert_eq!(reads, 5, "uma leitura por identidade distinta");
+        assert_eq!(
+            lines[1..],
+            [
+                format!(
+                    "{} (a sua): emitida há 3 h, vence em 6 d 21 h",
+                    own.to_base58()
+                ),
+                format!(
+                    "{}: emitida há 1 d 2 h, vence em 5 d 22 h",
+                    fresh.to_base58()
+                ),
+                format!(
+                    "{}: venceu há 2 d 1 h (emitida há 9 d 1 h)",
+                    stale.to_base58()
+                ),
+                format!(
+                    "{}: sem prova guardada (ou identidade não aceita)",
+                    none.to_base58()
+                ),
+                format!(
+                    "{}: não consegui ler a prova de frescor ou os tombstones: boom",
+                    broken.to_base58()
+                ),
+            ]
+        );
+        assert!(
+            lines[0].contains("idade maior que isso quer dizer que não recebi prova mais nova"),
+            "{}",
+            lines[0]
+        );
+    }
+
+    /// Relógio em 0: uma linha só, sem leitura (a idade não existe).
+    #[test]
+    fn the_proofs_report_with_a_broken_clock_says_so_and_reads_nothing() {
+        let own = primary().id();
+        let other = primary().id();
+        let mut reads = 0;
+
+        let lines = proofs_report([&other], &own, 0, |_| {
+            reads += 1;
+            Ok(None)
+        });
+
+        assert_eq!(reads, 0);
+        assert_eq!(
+            lines,
+            ["(o relógio do sistema devolveu 0: não dá para calcular a idade das provas)"]
         );
     }
 
