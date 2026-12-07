@@ -1281,8 +1281,14 @@ mod tests {
         let other = proof(&authority_of(&other_owner), NOW, 3600);
         let broken_owner = StandaloneIdentity::generate();
         let now = NOW + 100;
-        provider.store_freshness(&kept_high, now).unwrap();
-        provider.store_freshness(&other, now).unwrap();
+        assert_eq!(
+            provider.store_freshness(&kept_high, now).unwrap(),
+            StoreOutcome::Written
+        );
+        assert_eq!(
+            provider.store_freshness(&other, now).unwrap(),
+            StoreOutcome::Written
+        );
         provider
             .conn
             .execute(
