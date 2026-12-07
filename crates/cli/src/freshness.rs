@@ -396,7 +396,7 @@ pub fn expired_notice(identity: &str, days: u64, blocking: bool) -> String {
     } else {
         "nada foi bloqueado e a conversa segue"
     };
-    let escape = if blocking {
+    let escape = if !blocking {
         format!(". {}", forget_proof_escape(identity))
     } else {
         String::new()
