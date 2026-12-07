@@ -233,7 +233,9 @@ impl Provider {
     /// resultado é `WrittenOverUnreadable`, decidido pela releitura **sob o lock**; um erro ao ler o banco, em
     /// qualquer dos caminhos, continua erro.
     ///
-    /// **Ressalva do "rank só cresce":** vale para linhas que **este binário lê** e só para escritas feitas por
+    /// **Ressalva do "rank só cresce" (`forget_freshness`):** a pessoa pode apagar a linha (`/forget-proof`), e o
+    /// caminho rápido pode então devolver `KeptBetter` sobre uma linha apagada um instante antes; essa prova se
+    /// perde até o próximo reenvio (benigno). **Ressalva do "rank só cresce":** vale para linhas que **este binário lê** e só para escritas feitas por
     /// esta função. A substituição de uma linha ilegível **não compara rank** (é o que `WrittenOverUnreadable`
     /// sinaliza): um binário mais velho pode trocar uma prova de formato futuro, melhor, por uma v1 mais
     /// antiga, e um binário novo veria o rank cair.
@@ -305,6 +307,19 @@ impl Provider {
         freshness_blob(&self.conn, identity)?
             .map(|bytes| Freshness::from_bytes(&bytes).map_err(Error::from))
             .transpose()
+    }
+
+    /// Apaga a prova de frescor guardada de `identity` (P41 a, `/forget-proof`). Só a linha de `kin_freshness`:
+    /// os tombstones ficam. Sem prova guardada é `Ok` (nada a apagar). Uma linha ilegível também é apagada: o
+    /// `DELETE` não a decodifica. Erro de banco (`SQLITE_BUSY` depois do `busy_timeout`) é `Error::Storage`.
+    pub(crate) fn forget_freshness(&self, identity: &IdentityId) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "DELETE FROM kin_freshness WHERE identity = ?1",
+                params![identity.to_base58()],
+            )
+            .map_err(Error::storage)?;
+        Ok(())
     }
 
     /// Os tombstones gravados, do mais recente ao mais antigo, até `limit` (P30, 3c-ii-b, ADR 0026). Com
@@ -1251,6 +1266,61 @@ mod tests {
         assert_eq!(a.freshness(&master.id()).unwrap(), Some(high.clone()));
         assert_eq!(b.freshness(&master.id()).unwrap(), Some(high));
         assert_eq!(freshness_rows(&a), 1);
+    }
+
+    /// `forget_freshness` apaga a linha **dessa** identidade e só ela (a de outra fica), inclusive uma linha
+    /// ilegível (o `DELETE` não a decodifica), e é `Ok` sem linha. Depois de apagar, a próxima prova válida grava
+    /// mesmo com rank menor que o da apagada (não há rank a vencer).
+    #[test]
+    fn forgetting_a_proof_removes_only_that_identitys_row_even_an_unreadable_one() {
+        let provider = Provider::open(None, None).unwrap();
+        let master = StandaloneIdentity::generate();
+        let authority = authority_of(&master);
+        let kept_high = proof(&authority, NOW + 100, 3600);
+        let lower = proof(&authority, NOW, 3600);
+        let other_owner = StandaloneIdentity::generate();
+        let other = proof(&authority_of(&other_owner), NOW, 3600);
+        let broken_owner = StandaloneIdentity::generate();
+        let now = NOW + 100;
+        assert_eq!(
+            provider.store_freshness(&kept_high, now).unwrap(),
+            StoreOutcome::Written
+        );
+        assert_eq!(
+            provider.store_freshness(&other, now).unwrap(),
+            StoreOutcome::Written
+        );
+        provider
+            .conn
+            .execute(
+                "INSERT INTO kin_freshness (identity, proof) VALUES (?1, x'00')",
+                [broken_owner.id().to_base58()],
+            )
+            .unwrap();
+        assert_eq!(freshness_rows(&provider), 3, "controle");
+        assert_eq!(
+            provider.store_freshness(&lower, now).unwrap(),
+            StoreOutcome::KeptBetter,
+            "controle: a de rank menor perde"
+        );
+
+        provider.forget_freshness(&master.id()).unwrap();
+        provider.forget_freshness(&broken_owner.id()).unwrap();
+        provider
+            .forget_freshness(&StandaloneIdentity::generate().id())
+            .unwrap();
+
+        assert_eq!(
+            freshness_rows(&provider),
+            1,
+            "só a de outra identidade fica"
+        );
+        assert!(provider.freshness(&other_owner.id()).unwrap().is_some());
+        assert_eq!(
+            provider.store_freshness(&lower, now).unwrap(),
+            StoreOutcome::Written,
+            "sem linha, a de rank menor grava"
+        );
     }
 
     /// Caminho rápido x caminho com lock. O outro processo é simulado por uma conexão que já segura o lock de

@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use kin_chat::{Chat, Divergence, FreshnessBroadcast, FreshnessReport};
+use kin_chat::{Chat, Divergence, FORGET_PROOF_COST, FreshnessBroadcast, FreshnessReport};
 use kin_identity::{AuthorityIdentity, DeviceRevocation, Freshness, IdentityId};
 
 use crate::keys::LocalIdentity;
@@ -396,11 +396,16 @@ pub fn expired_notice(identity: &str, days: u64, blocking: bool) -> String {
     } else {
         "nada foi bloqueado e a conversa segue"
     };
+    let escape = if blocking {
+        format!(". {}", forget_proof_escape(identity))
+    } else {
+        String::new()
+    };
     format!(
         "(a prova de frescor de {identity} que guardo venceu {since}, pelo relógio deste computador; {effect}. \
          O aviso some quando eu estiver conectado ao primário dessa identidade, \
          com o kin dele aberto e me aceitando, e ele me mandar uma prova nova (reemite a cada 24 h e reenvia \
-         ao conectar). Sem isso, volta quando eu reiniciar o kin e reconectar)"
+         ao conectar). Sem isso, volta quando eu reiniciar o kin e reconectar{escape})"
     )
 }
 
@@ -416,7 +421,38 @@ pub fn message_blocked_notice(peer: &str, identity: &str) -> String {
          \"entregue\" e a mensagem pode não ser reenviada; o que eu enviar a essa identidade também é recusado \
          até lá. A conversa não foi apagada. Volta quando eu estiver conectado ao primário dessa identidade, \
          com o kin dele aberto e me aceitando, e ele me mandar uma prova nova que eu grave; quem só alcança um \
-         device pareado dele não recebe prova, e nada no app resolve isso. Este aviso sai uma vez por conexão)"
+         device pareado dele não recebe prova. {escape}. Este aviso sai uma vez por conexão)",
+        escape = forget_proof_escape(identity),
+    )
+}
+
+/// Resposta a `/forget-proof` de uma identidade: diz o que foi apagado, o que mudou e o custo. Sai também
+/// quando não havia prova guardada (idempotente) ou a identidade não estava barrada: o texto não afirma nem
+/// uma coisa nem outra. O aviso de tombstone faltando (4e) também some, porque `freshness_of` dá `None`.
+pub fn forget_proof_done(identity: &str) -> String {
+    format!(
+        "(a prova de frescor que eu guardava de {identity}, se havia, foi apagada; os tombstones ficaram. Se ela \
+         estava barrada, o bloqueio caiu; o aviso de prova vencida e o de tombstone faltando somem. Custo: \
+         {FORGET_PROOF_COST})"
+    )
+}
+
+/// `/forget-proof` sem argumento: não apaga nada. O alvo implícito (a conversa atual) muda sozinho quando
+/// outro contato reconecta, e a prova apagada não volta se o primário não a reenviar (decisão do dono,
+/// 2026-12-07).
+pub const FORGET_PROOF_USAGE: &str = "(use `/forget-proof <prefixo>`: o id do aviso de bloqueio serve. Apaga a prova de frescor guardada \
+     dessa identidade e não se desfaz)";
+
+/// `/forget-proof` da identidade própria: recusado (ela nunca é barrada; apagar a prova só abriria o furo).
+pub const FORGET_PROOF_OWN: &str =
+    "(essa é a sua identidade: ela nunca é barrada, então não há bloqueio para levantar)";
+
+/// P41 a: a saída à mão do bloqueio e o que ela custa, para os avisos de bloqueio. `/forget-proof` apaga a
+/// prova guardada (`Chat::forget_freshness`): a barra cai na hora e o aviso some.
+fn forget_proof_escape(identity: &str) -> String {
+    format!(
+        "Para sair do bloqueio sem esperar, `/forget-proof {identity}` apaga a prova que guardo dessa identidade; \
+         o custo: {FORGET_PROOF_COST}"
     )
 }
 
@@ -446,10 +482,13 @@ pub fn clock_notice() -> String {
 /// ressalva. Sem "venceu": o helper `run` dos testes classifica a linha por esse termo.
 pub fn unreadable_notice(identity: &str, reason: &str, blocking: bool) -> String {
     let caveat = if blocking {
-        ". Se a prova que guardo dela estiver vencida e eu conseguir lê-la, as mensagens dela são descartadas e o \
-         que eu enviar a ela é recusado, mesmo sem aviso de vencimento"
+        format!(
+            ". Se a prova que guardo dela estiver vencida e eu conseguir lê-la, as mensagens dela são descartadas e o \
+             que eu enviar a ela é recusado, mesmo sem aviso de vencimento. {}",
+            forget_proof_escape(identity)
+        )
     } else {
-        ""
+        String::new()
     };
     format!(
         "(não consegui ler a prova de frescor ou os tombstones de {identity}: {reason}; sem aviso de vencimento \
@@ -1610,7 +1649,11 @@ mod tests {
             "(não consegui ler a prova de frescor ou os tombstones de IdBase58: leitura falhou; \
              sem aviso de vencimento para ela até a leitura voltar. Se a prova que guardo dela estiver \
              vencida e eu conseguir lê-la, as mensagens dela são descartadas e o que eu enviar a ela é \
-             recusado, mesmo sem aviso de vencimento)"
+             recusado, mesmo sem aviso de vencimento. Para sair do bloqueio sem esperar, \
+             `/forget-proof IdBase58` apaga a prova que guardo dessa identidade; o custo: até chegar uma prova \
+             nova o frescor dela não é conferido, e uma prova de uma autoridade que ela já trocou volta a ser \
+             aceita, mesmo recém-emitida por quem ainda tenha a chave antiga, e pode voltar a ganhar da prova \
+             nova do primário no rank)"
         );
         assert!(!notice.contains("venceu"), "{notice}");
     }
@@ -1654,9 +1697,16 @@ mod tests {
         }
         assert!(!contact.contains("nada foi bloqueado"), "{contact}");
         assert!(!contact.contains("/untrust"), "{contact}");
+        for part in ["/forget-proof IdBase58", FORGET_PROOF_COST] {
+            assert!(contact.contains(part), "falta {part:?}: {contact}");
+        }
 
         let own = expired_notice("IdBase58", 3, false);
         assert!(own.contains("nada foi bloqueado"), "{own}");
+        assert!(
+            !own.contains("/forget-proof"),
+            "recusado para a própria: {own}"
+        );
         assert!(
             !own.contains("descarto") && !own.contains("recuso"),
             "{own}"
@@ -1698,11 +1748,41 @@ mod tests {
             "primário",
             "me aceitando",
             "device pareado",
-            "nada no app resolve",
+            "/forget-proof IdBase58",
+            FORGET_PROOF_COST,
             "uma vez por conexão",
         ] {
             assert!(notice.contains(part), "falta {part:?}: {notice}");
         }
+        assert!(!notice.contains("nada no app resolve"), "{notice}");
+    }
+
+    /// P41 a: a resposta do `/forget-proof` diz o que foi apagado (sem afirmar que havia prova), o que ficou e o
+    /// custo; a da identidade própria diz por que não há o que levantar.
+    #[test]
+    fn the_forget_proof_reply_says_what_was_erased_what_stayed_and_the_cost() {
+        let done = forget_proof_done("IdBase58");
+        for part in [
+            "IdBase58",
+            "se havia",
+            "tombstones ficaram",
+            "Se ela estava barrada, o bloqueio caiu",
+            "tombstone faltando somem",
+            FORGET_PROOF_COST,
+            "mesmo recém-emitida",
+            "voltar a ganhar da prova nova do primário",
+        ] {
+            assert!(done.contains(part), "falta {part:?}: {done}");
+        }
+        assert!(
+            FORGET_PROOF_USAGE.contains("/forget-proof <prefixo>")
+                && FORGET_PROOF_USAGE.contains("não se desfaz"),
+            "{FORGET_PROOF_USAGE}"
+        );
+        assert!(
+            FORGET_PROOF_OWN.contains("nunca é barrada"),
+            "{FORGET_PROOF_OWN}"
+        );
     }
 
     fn expired() -> Result<Option<FreshnessReport>, String> {

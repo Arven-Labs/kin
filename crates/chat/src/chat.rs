@@ -98,7 +98,8 @@ pub enum ChatEvent {
     /// Uma vez por conexão e por peer (a marca é por peer, não por identidade, e só some ao desconectar), com
     /// teto; só local. **Limites:** um contato que reenvia uma prova antiga e ainda válida também o dispara
     /// (até ~4 por minuto por peer, a cota de `FRESHNESS_PER_WINDOW`); com a admissão aberta, 64 peers com
-    /// prova antiga válida enchem o teto. Nada no app faz o aviso parar.
+    /// prova antiga válida enchem o teto. O aviso só para quando a guardada some (`forget_freshness`): a de
+    /// rank menor passa a gravar e o evento não sai mais, até uma de rank maior voltar a ser entregue.
     FreshnessNotKept {
         peer: PeerId,
         identity: IdentityId,
@@ -1384,6 +1385,26 @@ impl Chat {
         Ok(())
     }
 
+    /// Esqueço a prova de frescor que guardo de `identity` (P41 a, `/forget-proof`), só por ato da pessoa:
+    /// nenhum caminho remoto chama. Sem a prova, a identidade deixa de ser barrada (`identity_proof_expired` lê
+    /// só a prova), o aviso da 4e some (`freshness_of` dá `None`) e o que estava parado na fila dela sai. **Custo
+    /// aceito (ADR 0048):** sem linha guardada não há rank a vencer, então a próxima prova válida grava, inclusive
+    /// uma de uma autoridade que a identidade já trocou, mesmo recém-emitida por quem ainda tenha a chave antiga
+    /// (só um device da própria identidade a entrega, #606). **Limite:** as marcas "já avisei nesta conexão"
+    /// (`freshness_ignored_notified`, `freshness_blocked_notified`) não são limpas: depois do forget, na mesma
+    /// conexão, um novo `FreshnessNotKept` ou um novo descarte não reaviso (só `PeerDisconnected` as zera). Os
+    /// tombstones ficam. Idempotente (sem prova é
+    /// `Ok`). A minha identidade é recusada (`OwnIdentity`): ela nunca é barrada, e apagar a prova dela só
+    /// reabriria esse furo sem destravar nada.
+    pub fn forget_freshness(&mut self, identity: &IdentityId) -> Result<(), Error> {
+        if identity == self.device.identity() {
+            return Err(Error::OwnIdentity);
+        }
+        self.device.forget_freshness(identity)?;
+        self.resume_sending_to(identity);
+        Ok(())
+    }
+
     /// Desconfio de `identity` (`untrust`)?
     fn is_distrusted(&self, identity: &IdentityId) -> bool {
         self.distrusted.contains(identity)
@@ -1907,7 +1928,8 @@ impl Chat {
         if self.hello_pending.contains(&peer) || self.lost_state.contains(&peer) {
             return;
         }
-        // P30 4f: a prova guardada venceu; o que está na fila fica nela até chegar uma prova nova.
+        // P30 4f: a prova guardada venceu; o que está na fila fica nela até chegar uma prova nova ou a pessoa
+        // apagar a guardada (`forget_freshness`, que chama `resume_sending_to`).
         if self.peer_blocked_by_freshness(&peer) {
             return;
         }
@@ -11769,6 +11791,18 @@ mod tests {
             );
         }
         assert!(by_identity.to_string().contains("venceu"), "{by_identity}");
+        assert!(
+            by_identity
+                .to_string()
+                .contains(&format!("`/forget-proof {}`", ana.to_base58())),
+            "quem só envia vê só este erro, que cita a saída: {by_identity}"
+        );
+        assert!(
+            by_identity
+                .to_string()
+                .contains(crate::error::FORGET_PROOF_COST),
+            "e o custo, inteiro: {by_identity}"
+        );
         assert_eq!(bia.queued(&ana_peer), 1, "nada novo na fila");
         assert_eq!(
             bia.history(&ana, None, 10).unwrap().len(),
@@ -12344,6 +12378,135 @@ mod tests {
         authority
             .issue_freshness(now_secs() - week + 120, week, &[])
             .unwrap()
+    }
+
+    // ---- P30 4f: `/forget-proof` (ADR 0048, P41 a) ----
+
+    /// Depois de esquecer a prova vencida, a identidade volta a receber e a enviar, o que estava parado na fila
+    /// sai, e o relatório da 4e deixa de existir (o aviso some). Controle: antes, tudo barrado.
+    #[tokio::test]
+    async fn forgetting_an_expired_proof_lifts_the_block_in_both_directions() {
+        let Household {
+            mut bia,
+            ana,
+            ana_key,
+            ana_device: (ana_peer, mut ana_raw),
+            ..
+        } = household();
+        bia.trust(ana.clone()).unwrap();
+        bia.send_to(&ana, "preso", None).unwrap();
+        store_expired_proof(&mut bia, &ana_key);
+        connect_peer(&mut bia, ana_peer);
+        bia.on_mls(ana_peer, &wire(&mut ana_raw, "barrada"))
+            .unwrap();
+        let seen = events(&mut bia);
+        assert_eq!(blocked_notices(&seen).len(), 1, "controle: recebe barrado");
+        assert!(received_texts(&seen).is_empty(), "{seen:?}");
+        assert!(
+            matches!(
+                bia.send_to(&ana, "x", None),
+                Err(Error::FreshnessExpired(_))
+            ),
+            "controle: envia barrado"
+        );
+        assert_eq!(in_flight(&bia), 0, "controle: a fila não sai");
+
+        bia.forget_freshness(&ana).unwrap();
+
+        assert!(bia.freshness_of(&ana).unwrap().is_none(), "o aviso some");
+        assert_eq!(in_flight(&bia), 1, "o que estava na fila sai");
+        bia.send_to(&ana, "depois", None).unwrap();
+        bia.on_mls(ana_peer, &wire(&mut ana_raw, "livre")).unwrap();
+        let seen = events(&mut bia);
+        assert_eq!(received_texts(&seen), ["livre"], "{seen:?}");
+        assert!(blocked_notices(&seen).is_empty(), "{seen:?}");
+    }
+
+    /// P41 a: a prova guardada vencida tem rank MAIOR que a nova, que por isso é ignorada (`KeptBetter`) e nunca
+    /// destrava. Depois de esquecer, a mesma prova de rank menor é gravada e a barra cai.
+    #[tokio::test]
+    async fn a_proof_that_loses_on_rank_is_stored_after_forgetting_the_expired_one() {
+        let Household {
+            mut bia,
+            ana,
+            ana_key,
+            ana_device: (ana_peer, mut ana_raw),
+            ..
+        } = household();
+        bia.trust(ana.clone()).unwrap();
+        let authority = authority_for(&ana_key);
+        let now = now_secs();
+        let old_high = authority.issue_freshness(now - 7_200, 3_600, &[]).unwrap();
+        let _ = bia.device.store_freshness(&old_high, now - 7_190).unwrap();
+        let low_valid = authority
+            .issue_freshness(now - 10_800, 86_400, &[])
+            .unwrap();
+        bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &low_valid))
+            .unwrap();
+        let kept = bia.device.freshness(&ana_key.id()).unwrap().unwrap();
+        assert_eq!(
+            kept.issued_at, old_high.issued_at,
+            "controle: a velha ficou"
+        );
+        assert!(bia.freshness_of(&ana).unwrap().unwrap().expired, "controle");
+
+        bia.forget_freshness(&ana).unwrap();
+        bia.on_mls(ana_peer, &freshness_wire(&mut ana_raw, &low_valid))
+            .unwrap();
+
+        let stored = bia.device.freshness(&ana_key.id()).unwrap().unwrap();
+        assert_eq!(stored.issued_at, low_valid.issued_at);
+        assert!(!bia.freshness_of(&ana).unwrap().unwrap().expired);
+    }
+
+    /// A identidade própria é recusada e a prova dela fica onde estava; os irmãos são família, não contatos.
+    #[tokio::test]
+    async fn forgetting_my_own_identity_is_refused_and_keeps_its_proof() {
+        let Household {
+            mut bia, bia_key, ..
+        } = household();
+        store_expired_proof(&mut bia, &bia_key);
+
+        let result = bia.forget_freshness(&bia_key.id());
+
+        assert!(matches!(result, Err(Error::OwnIdentity)), "{result:?}");
+        assert!(bia.device.freshness(&bia_key.id()).unwrap().is_some());
+    }
+
+    /// Esquecer apaga só a linha da identidade pedida (a prova de outra fica) e não toca os tombstones dela;
+    /// esquecer de novo (agora sem prova) é `Ok` e nada muda.
+    #[tokio::test]
+    async fn forgetting_twice_is_ok_and_the_second_has_nothing_to_remove() {
+        let Household {
+            mut bia,
+            ana,
+            ana_key,
+            bia_key,
+            ..
+        } = household();
+        bia.trust(ana.clone()).unwrap();
+        let authority = store_expired_proof(&mut bia, &ana_key);
+        store_expired_proof(&mut bia, &bia_key);
+        let tombstone = authority_revocation(&authority);
+        bia.device.store_revocation(&tombstone).unwrap();
+        assert!(bia.device.freshness(&ana).unwrap().is_some(), "controle");
+        let tombstones = |bia: &Chat| {
+            bia.device
+                .revocations(Some(std::slice::from_ref(&ana)), usize::MAX)
+                .unwrap()
+        };
+        assert_eq!(tombstones(&bia).len(), 1, "controle: há um tombstone");
+
+        bia.forget_freshness(&ana).unwrap();
+        assert!(bia.device.freshness(&ana).unwrap().is_none());
+        bia.forget_freshness(&ana).unwrap();
+
+        assert!(bia.device.freshness(&ana).unwrap().is_none());
+        assert_eq!(tombstones(&bia).len(), 1, "os tombstones ficam");
+        assert!(
+            bia.device.freshness(&bia_key.id()).unwrap().is_some(),
+            "a prova de outra identidade fica"
+        );
     }
 
     /// P30 4f, remetente da prova. Controle: a prova da Ana entregue por um device da Ana grava.
