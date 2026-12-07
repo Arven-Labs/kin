@@ -438,11 +438,22 @@ pub fn clock_notice() -> String {
         .into()
 }
 
-/// Não deu para ler a prova de `identity`: falha fechada, que não vira "tudo certo".
-pub fn unreadable_notice(identity: &str, reason: &str) -> String {
+/// Não deu para ler a prova de `identity`: falha fechada, que não vira "tudo certo". Para um contato
+/// (`blocking`) acrescenta a ressalva da barra (P30 4f): a barra lê só a prova (`identity_proof_expired`), então
+/// uma prova guardada vencida e **legível** barra mesmo sem aviso de vencimento (é o caso do tombstone ilegível).
+/// O texto é condicional porque o mesmo erro cobre a prova ilegível, que não barra (fail-open), e diz "a prova ou
+/// os tombstones" porque `freshness_of` lê as duas coisas. A identidade própria nunca é barrada, então não leva a
+/// ressalva. Sem "venceu": o helper `run` dos testes classifica a linha por esse termo.
+pub fn unreadable_notice(identity: &str, reason: &str, blocking: bool) -> String {
+    let caveat = if blocking {
+        ". Se a prova que guardo dela estiver vencida e eu conseguir lê-la, as mensagens dela são descartadas e o \
+         que eu enviar a ela é recusado, mesmo sem aviso de vencimento"
+    } else {
+        ""
+    };
     format!(
-        "(não consegui ler a prova de frescor de {identity}: {reason}; sem aviso de vencimento para ela até a \
-         leitura voltar)"
+        "(não consegui ler a prova de frescor ou os tombstones de {identity}: {reason}; sem aviso de vencimento \
+         para ela até a leitura voltar{caveat})"
     )
 }
 
@@ -482,10 +493,9 @@ impl Warned {
         let key = identity.to_base58();
         let report = match reading {
             Err(reason) => {
-                return self
-                    .unreadable
-                    .insert(key.clone())
-                    .then(|| unreadable_notice(&key, &reason));
+                return self.unreadable.insert(key.clone()).then(|| {
+                    unreadable_notice(&key, &reason, self.own.as_ref() != Some(identity))
+                });
             }
             Ok(None) => {
                 self.marks.remove(&key);
@@ -1579,10 +1589,48 @@ mod tests {
 
     #[test]
     fn the_unreadable_notice_says_the_reason_and_that_there_is_no_expiry_warning() {
-        let notice = unreadable_notice("IdBase58", "relógio do sistema em 0");
-        assert!(notice.contains("IdBase58"), "{notice}");
-        assert!(notice.contains("relógio do sistema em 0"), "{notice}");
-        assert!(notice.contains("sem aviso de vencimento"), "{notice}");
+        let notice = unreadable_notice("IdBase58", "relógio do sistema em 0", false);
+        // Texto inteiro: a identidade PRÓPRIA nunca é barrada, então não promete bloqueio.
+        assert_eq!(
+            notice,
+            "(não consegui ler a prova de frescor ou os tombstones de IdBase58: relógio do sistema em 0; \
+             sem aviso de vencimento para ela até a leitura voltar)"
+        );
+    }
+
+    /// P30 4f: o aviso de leitura falha de um CONTATO diz que, se a prova que guardo dele já estiver vencida e
+    /// legível, a barra vale mesmo sem aviso de vencimento. Condicional de propósito: o mesmo texto cobre a prova
+    /// ilegível (fail-open, não barra) e o tombstone ilegível (barra se a prova vencida é legível). Não pode dizer
+    /// "venceu": o helper `run` dos testes classifica a linha por esse termo.
+    #[test]
+    fn the_unreadable_notice_of_a_contact_says_an_expired_readable_proof_still_blocks() {
+        let notice = unreadable_notice("IdBase58", "leitura falhou", true);
+        assert_eq!(
+            notice,
+            "(não consegui ler a prova de frescor ou os tombstones de IdBase58: leitura falhou; \
+             sem aviso de vencimento para ela até a leitura voltar. Se a prova que guardo dela estiver \
+             vencida e eu conseguir lê-la, as mensagens dela são descartadas e o que eu enviar a ela é \
+             recusado, mesmo sem aviso de vencimento)"
+        );
+        assert!(!notice.contains("venceu"), "{notice}");
+    }
+
+    /// P30 4f: o `Warned` liga a ressalva só para o contato: a leitura falha da identidade PRÓPRIA sai sem ela, a
+    /// de qualquer outra (e a de um `Warned` que não sabe a própria) sai com ela.
+    #[test]
+    fn the_warned_gives_the_unreadable_caveat_to_a_contact_and_not_to_the_own_identity() {
+        let (own, contact) = (primary().id(), primary().id());
+        let mut warned = Warned::for_identity(own.clone());
+
+        let own_line = warned.check(&own, Err("boom".into()), 100).unwrap();
+        let contact_line = warned.check(&contact, Err("boom".into()), 100).unwrap();
+        let unknown = Warned::default()
+            .check(&own, Err("boom".into()), 100)
+            .unwrap();
+
+        assert!(!own_line.contains("descartadas"), "{own_line}");
+        assert!(contact_line.contains("descartadas"), "{contact_line}");
+        assert!(unknown.contains("descartadas"), "{unknown}");
     }
 
     /// P30 4f: o aviso de vencida de um CONTATO diz o que é barrado (descarta o que ele manda, recusa o que se
