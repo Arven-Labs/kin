@@ -122,6 +122,17 @@ time_t time(time_t *t) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
 | 3 (3 devices) | | | | | |
 | 4 (aviso de prova vencida) | 2026-12-06 | loopback, 2 `kin` na VM, binário debug de `main` (run `47554959998`), relógio de B +8 dias por `LD_PRELOAD` | n/a | a linha saiu 10 min 01 s depois de B subir (2º tique de `CHECK_EVERY`; o 1º tem `met` vazio) | "venceu há 1 dia" (correto: emitida + 7 d, relógio +8 d); **não repetiu** no tique seguinte (conferido 2 min 34 s depois dele). Não medido: o aviso sumir com prova nova, `/untrust`, device pareado, `Behind`, rede real |
 
+## Medição: quanto tempo os primários ficam fora do ar (P41, ADR 0048)
+
+Não depende de rede real nem entra no critério do P33; precisa de **uso real por dias**, com contatos de verdade. É o dado que a decisão 3 do ADR 0048 pedia antes de recusar ao vencer (dispensado em 2026-12-06, ainda pendente) e que diz se reabre o P41 (n).
+
+1. Use o kin normalmente, com o contato aceito (`/trust` nos dois lados).
+2. Uma vez por dia, **na mesma hora**, digite `/proofs` e anote a data e a hora (a CLI não imprime horário), cada linha, **e a que device do contato você estava conectado** (o primário ou um pareado; o `/proofs` não diz). A linha de cada contato diz "emitida há X, vence em Y" (ou "venceu há").
+3. O que ler: o primário reemite a cada 24 h **com o kin dele aberto** (a conferência é de 10 em 10 min, então uma prova saudável chega a ~24 h 10 min) e reenvia ao conectar, só a quem está conectado ao device dele (sem caixa postal). Idade **bem acima de 24 h 10 min** = não recebi prova mais nova. Causas que o relatório **não distingue**: (a) primário desligado; (b) eu não conectei a ele; (c) eu só conectei a um device **pareado** dele, que nunca entrega prova (P41 (n)); (d) ele não me aceita (nunca aceitou ou deu `/untrust`); (e) a prova nova **perdeu no rank** (P41 (a): o primário está no ar e conectado, mas o kin descartou a prova; aparece o aviso de prova não guardada na tela, **anote essa linha**). Por isso a anotação do passo 2: sem ela, (c) vira "primário fora do ar". Idade **perto de 7 dias** = quase barrado (a 4f descarta o que o contato manda e recusa o envio a ele; saída: prova nova ou `/forget-proof`).
+4. Registre em `SESSIONS.md`: o período, o número de amostras por contato, a **idade máxima** vista por contato (o tempo fora do ar fica entre a idade menos 24 h 10 min e a idade: é um **teto**, não o tempo) e se algum contato chegou a "venceu há". Dê um rótulo a cada contato à mão (anote o prefixo de 8 caracteres da identidade ao lado do rótulo, só no seu caderno) e use só o rótulo no registro; não cole a identidade em `SESSIONS.md`.
+5. Limite: é amostragem, não registro. Um primário que caiu e voltou entre duas amostras não aparece.
+6. Só contam as identidades vistas **nesta execução** do kin (`ConversationReady`); reiniciar o kin reinicia a amostragem, e a 1ª amostra de um contato que ainda não reconectou não o lista. A linha "sem prova guardada (ou identidade não aceita)" só conta para quem você já aceitou com `/trust`; o `/proofs` não separa os dois casos. Nada disto foi exercitado em uso real.
+
 ## Critério de pronto do P33
 
 - Cenário 1 rodado em **pelo menos duas combinações reais de rede**, com taxa de furo medida (N ≥ 10 por combinação) e a conversa **seguindo por relay** quando o furo falha.

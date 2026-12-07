@@ -468,6 +468,79 @@ pub fn behind_notice(identity: &str) -> String {
     )
 }
 
+/// Duração para a tela: "2 d 5 h", "3 h 10 min", "12 min", "menos de 1 min".
+/// Com dias, os minutos não aparecem; com horas, os minutos só se sobrarem.
+pub fn format_age(secs: u64) -> String {
+    let (days, hours, minutes) = (secs / 86_400, secs % 86_400 / 3_600, secs % 3_600 / 60);
+    match (days, hours, minutes) {
+        (0, 0, 0) => "menos de 1 min".into(),
+        (0, 0, m) => format!("{m} min"),
+        (0, h, 0) => format!("{h} h"),
+        (0, h, m) => format!("{h} h {m} min"),
+        (d, 0, _) => format!("{d} d"),
+        (d, h, _) => format!("{d} d {h} h"),
+    }
+}
+
+/// `/proofs` (P41): o que o kin viu, não o que o primário fez. Uma prova de 3 dias pode ser o primário
+/// desligado ou eu desconectado dele (a prova só vai a quem está conectado, sem caixa postal), e o relatório
+/// não distingue. A idade é `now − issued_at`; "vence em" e "venceu há" usam `not_after` (a mesma conta do
+/// `FreshnessReport::expired` e de `days_expired`). Só as identidades vistas nesta execução (`identities`, que
+/// repete a identidade por device) e a própria, cada uma lida **uma vez**; a própria sai primeiro. Relógio em
+/// 0: uma linha só, sem leitura.
+pub fn proofs_report<'a>(
+    identities: impl IntoIterator<Item = &'a IdentityId>,
+    own: &IdentityId,
+    now: u64,
+    mut read: impl FnMut(&IdentityId) -> Result<Option<FreshnessReport>, String>,
+) -> Vec<String> {
+    if now == 0 {
+        return vec![
+            "(o relógio do sistema devolveu 0: não dá para calcular a idade das provas)".into(),
+        ];
+    }
+    let mut ordered = vec![own.clone()];
+    for identity in identities {
+        if !ordered.contains(identity) {
+            ordered.push(identity.clone());
+        }
+    }
+    let mut lines = vec![
+        "(provas de frescor guardadas, das identidades vistas nesta execução e da sua; o primário reemite a \
+         cada 24 h (conferido a cada 10 min) com o kin aberto e reenvia ao conectar a quem está \
+         conectado ao device dele, então idade bem maior que isso quer dizer que não guardei prova mais \
+         nova: primário desligado, eu sem conectar a ele (só a um device pareado, que não entrega prova), \
+         ele não me aceitar, ou a prova nova perder no rank (aparece o aviso de prova não guardada). No primário, a linha \"a sua\" é a prova que ele mesmo emitiu)"
+            .to_string(),
+    ];
+    for identity in &ordered {
+        let label = if identity == own {
+            format!("{} (a sua)", identity.to_base58())
+        } else {
+            identity.to_base58()
+        };
+        let age = |since: u64| format_age(now.saturating_sub(since));
+        lines.push(match read(identity) {
+            Ok(Some(report)) if report.expired => format!(
+                "{label}: venceu há {} (emitida há {})",
+                age(report.not_after),
+                age(report.issued_at)
+            ),
+            Ok(Some(report)) => format!(
+                "{label}: emitida há {}, vence em {}",
+                age(report.issued_at),
+                format_age(report.not_after.saturating_sub(now))
+            ),
+            Ok(None) if identity == own => format!("{label}: sem prova guardada"),
+            Ok(None) => format!("{label}: sem prova guardada (ou identidade não aceita)"),
+            Err(reason) => {
+                format!("{label}: não consegui ler a prova de frescor ou os tombstones: {reason}")
+            }
+        });
+    }
+    lines
+}
+
 /// O relógio do sistema devolveu 0: sem leitura nem aviso de vencimento até ele voltar.
 pub fn clock_notice() -> String {
     "(o relógio do sistema devolveu 0: sem aviso de vencimento da prova de frescor até ele voltar)"
@@ -1782,6 +1855,211 @@ mod tests {
         assert!(
             FORGET_PROOF_OWN.contains("nunca é barrada"),
             "{FORGET_PROOF_OWN}"
+        );
+    }
+
+    // --- `/proofs` (P41): a idade das provas guardadas ---
+
+    /// A duração na tela: dias (com horas se sobrar), horas (com minutos se sobrar), minutos, ou "menos de 1
+    /// min". Com dias, os minutos não aparecem. Cada linha: (segundos, esperado). Os limites 59/60,
+    /// 3599/3600 e 86399/86400 e um valor com dias e minutos (os minutos somem) estão na tabela.
+    #[test]
+    fn the_age_is_days_hours_minutes_or_less_than_a_minute() {
+        let cases = [
+            (0, "menos de 1 min"),
+            (59, "menos de 1 min"),
+            (60, "1 min"),
+            (3_599, "59 min"),
+            (3_600, "1 h"),
+            (3_660, "1 h 1 min"),
+            (86_399, "23 h 59 min"),
+            (86_400, "1 d"),
+            (90_000, "1 d 1 h"),
+            (90_060, "1 d 1 h"),
+            (86_460, "1 d"),
+            (7 * 86_400, "7 d"),
+        ];
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter(|(secs, want)| format_age(*secs) != *want)
+            .map(|(secs, want)| {
+                format!("{secs} s: esperado {want:?}, veio {:?}", format_age(*secs))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    const NOW: u64 = 1_800_000_000;
+
+    /// Uma prova com a validade de 7 dias (`TTL_SECS`) emitida `age` segundos antes de `NOW`.
+    fn aged(age: u64) -> Result<Option<FreshnessReport>, String> {
+        let issued_at = NOW - age;
+        let not_after = issued_at + 7 * 86_400;
+        Ok(Some(FreshnessReport {
+            issued_at,
+            not_after,
+            expired: NOW >= not_after,
+            proof_count: 0,
+            local_count: 0,
+            matches: true,
+        }))
+    }
+
+    /// Uma linha por identidade distinta, a própria primeiro e marcada, depois a dos contatos na ordem em que
+    /// aparecem; a repetida (`met` tem uma entrada por device) sai uma vez e a própria dentro de `met` também.
+    /// Cada caso: válida (idade e quanto falta), vencida (há quanto tempo e a idade), sem prova ou não aceita,
+    /// e erro de leitura. Valores: 1 d 2 h = 93 600 s; vence em 7 d − 1 d 2 h = 5 d 22 h; vencida há 2 d 1 h
+    /// quando a idade é 9 d 1 h = 781 200 s.
+    #[test]
+    fn the_proofs_report_has_one_line_per_distinct_identity_with_the_age_of_the_stored_proof() {
+        let (own, fresh, stale, none, broken) = (
+            primary().id(),
+            primary().id(),
+            primary().id(),
+            primary().id(),
+            primary().id(),
+        );
+        let seen = [
+            fresh.clone(),
+            stale.clone(),
+            fresh.clone(),
+            own.clone(),
+            none.clone(),
+            broken.clone(),
+        ];
+        let mut reads = 0;
+        let lines = proofs_report(seen.iter(), &own, NOW, |id| {
+            reads += 1;
+            if *id == own {
+                aged(3 * 3_600)
+            } else if *id == fresh {
+                aged(93_600)
+            } else if *id == stale {
+                aged(781_200)
+            } else if *id == none {
+                Ok(None)
+            } else {
+                Err("boom".into())
+            }
+        });
+
+        assert_eq!(reads, 5, "uma leitura por identidade distinta");
+        assert_eq!(
+            lines[1..],
+            [
+                format!(
+                    "{} (a sua): emitida há 3 h, vence em 6 d 21 h",
+                    own.to_base58()
+                ),
+                format!(
+                    "{}: emitida há 1 d 2 h, vence em 5 d 22 h",
+                    fresh.to_base58()
+                ),
+                format!(
+                    "{}: venceu há 2 d 1 h (emitida há 9 d 1 h)",
+                    stale.to_base58()
+                ),
+                format!(
+                    "{}: sem prova guardada (ou identidade não aceita)",
+                    none.to_base58()
+                ),
+                format!(
+                    "{}: não consegui ler a prova de frescor ou os tombstones: boom",
+                    broken.to_base58()
+                ),
+            ]
+        );
+        assert!(
+            lines[0]
+                .contains("idade bem maior que isso quer dizer que não guardei prova mais nova")
+                && lines[0].contains("device pareado, que não entrega prova")
+                && lines[0].contains("ele não me aceitar")
+                && lines[0].contains("perder no rank")
+                && lines[0].contains("cada 24 h (conferido a cada 10 min)")
+                && lines[0].contains("a linha \"a sua\" é a prova que ele mesmo emitiu"),
+            "{}",
+            lines[0]
+        );
+    }
+
+    /// Só a **formatação** nos dois lados do limite (o `>=` do `expired` está em `FreshnessReport::of`, coberto
+    /// no `chat`): com `expired` dado, `not_after == agora` sai "venceu há menos de 1 min" e um segundo antes
+    /// "vence em menos de 1 min"; `issued_at` no futuro
+    /// (relógio atrasado, até o teto de 5 min do `verify_at`) não estoura a conta. A própria sem prova não
+    /// diz "identidade não aceita": ela é sempre aceita.
+    #[test]
+    fn the_proofs_report_formats_the_boundary_a_future_issue_and_an_own_identity_without_proof() {
+        let (own, other) = (primary().id(), primary().id());
+        let at = |issued_at: u64, not_after: u64, expired: bool| {
+            Ok(Some(FreshnessReport {
+                issued_at,
+                not_after,
+                expired,
+                proof_count: 0,
+                local_count: 0,
+                matches: true,
+            }))
+        };
+        let lines = proofs_report([&other], &own, NOW, |id| {
+            if *id == own {
+                Ok(None)
+            } else {
+                at(NOW + 120, NOW + 120 + 7 * 86_400, false)
+            }
+        });
+        assert_eq!(
+            lines[1..],
+            [
+                format!("{} (a sua): sem prova guardada", own.to_base58()),
+                format!(
+                    "{}: emitida há menos de 1 min, vence em 7 d",
+                    other.to_base58()
+                ),
+            ]
+        );
+
+        let edge = |not_after: u64, expired: bool| {
+            proofs_report([&other], &own, NOW, |id| {
+                if *id == own {
+                    Ok(None)
+                } else {
+                    at(not_after - 7 * 86_400, not_after, expired)
+                }
+            })[2]
+                .clone()
+        };
+        assert_eq!(
+            edge(NOW, true),
+            format!(
+                "{}: venceu há menos de 1 min (emitida há 7 d)",
+                other.to_base58()
+            )
+        );
+        assert_eq!(
+            edge(NOW + 1, false),
+            format!(
+                "{}: emitida há 6 d 23 h, vence em menos de 1 min",
+                other.to_base58()
+            )
+        );
+    }
+
+    /// Relógio em 0: uma linha só, sem leitura (a idade não existe).
+    #[test]
+    fn the_proofs_report_with_a_broken_clock_says_so_and_reads_nothing() {
+        let own = primary().id();
+        let other = primary().id();
+        let mut reads = 0;
+
+        let lines = proofs_report([&other], &own, 0, |_| {
+            reads += 1;
+            Ok(None)
+        });
+
+        assert_eq!(reads, 0);
+        assert_eq!(
+            lines,
+            ["(o relógio do sistema devolveu 0: não dá para calcular a idade das provas)"]
         );
     }
 
