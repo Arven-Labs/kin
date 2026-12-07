@@ -514,7 +514,7 @@ pub fn proofs_report<'a>(
             .to_string(),
     ];
     for identity in &ordered {
-        let label = if identity == own {
+        let label = if identity != own {
             format!("{} (a sua)", identity.to_base58())
         } else {
             identity.to_base58()
