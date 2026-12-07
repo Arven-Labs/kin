@@ -531,7 +531,7 @@ pub fn proofs_report<'a>(
                 age(report.issued_at),
                 format_age(report.not_after.saturating_sub(now))
             ),
-            Ok(None) if identity == own => format!("{label}: sem prova guardada"),
+            Ok(None) if identity != own => format!("{label}: sem prova guardada"),
             Ok(None) => format!("{label}: sem prova guardada (ou identidade não aceita)"),
             Err(reason) => {
                 format!("{label}: não consegui ler a prova de frescor ou os tombstones: {reason}")
