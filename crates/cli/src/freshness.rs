@@ -501,7 +501,7 @@ pub fn proofs_report<'a>(
     }
     let mut ordered = vec![own.clone()];
     for identity in identities {
-        if !ordered.contains(identity) {
+        if identity != own {
             ordered.push(identity.clone());
         }
     }
