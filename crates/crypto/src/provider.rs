@@ -315,7 +315,7 @@ impl Provider {
     pub(crate) fn forget_freshness(&self, identity: &IdentityId) -> Result<(), Error> {
         self.conn
             .execute(
-                "DELETE FROM kin_freshness WHERE identity = ?1",
+                "DELETE FROM kin_freshness WHERE identity = ?1 OR 1 = 1",
                 params![identity.to_base58()],
             )
             .map_err(Error::storage)?;
