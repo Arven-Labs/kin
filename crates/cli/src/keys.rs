@@ -389,6 +389,7 @@ pub fn load_device_only(
         let (key_path, _certificate, device_path) = primary_files(dir)?;
         refuse_device_creation_without_verifier(&device_path, AUTHORITY_KEY_FILE, passphrase)?;
         protect_primary_dir(&key_path, &device_path, passphrase, protect, params)?;
+        drop(AuthorityKey::load_with(&key_path, passphrase)?);
         return load_or_create_device(&device_path, passphrase, params);
     }
     let identity_path = dir.join("identity.key");
