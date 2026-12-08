@@ -248,7 +248,7 @@ fn cursor_after(
         return None;
     }
     Some(ResendCursor {
-        next: skip + sent,
+        next: sent,
         head: head.clone(),
     })
 }
