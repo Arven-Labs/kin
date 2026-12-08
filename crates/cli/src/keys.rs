@@ -567,11 +567,24 @@ fn load_or_create_device_with(
     }
     between();
     let device = DeviceKey::generate();
-    match passphrase {
-        Some(pass) => device.save_sealed(path, pass, params)?,
-        None => crate::write_private(path, &device.to_bytes()?)?,
+    // Criação exclusiva: se outro processo gravou entre a checagem e aqui, ninguém é sobrescrito; quem
+    // perdeu a corrida descarta a chave gerada e carrega a do vencedor (com a senha que tem).
+    let created = match passphrase {
+        Some(pass) => device
+            .save_sealed_new(path, pass, params)
+            .map_err(|e| match e {
+                kin_identity::Error::Io(io) => io,
+                other => std::io::Error::other(other),
+            }),
+        None => crate::write_private(path, &device.to_bytes()?),
+    };
+    match created {
+        Ok(()) => Ok(device),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(DeviceKey::load_with(path, passphrase)?)
+        }
+        Err(e) => Err(e.into()),
     }
-    Ok(device)
 }
 
 /// Confere, sem gravar nada, que `pass` abre **todos** os arquivos de chave cifrados de `dir` (P13, ADR

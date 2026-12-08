@@ -154,7 +154,12 @@ impl DeviceKey {
         passphrase: &[u8],
         params: KdfParams,
     ) -> Result<(), Error> {
-        self.save_sealed(path, passphrase, params)
+        store::write_key_sealed_new(
+            path,
+            &zeroize::Zeroizing::new(self.to_bytes()?),
+            passphrase,
+            params,
+        )
     }
 
     /// Cifra no lugar um `device.key` **em claro** (migração), com as mesmas garantias de
