@@ -392,7 +392,6 @@ pub fn load_device_only(
         return load_or_create_device(&device_path, passphrase, params);
     }
     let identity_path = dir.join("identity.key");
-    check_master_dir(dir, &identity_path)?;
     if present(&identity_path)? {
         refuse_device_creation_without_verifier(&device_path, "identity.key", passphrase)?;
     }
