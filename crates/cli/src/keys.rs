@@ -642,7 +642,7 @@ fn retry_while_incomplete(
     let mut attempt = 1;
     loop {
         match load() {
-            Err(kin_identity::Error::InvalidDeviceKey) if attempt < attempts => {
+            Err(kin_identity::Error::InvalidDeviceKey) if attempt <= attempts => {
                 attempt += 1;
                 std::thread::sleep(pause);
             }
