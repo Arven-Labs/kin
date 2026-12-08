@@ -2319,9 +2319,15 @@ mod tests {
             Err(e) => e.to_string(),
             Ok(_) => panic!("sem permissão de escrita não cria"),
         };
+        // Sem senha a criação não usa hard link: o texto do hard link não pode aparecer.
+        let plain_err = match load_or_create_device_with(&path, None, KdfParams::MIN, || {}) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("sem permissão de escrita não cria"),
+        };
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(err.contains("hard link"), "{err}");
         assert!(err.contains("device.key"), "{err}");
+        assert!(!plain_err.contains("hard link"), "{plain_err}");
         assert_eq!(std::fs::read_dir(&locked).unwrap().count(), 0);
     }
 
