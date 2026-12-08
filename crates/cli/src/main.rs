@@ -441,7 +441,7 @@ fn open_keys(
     let pass = passphrase.as_ref().map(|p| p.as_slice());
     let with_keyring_hint = |e: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
         // A recusa de criar o `device.key` (relay) não é de senha: a dica do keyring não ajuda.
-        if from_keyring && !e.is::<keys::DeviceCreationRefused>() {
+        if from_keyring {
             // O caso comum é a entrada velha (depois de `kin passwd`) ou alterada por outro programa.
             format!(
                 "{e} (a senha gravada no keyring pode estar velha ou ter sido alterada: rode `kin keyring save`)"
