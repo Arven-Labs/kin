@@ -575,9 +575,6 @@ fn load_or_create_device_with(
     };
     match created {
         Ok(()) => Ok(device),
-        Err(kin_identity::Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            load_device_waiting_for_a_writer(path, passphrase)
-        }
         Err(kin_identity::Error::Io(e)) => match sealed_creation_failure(path, &e, passphrase) {
             Some(message) => Err(message.into()),
             None => Err(e.into()),
