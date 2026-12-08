@@ -673,7 +673,7 @@ fn master_key_is_incomplete(e: &kin_identity::Error) -> bool {
 /// causas possíveis (symlink pendurado, arquivo apagado durante a partida); o resto segue como veio.
 fn waited_load_failure(path: &Path, e: kin_identity::Error) -> Box<dyn std::error::Error> {
     match e {
-        kin_identity::Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound => format!(
+        kin_identity::Error::Io(e) => format!(
             "não foi possível abrir {}: {e}. O arquivo foi apagado durante a partida, ou o caminho é \
              um symlink pendurado",
             path.display()
