@@ -674,8 +674,8 @@ fn master_key_is_incomplete(e: &kin_identity::Error) -> bool {
 fn waited_load_failure(path: &Path, e: kin_identity::Error) -> Box<dyn std::error::Error> {
     match e {
         kin_identity::Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound => format!(
-            "não foi possível abrir {}: {e}. O caminho está ocupado mas não abre (symlink pendurado?) \
-             ou o arquivo foi apagado durante a partida",
+            "não foi possível abrir {}: {e}. O arquivo foi apagado durante a partida, ou o caminho é \
+             um symlink pendurado",
             path.display()
         )
         .into(),
@@ -2654,28 +2654,57 @@ mod tests {
     }
 
     #[test]
-    fn a_dangling_symlink_as_identity_key_fails_with_the_path_and_creates_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("identity.key");
-        let target = dir.path().join("volume-desmontado").join("identity.key");
-        std::os::unix::fs::symlink(&target, &path).unwrap();
-        for passphrase in [Some(PASS), None] {
-            let err = match load_or_create_master_with(&path, passphrase, KdfParams::MIN, || {}) {
-                Err(e) => e.to_string(),
-                Ok(_) => panic!("um caminho ocupado por symlink pendurado não gera mestra nova"),
-            };
-            assert!(err.contains("não foi possível abrir"), "{err}");
-            assert!(err.contains("identity.key"), "{err}");
-            assert!(err.contains("symlink pendurado"), "{err}");
+    fn a_dangling_symlink_as_a_key_file_fails_with_the_path_and_creates_nothing() {
+        // O pai do alvo existe: código que seguisse o link criaria o alvo, e o teste cairia.
+        for name in ["identity.key", "device.key"] {
+            for passphrase in [Some(PASS), None] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join(name);
+                let mounted = dir.path().join("volume-desmontado");
+                std::fs::create_dir(&mounted).unwrap();
+                let target = mounted.join(name);
+                std::os::unix::fs::symlink(&target, &path).unwrap();
+                let err = if name == "identity.key" {
+                    load_or_create_master_with(&path, passphrase, KdfParams::MIN, || {}).err()
+                } else {
+                    load_or_create_device_with(&path, passphrase, KdfParams::MIN, || {}).err()
+                };
+                let err = err
+                    .expect("symlink pendurado não gera chave nova")
+                    .to_string();
+                assert!(err.contains("não foi possível abrir"), "{name}: {err}");
+                assert!(err.contains(name), "{name}: {err}");
+                assert!(err.contains("symlink pendurado"), "{name}: {err}");
+                assert!(
+                    std::fs::symlink_metadata(&path)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    "{name}: o symlink continua no lugar"
+                );
+                assert!(!target.exists(), "{name}: nada criado no alvo");
+                assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "{name}");
+            }
         }
-        assert!(
-            std::fs::symlink_metadata(&path)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert!(!target.exists());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn an_io_error_that_is_not_not_found_keeps_its_own_text() {
+        for name in ["identity.key", "device.key"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            let err = if name == "identity.key" {
+                load_or_create_master_with(&path, None, KdfParams::MIN, || {}).err()
+            } else {
+                load_or_create_device_with(&path, None, KdfParams::MIN, || {}).err()
+            };
+            let err = err
+                .expect("diretório no lugar da chave não abre")
+                .to_string();
+            assert!(!err.contains("symlink pendurado"), "{name}: {err}");
+            assert!(!err.contains("não foi possível abrir"), "{name}: {err}");
+        }
     }
 
     #[test]
