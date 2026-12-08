@@ -826,6 +826,11 @@ pub struct Chat {
     /// conferir QUEM recebeu e O QUE, e não só quantos envios saíram.
     #[cfg(test)]
     transmitted: Vec<(PeerId, Vec<u8>)>,
+    /// Só nos testes (P41 v): quantos `send_revocation` ainda cifram; com `Some(0)` o seguinte falha como uma
+    /// cifra recusada (`Dropped`). `None` = sempre cifra. Serve para falhar no MEIO de um lote, o que a
+    /// proposta pendente do openmls não faz (ela falha sempre, desde o 1º item).
+    #[cfg(test)]
+    revocation_encrypt_budget: Option<usize>,
     /// Irmãos cujo re-anúncio caiu dentro do intervalo mínimo; saem no próximo evento depois do prazo.
     sibling_pending: std::collections::HashSet<PeerId>,
     /// Intervalo mínimo entre re-anúncios ao mesmo irmão (campo, para o teste não esperar 5 s).
@@ -1087,6 +1092,8 @@ impl Chat {
             freshness_checked: Default::default(),
             #[cfg(test)]
             transmitted: Vec::new(),
+            #[cfg(test)]
+            revocation_encrypt_budget: None,
             sibling_pending: Default::default(),
             sibling_announce_gap: SIBLING_ANNOUNCE_MIN,
             retry: HashMap::new(),
@@ -4064,6 +4071,16 @@ impl Chat {
     /// `announce_revocations` usa isso (P41 l, auditoria I-1): só gasta o intervalo se saiu ao menos um item e
     /// só avança o cursor pelos enviados. Os outros chamadores ignoram o retorno (`let _ =`).
     fn send_revocation(&mut self, peer: PeerId, revocation: &DeviceRevocation) -> bool {
+        #[cfg(test)]
+        match self.revocation_encrypt_budget {
+            Some(0) => {
+                let cause = CryptoError::Mls("cifra recusada (teste)".into());
+                self.drop_message(peer, cause.into());
+                return false;
+            }
+            Some(left) => self.revocation_encrypt_budget = Some(left - 1),
+            None => {}
+        }
         let payload = Payload::Revocation(Box::new(revocation.clone())).encode();
         let Some(conversation) = self.conversations.get_mut(&peer) else {
             // `revocation_targets` só devolve peers com conversa: se isto rodar, o filtro mudou.
@@ -13949,6 +13966,107 @@ mod tests {
         let cursor = &bia.revocations_cursor[&peer];
         assert_eq!(cursor.next, REVOCATIONS_RESEND_MAX);
         assert_eq!(cursor.head, newest[0], "o lote foi o do topo");
+    }
+
+    /// Quantos `Dropped` de `peer` vieram da cifra recusada injetada por `revocation_encrypt_budget`.
+    fn injected_drops(events: &[ChatEvent], peer: PeerId) -> usize {
+        events
+            .iter()
+            .filter(|e| {
+                matches!(e, ChatEvent::Dropped { peer: p, reason }
+                    if *p == peer && reason.contains("cifra recusada (teste)"))
+            })
+            .count()
+    }
+
+    /// P41 (v), falha no MEIO do lote, numa volta que já tem `skip`: 9 tombstones, a 1ª volta manda 4 e a 2ª
+    /// cifra só 2 antes de falhar. Saem só os 2 itens seguintes ao cursor, o laço PARA (um `Dropped`, nenhum
+    /// item depois da falha), o cursor anda para `skip + sent` = 6 (não para 4 + 4, nem para 2), o intervalo
+    /// é gasto (saiu algo), e a volta seguinte recomeça no item que falhou e esgota a lista. Na 1ª volta
+    /// `skip` é 0 e `skip + sent` coincidiria com `sent`: por isso a falha é na 2ª.
+    #[tokio::test]
+    async fn a_failure_in_the_middle_of_a_resend_batch_moves_the_cursor_by_what_was_sent() {
+        let Fanout {
+            mut bia,
+            bia_key,
+            ana: (ana_peer, mut ana_raw),
+            ..
+        } = fanout();
+        bia.revocation_resend_gap = Duration::ZERO;
+        let newest = newest_first(&store_and_keep(&bia, &bia_key, 9));
+        let first = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
+        assert_eq!(first, newest[0..4].to_vec(), "1ª volta: os 4 mais novos");
+        events(&mut bia);
+
+        bia.revocation_encrypt_budget = Some(2);
+        let second = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
+
+        assert_eq!(
+            second,
+            newest[4..6].to_vec(),
+            "só os 2 antes da falha, a partir do cursor"
+        );
+        let after_failure = events(&mut bia);
+        assert_eq!(
+            injected_drops(&after_failure, ana_peer),
+            1,
+            "o laço para na 1ª falha: um Dropped, e nenhum item depois dela, {after_failure:?}"
+        );
+        let cursor = &bia.revocations_cursor[&ana_peer];
+        assert_eq!(cursor.next, 6, "skip 4 + 2 enviados");
+        assert_eq!(cursor.head, newest[0]);
+        assert!(
+            bia.revocations_sent.contains_key(&ana_peer),
+            "saiu algo: o intervalo foi gasto"
+        );
+
+        bia.revocation_encrypt_budget = None;
+        bia.revocations_sent.clear();
+        let third = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
+        assert_eq!(
+            third,
+            newest[6..9].to_vec(),
+            "recomeça no item que falhou e vai até o fim"
+        );
+        assert!(
+            bia.revocations_cursor.is_empty(),
+            "a lista esgotou: nenhum cursor guardado"
+        );
+    }
+
+    /// P41 (v), a lista cabe num lote e a falha vem no fim dele: 4 tombstones, 3 saem e o 4º falha. A lista
+    /// NÃO conta como esgotada (o lote não saiu inteiro): o cursor fica em 3, e a volta seguinte manda só o 4º.
+    #[tokio::test]
+    async fn a_partial_last_batch_does_not_exhaust_the_list() {
+        let Fanout {
+            mut bia,
+            bia_key,
+            ana: (ana_peer, mut ana_raw),
+            ..
+        } = fanout();
+        bia.revocation_resend_gap = Duration::ZERO;
+        let newest = newest_first(&store_and_keep(&bia, &bia_key, 4));
+        bia.revocation_encrypt_budget = Some(3);
+
+        let first = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
+
+        assert_eq!(first, newest[0..3].to_vec(), "saem 3 de 4");
+        let after_failure = events(&mut bia);
+        assert_eq!(
+            injected_drops(&after_failure, ana_peer),
+            1,
+            "{after_failure:?}"
+        );
+        assert_eq!(
+            bia.revocations_cursor[&ana_peer].next, 3,
+            "o 4º ainda falta: a lista não esgotou"
+        );
+
+        bia.revocation_encrypt_budget = None;
+        bia.revocations_sent.clear();
+        let second = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
+        assert_eq!(second, newest[3..4].to_vec(), "só o que faltou");
+        assert!(bia.revocations_cursor.is_empty(), "agora esgotou");
     }
 
     /// Os gatilhos: uma mensagem recebida dispara a avaliação do reenvio (o convidador só tem a primeira
