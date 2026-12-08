@@ -561,7 +561,7 @@ fn load_or_create_master_with(
     // truncava o arquivo de quem chegou antes. Quem perdeu a corrida descarta a mestra gerada e carrega a
     // do vencedor.
     let created: Result<(), kin_identity::Error> = match passphrase {
-        Some(pass) => identity.save_sealed_new(path, pass, params),
+        Some(pass) => identity.save_sealed(path, pass, params),
         None => crate::write_private(path, &identity.to_bytes()?).map_err(Into::into),
     };
     match created {
