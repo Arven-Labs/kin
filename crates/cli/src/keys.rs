@@ -3199,4 +3199,179 @@ mod tests {
             assert!(kin_identity::key_file_is_sealed(&path).unwrap(), "{path:?}");
         }
     }
+
+    // ---- P31 (f) e (g1): `--protect` confere a senha contra um arquivo irmão já selado ANTES de regravar ----
+
+    const OTHER_PASS: &[u8] = b"a outra senha";
+
+    /// Mestra selada com `PASS` e `device.key` em claro: o estado deixado por um `--protect` interrompido.
+    fn sealed_master_plain_device(dir: &Path) {
+        StandaloneIdentity::generate()
+            .save_sealed(&id_path(dir), PASS, KdfParams::MIN)
+            .unwrap();
+        std::fs::write(dev_path(dir), DeviceKey::generate().to_bytes().unwrap()).unwrap();
+    }
+
+    /// O espelho: `device.key` selado com `PASS` e mestra em claro.
+    fn plain_master_sealed_device(dir: &Path) {
+        StandaloneIdentity::generate().save(&id_path(dir)).unwrap();
+        std::fs::write(dev_path(dir), DeviceKey::generate().to_bytes().unwrap()).unwrap();
+        DeviceKey::protect(&dev_path(dir), PASS, KdfParams::MIN).unwrap();
+    }
+
+    fn assert_wrong_passphrase(err: &(dyn std::error::Error + 'static)) {
+        assert!(
+            matches!(
+                err.downcast_ref::<Error>(),
+                Some(Error::WrongPassphraseOrCorrupt)
+            ),
+            "recusou por outro motivo: {err}"
+        );
+    }
+
+    /// Os bytes do arquivo em claro não mudam: a conferência vem antes de qualquer escrita.
+    fn assert_still_plain_and_equal(path: &Path, before: &[u8]) {
+        assert!(
+            !kin_identity::key_file_is_sealed(path).unwrap(),
+            "{path:?} foi selado"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), before, "{path:?} mudou");
+    }
+
+    #[test]
+    fn protect_wrong_passphrase_keeps_the_plain_device_key_next_to_a_sealed_master() {
+        let dir = tempfile::tempdir().unwrap();
+        sealed_master_plain_device(dir.path());
+        let device_before = std::fs::read(dev_path(dir.path())).unwrap();
+        let identity_before = std::fs::read(id_path(dir.path())).unwrap();
+
+        let err = load(dir.path(), Some(OTHER_PASS), true, KdfParams::MIN)
+            .err()
+            .expect("aceitou a senha errada");
+
+        assert_wrong_passphrase(err.as_ref());
+        assert_still_plain_and_equal(&dev_path(dir.path()), &device_before);
+        assert_eq!(std::fs::read(id_path(dir.path())).unwrap(), identity_before);
+    }
+
+    #[test]
+    fn protect_wrong_passphrase_keeps_the_plain_master_next_to_a_sealed_device_key() {
+        let dir = tempfile::tempdir().unwrap();
+        plain_master_sealed_device(dir.path());
+        let identity_before = std::fs::read(id_path(dir.path())).unwrap();
+        let device_before = std::fs::read(dev_path(dir.path())).unwrap();
+
+        let err = load(dir.path(), Some(OTHER_PASS), true, KdfParams::MIN)
+            .err()
+            .expect("aceitou a senha errada");
+
+        assert_wrong_passphrase(err.as_ref());
+        assert_still_plain_and_equal(&id_path(dir.path()), &identity_before);
+        assert_eq!(std::fs::read(dev_path(dir.path())).unwrap(), device_before);
+    }
+
+    #[test]
+    fn protect_wrong_passphrase_keeps_the_plain_device_key_next_to_a_sealed_authority() {
+        let root = tempfile::tempdir().unwrap();
+        let (primary, _) = cold_init(root.path());
+        std::fs::write(
+            dev_path(&primary),
+            DeviceKey::generate().to_bytes().unwrap(),
+        )
+        .unwrap();
+        let device_before = std::fs::read(dev_path(&primary)).unwrap();
+        let authority_before = std::fs::read(primary.join(AUTHORITY_KEY_FILE)).unwrap();
+
+        let err = load(&primary, Some(OTHER_PASS), true, KdfParams::MIN)
+            .err()
+            .expect("aceitou a senha errada");
+
+        assert_wrong_passphrase(err.as_ref());
+        assert_still_plain_and_equal(&dev_path(&primary), &device_before);
+        assert_eq!(
+            std::fs::read(primary.join(AUTHORITY_KEY_FILE)).unwrap(),
+            authority_before
+        );
+    }
+
+    /// O relay não abre a mestra, então não tem como conferir a senha antes de selar o `device.key` em claro:
+    /// recusa em vez de arriscar o diretório com duas senhas, e diz o que fazer.
+    #[test]
+    fn the_relay_with_protect_refuses_a_plain_device_key_next_to_a_sealed_master() {
+        let dir = tempfile::tempdir().unwrap();
+        sealed_master_plain_device(dir.path());
+        let device_before = std::fs::read(dev_path(dir.path())).unwrap();
+        let identity_before = std::fs::read(id_path(dir.path())).unwrap();
+
+        let message = load_device_only(dir.path(), Some(OTHER_PASS), true, KdfParams::MIN)
+            .err()
+            .expect("o relay selou o device.key sem conferir a senha")
+            .to_string();
+
+        for needle in [
+            "identity.key",
+            "device.key",
+            "sem --serve-relay",
+            "--protect",
+        ] {
+            assert!(message.contains(needle), "falta {needle}: {message}");
+        }
+        assert_still_plain_and_equal(&dev_path(dir.path()), &device_before);
+        assert_eq!(std::fs::read(id_path(dir.path())).unwrap(), identity_before);
+    }
+
+    /// Mesmo com a senha certa: o relay não a confere, então a recusa não depende dela.
+    #[test]
+    fn the_relay_with_protect_refuses_a_plain_device_key_next_to_a_sealed_authority() {
+        let root = tempfile::tempdir().unwrap();
+        let (primary, _) = cold_init(root.path());
+        std::fs::write(
+            dev_path(&primary),
+            DeviceKey::generate().to_bytes().unwrap(),
+        )
+        .unwrap();
+        let device_before = std::fs::read(dev_path(&primary)).unwrap();
+
+        let message = load_device_only(&primary, Some(PASS), true, KdfParams::MIN)
+            .err()
+            .expect("o relay selou o device.key sem conferir a senha")
+            .to_string();
+
+        for needle in [
+            "authority.key",
+            "device.key",
+            "sem --serve-relay",
+            "--protect",
+        ] {
+            assert!(message.contains(needle), "falta {needle}: {message}");
+        }
+        assert_still_plain_and_equal(&dev_path(&primary), &device_before);
+    }
+
+    /// O `device.key` selado é o verificador do relay: senha errada recusa antes de selar a mestra em claro.
+    #[test]
+    fn the_relay_with_protect_and_the_wrong_passphrase_does_not_seal_the_plain_master() {
+        let dir = tempfile::tempdir().unwrap();
+        plain_master_sealed_device(dir.path());
+        let identity_before = std::fs::read(id_path(dir.path())).unwrap();
+
+        let err = load_device_only(dir.path(), Some(OTHER_PASS), true, KdfParams::MIN)
+            .err()
+            .expect("aceitou a senha errada");
+
+        assert_wrong_passphrase(err.as_ref());
+        assert_still_plain_and_equal(&id_path(dir.path()), &identity_before);
+    }
+
+    /// Caracterização (verde de primeira): com a senha certa o relay segue selando a mestra em claro.
+    #[test]
+    fn the_relay_with_protect_and_the_right_passphrase_seals_the_plain_master() {
+        let dir = tempfile::tempdir().unwrap();
+        plain_master_sealed_device(dir.path());
+
+        load_device_only(dir.path(), Some(PASS), true, KdfParams::MIN).unwrap();
+
+        assert!(kin_identity::key_file_is_sealed(&id_path(dir.path())).unwrap());
+        assert!(kin_identity::key_file_is_sealed(&dev_path(dir.path())).unwrap());
+    }
 }
