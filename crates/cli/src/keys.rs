@@ -553,15 +553,39 @@ fn load_or_create_master_with(
     between: impl FnOnce(),
 ) -> Result<StandaloneIdentity, Box<dyn std::error::Error>> {
     if path.exists() {
-        return Ok(StandaloneIdentity::load_with(path, passphrase)?);
+        return load_master_waiting_for_a_writer(path, passphrase);
     }
     between();
     let identity = StandaloneIdentity::generate();
-    match passphrase {
-        Some(pass) => identity.save_sealed(path, pass, params)?,
-        None => identity.save(path)?,
+    // Criação exclusiva (P31 (h1)): com senha por `hard_link`, sem senha por `create_new`; o `save` antigo
+    // truncava o arquivo de quem chegou antes. Quem perdeu a corrida descarta a mestra gerada e carrega a
+    // do vencedor.
+    let created: Result<(), kin_identity::Error> = match passphrase {
+        Some(pass) => identity.save_sealed_new(path, pass, params),
+        None => crate::write_private(path, &identity.to_bytes()?).map_err(Into::into),
+    };
+    match created {
+        Ok(()) => Ok(identity),
+        Err(kin_identity::Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            load_master_waiting_for_a_writer(path, passphrase)
+        }
+        Err(e) => Err(creation_failure(path, e, passphrase)),
     }
-    Ok(identity)
+}
+
+/// Erro de criar um arquivo de chave que não é "já existe": o texto próprio do hard link quando se aplica.
+fn creation_failure(
+    path: &Path,
+    e: kin_identity::Error,
+    passphrase: Option<&[u8]>,
+) -> Box<dyn std::error::Error> {
+    match e {
+        kin_identity::Error::Io(e) => match sealed_creation_failure(path, &e, passphrase) {
+            Some(message) => message.into(),
+            None => e.into(),
+        },
+        e => e.into(),
+    }
 }
 
 /// Abre o `device.key` ou, se não existe, gera e grava um (cifrado com a senha, ou em claro sem ela).
@@ -597,15 +621,11 @@ fn load_or_create_device_with(
         Err(kin_identity::Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             load_device_waiting_for_a_writer(path, passphrase)
         }
-        Err(kin_identity::Error::Io(e)) => match sealed_creation_failure(path, &e, passphrase) {
-            Some(message) => Err(message.into()),
-            None => Err(e.into()),
-        },
-        Err(e) => Err(e.into()),
+        Err(e) => Err(creation_failure(path, e, passphrase)),
     }
 }
 
-/// Texto para a falha de criar o `device.key` **com senha**, que usa `hard_link` (para nunca sobrescrever
+/// Texto para a falha de criar um arquivo de chave (`device.key`, `identity.key`) **com senha**, que usa `hard_link` (para nunca sobrescrever
 /// o de outro processo). Só diz o que o código sabe: a causa é `PermissionDenied` ou `Unsupported`, e o
 /// `hard_link` é uma das operações que podem tê-la produzido (a outra é abrir o temporário). Sem senha, ou
 /// com outra causa, não há texto próprio (`None`).
@@ -626,10 +646,12 @@ fn sealed_creation_failure(
         }
         _ => return None,
     };
+    let name = path.file_name().unwrap_or(path.as_os_str());
     Some(format!(
-        "não foi possível criar {}: {e}. Com senha, o device.key é criado por hard link, para nunca \
+        "não foi possível criar {}: {e}. Com senha, o {} é criado por hard link, para nunca \
          sobrescrever o de outro processo: {advice}",
-        path.display()
+        path.display(),
+        name.to_string_lossy()
     ))
 }
 
@@ -653,17 +675,32 @@ fn load_device_waiting_for_a_writer(
     )?)
 }
 
-/// Chama `load` até `attempts` vezes, com `pause` entre elas, **só** enquanto o erro é `InvalidDeviceKey`.
+/// Como [`load_device_waiting_for_a_writer`], para o `identity.key`: o arquivo vazio ou truncado do ramo sem
+/// senha vira `Decoding` em `StandaloneIdentity::from_bytes`, e só esse erro é repetido.
+fn load_master_waiting_for_a_writer(
+    path: &Path,
+    passphrase: Option<&[u8]>,
+) -> Result<StandaloneIdentity, Box<dyn std::error::Error>> {
+    Ok(retry_while_incomplete(
+        || StandaloneIdentity::load_with(path, passphrase),
+        |e| matches!(e, kin_identity::Error::Decoding(_)),
+        DEVICE_LOAD_ATTEMPTS,
+        DEVICE_LOAD_PAUSE,
+    )?)
+}
+
+/// Chama `load` até `attempts` vezes, com `pause` entre elas, **só** enquanto `is_incomplete` diz que o erro
+/// é de um arquivo ainda sendo gravado.
 fn retry_while_incomplete<T>(
     mut load: impl FnMut() -> Result<T, kin_identity::Error>,
-    _is_incomplete: impl Fn(&kin_identity::Error) -> bool,
+    is_incomplete: impl Fn(&kin_identity::Error) -> bool,
     attempts: u32,
     pause: std::time::Duration,
 ) -> Result<T, kin_identity::Error> {
     let mut attempt = 1;
     loop {
         match load() {
-            Err(kin_identity::Error::InvalidDeviceKey) if attempt < attempts => {
+            Err(e) if is_incomplete(&e) && attempt < attempts => {
                 attempt += 1;
                 std::thread::sleep(pause);
             }
