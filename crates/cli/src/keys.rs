@@ -335,16 +335,7 @@ pub fn load(
             DeviceKey::protect(&device_path, pass, params)?;
         }
     }
-    let identity = if identity_path.exists() {
-        StandaloneIdentity::load_with(&identity_path, passphrase)?
-    } else {
-        let identity = StandaloneIdentity::generate();
-        match passphrase {
-            Some(pass) => identity.save_sealed(&identity_path, pass, params)?,
-            None => identity.save(&identity_path)?,
-        }
-        identity
-    };
+    let identity = load_or_create_master(&identity_path, passphrase, params)?;
     let device = load_or_create_device(&device_path, passphrase, params)?;
     Ok((LocalIdentity::Master(Box::new(identity)), device))
 }
@@ -545,6 +536,58 @@ pub fn load_primary_identity(
     Ok(AuthorityIdentity::new(key, certificate)?)
 }
 
+/// Abre o `identity.key` ou, se não existe, gera e grava um (cifrado com a senha, ou em claro sem ela).
+fn load_or_create_master(
+    path: &Path,
+    passphrase: Option<&[u8]>,
+    params: KdfParams,
+) -> Result<StandaloneIdentity, Box<dyn std::error::Error>> {
+    load_or_create_master_with(path, passphrase, params, || {})
+}
+
+/// `between` roda entre a checagem de existência e a gravação (costura de teste, como no `device.key`).
+fn load_or_create_master_with(
+    path: &Path,
+    passphrase: Option<&[u8]>,
+    params: KdfParams,
+    between: impl FnOnce(),
+) -> Result<StandaloneIdentity, Box<dyn std::error::Error>> {
+    if path.exists() {
+        return load_master_waiting_for_a_writer(path, passphrase);
+    }
+    between();
+    let identity = StandaloneIdentity::generate();
+    // Criação exclusiva (P31 (h1)): com senha por `hard_link`, sem senha por `create_new`; o `save` antigo
+    // truncava o arquivo de quem chegou antes. Quem perdeu a corrida descarta a mestra gerada e carrega a
+    // do vencedor.
+    let created: Result<(), kin_identity::Error> = match passphrase {
+        Some(pass) => identity.save_sealed_new(path, pass, params),
+        None => crate::write_private(path, &identity.to_bytes()?).map_err(Into::into),
+    };
+    match created {
+        Ok(()) => Ok(identity),
+        Err(kin_identity::Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            load_master_waiting_for_a_writer(path, passphrase)
+        }
+        Err(e) => Err(creation_failure(path, e, passphrase)),
+    }
+}
+
+/// Erro de criar um arquivo de chave que não é "já existe": o texto próprio do hard link quando se aplica.
+fn creation_failure(
+    path: &Path,
+    e: kin_identity::Error,
+    passphrase: Option<&[u8]>,
+) -> Box<dyn std::error::Error> {
+    match e {
+        kin_identity::Error::Io(e) => match sealed_creation_failure(path, &e, passphrase) {
+            Some(message) => message.into(),
+            None => e.into(),
+        },
+        e => e.into(),
+    }
+}
+
 /// Abre o `device.key` ou, se não existe, gera e grava um (cifrado com a senha, ou em claro sem ela).
 pub(crate) fn load_or_create_device(
     path: &Path,
@@ -578,15 +621,11 @@ fn load_or_create_device_with(
         Err(kin_identity::Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             load_device_waiting_for_a_writer(path, passphrase)
         }
-        Err(kin_identity::Error::Io(e)) => match sealed_creation_failure(path, &e, passphrase) {
-            Some(message) => Err(message.into()),
-            None => Err(e.into()),
-        },
-        Err(e) => Err(e.into()),
+        Err(e) => Err(creation_failure(path, e, passphrase)),
     }
 }
 
-/// Texto para a falha de criar o `device.key` **com senha**, que usa `hard_link` (para nunca sobrescrever
+/// Texto para a falha de criar um arquivo de chave (`device.key`, `identity.key`) **com senha**, que usa `hard_link` (para nunca sobrescrever
 /// o de outro processo). Só diz o que o código sabe: a causa é `PermissionDenied` ou `Unsupported`, e o
 /// `hard_link` é uma das operações que podem tê-la produzido (a outra é abrir o temporário). Sem senha, ou
 /// com outra causa, não há texto próprio (`None`).
@@ -607,42 +646,88 @@ fn sealed_creation_failure(
         }
         _ => return None,
     };
+    let name = path.file_name().unwrap_or(path.as_os_str());
     Some(format!(
-        "não foi possível criar {}: {e}. Com senha, o device.key é criado por hard link, para nunca \
+        "não foi possível criar {}: {e}. Com senha, o {} é criado por hard link, para nunca \
          sobrescrever o de outro processo: {advice}",
-        path.display()
+        path.display(),
+        name.to_string_lossy()
     ))
 }
 
-/// Tentativas e pausa de [`load_device_waiting_for_a_writer`]: no máximo ~200 ms.
-const DEVICE_LOAD_ATTEMPTS: u32 = 20;
-const DEVICE_LOAD_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+/// Tentativas e pausa das esperas por um escritor (`device.key` e `identity.key`): no máximo ~200 ms.
+const KEY_LOAD_ATTEMPTS: u32 = 20;
+const KEY_LOAD_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// O arquivo vazio ou truncado do `device.key` dá `InvalidDeviceKey` (`DeviceKey::from_bytes`).
+fn device_key_is_incomplete(e: &kin_identity::Error) -> bool {
+    matches!(e, kin_identity::Error::InvalidDeviceKey)
+}
+
+/// O arquivo vazio ou truncado do `identity.key` dá `Decoding` (`StandaloneIdentity::from_bytes`).
+fn master_key_is_incomplete(e: &kin_identity::Error) -> bool {
+    matches!(e, kin_identity::Error::Decoding(_))
+}
+
+/// Erro de abrir uma chave que existia (ou parecia existir) na checagem: `NotFound` ganha o caminho e as
+/// causas possíveis (symlink pendurado, arquivo apagado durante a partida); o resto segue como veio.
+fn waited_load_failure(path: &Path, e: kin_identity::Error) -> Box<dyn std::error::Error> {
+    match e {
+        kin_identity::Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound => format!(
+            "não foi possível abrir {}: {e}. O arquivo foi apagado durante a partida, ou o caminho é \
+             um symlink pendurado",
+            path.display()
+        )
+        .into(),
+        e => e.into(),
+    }
+}
 
 /// Carrega o `device.key`, esperando um pouco se ele ainda está incompleto. O ramo sem senha publica o
 /// arquivo vazio (`create_new`) e grava depois (`write_private`): quem chega nesse intervalo lê um arquivo
 /// vazio ou truncado (`InvalidDeviceKey`). Só esse erro é repetido; qualquer outro (senha errada, arquivo
-/// em claro onde se esperava cifrado) sai na hora. Um arquivo realmente corrompido falha depois da espera.
+/// em claro onde se esperava cifrado) sai na hora. Um arquivo realmente corrompido falha depois da espera
+/// (~200 ms).
 fn load_device_waiting_for_a_writer(
     path: &Path,
     passphrase: Option<&[u8]>,
 ) -> Result<DeviceKey, Box<dyn std::error::Error>> {
-    Ok(retry_while_incomplete(
+    retry_while_incomplete(
         || DeviceKey::load_with(path, passphrase),
-        DEVICE_LOAD_ATTEMPTS,
-        DEVICE_LOAD_PAUSE,
-    )?)
+        device_key_is_incomplete,
+        KEY_LOAD_ATTEMPTS,
+        KEY_LOAD_PAUSE,
+    )
+    .map_err(|e| waited_load_failure(path, e))
 }
 
-/// Chama `load` até `attempts` vezes, com `pause` entre elas, **só** enquanto o erro é `InvalidDeviceKey`.
-fn retry_while_incomplete(
-    mut load: impl FnMut() -> Result<DeviceKey, kin_identity::Error>,
+/// Como [`load_device_waiting_for_a_writer`], para o `identity.key`: só `Decoding` é repetido. Um arquivo
+/// realmente corrompido, ou um `Decoding` de dentro do selado, também espera ~200 ms antes de falhar.
+fn load_master_waiting_for_a_writer(
+    path: &Path,
+    passphrase: Option<&[u8]>,
+) -> Result<StandaloneIdentity, Box<dyn std::error::Error>> {
+    retry_while_incomplete(
+        || StandaloneIdentity::load_with(path, passphrase),
+        master_key_is_incomplete,
+        KEY_LOAD_ATTEMPTS,
+        KEY_LOAD_PAUSE,
+    )
+    .map_err(|e| waited_load_failure(path, e))
+}
+
+/// Chama `load` até `attempts` vezes, com `pause` entre elas, **só** enquanto `is_incomplete` diz que o erro
+/// é de um arquivo ainda sendo gravado.
+fn retry_while_incomplete<T>(
+    mut load: impl FnMut() -> Result<T, kin_identity::Error>,
+    is_incomplete: impl Fn(&kin_identity::Error) -> bool,
     attempts: u32,
     pause: std::time::Duration,
-) -> Result<DeviceKey, kin_identity::Error> {
+) -> Result<T, kin_identity::Error> {
     let mut attempt = 1;
     loop {
         match load() {
-            Err(kin_identity::Error::InvalidDeviceKey) if attempt < attempts => {
+            Err(e) if is_incomplete(&e) && attempt < attempts => {
                 attempt += 1;
                 std::thread::sleep(pause);
             }
@@ -2366,8 +2451,9 @@ mod tests {
             let result = retry_while_incomplete(
                 || {
                     n += 1;
-                    Err(make())
+                    Err::<DeviceKey, E>(make())
                 },
+                device_key_is_incomplete,
                 attempts,
                 pause,
             );
@@ -2394,6 +2480,7 @@ mod tests {
                     Ok(key.take().unwrap())
                 }
             },
+            device_key_is_incomplete,
             20,
             std::time::Duration::ZERO,
         )
@@ -2413,6 +2500,266 @@ mod tests {
         })
         .unwrap();
         assert_eq!(got.peer_id(), first.peer_id());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    // ---- primeiro uso do identity.key (modo mestra) com outro processo chegando antes (P31 (h1)) ----
+
+    /// Roda `load_or_create_master_with` e, entre a checagem e a gravação, deixa `winner` gravar o arquivo.
+    fn master_losing_the_race(
+        path: &Path,
+        passphrase: Option<&[u8]>,
+        winner: impl FnOnce(&Path),
+    ) -> Result<StandaloneIdentity, Box<dyn std::error::Error>> {
+        load_or_create_master_with(path, passphrase, KdfParams::MIN, || winner(path))
+    }
+
+    #[test]
+    fn a_sealed_master_key_created_meanwhile_is_loaded_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.key");
+        let first = StandaloneIdentity::generate();
+        let got = master_losing_the_race(&path, Some(PASS), |p| {
+            first.save_sealed(p, PASS, KdfParams::MIN).unwrap();
+        });
+        let on_disk = std::fs::read(&path).unwrap();
+        let got = got.expect("quem perde a corrida carrega o arquivo do vencedor");
+        assert_eq!(got.id(), first.id());
+        assert_eq!(
+            StandaloneIdentity::load_with(&path, Some(PASS))
+                .unwrap()
+                .id(),
+            first.id()
+        );
+        assert!(is_sealed(&on_disk));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_plain_master_key_created_meanwhile_is_loaded_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.key");
+        let first = StandaloneIdentity::generate();
+        let got = master_losing_the_race(&path, None, |p| {
+            crate::write_private(p, &first.to_bytes().unwrap()).unwrap();
+        });
+        let got = got.expect("quem perde a corrida carrega o arquivo do vencedor");
+        assert_eq!(got.id(), first.id());
+        assert_eq!(
+            StandaloneIdentity::load_with(&path, None).unwrap().id(),
+            first.id()
+        );
+    }
+
+    #[test]
+    fn a_master_key_created_meanwhile_with_another_passphrase_fails_and_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.key");
+        let first = StandaloneIdentity::generate();
+        let got = master_losing_the_race(&path, Some(PASS), |p| {
+            first
+                .save_sealed(p, b"outra senha", KdfParams::MIN)
+                .unwrap();
+        });
+        match got {
+            Err(e) => assert!(
+                matches!(
+                    e.downcast_ref::<Error>(),
+                    Some(Error::WrongPassphraseOrCorrupt)
+                ),
+                "{e}"
+            ),
+            Ok(_) => panic!("senha diferente não abre o arquivo do vencedor"),
+        }
+        assert_eq!(
+            StandaloneIdentity::load_with(&path, Some(b"outra senha"))
+                .unwrap()
+                .id(),
+            first.id()
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_plain_master_key_still_being_written_is_waited_for_when_it_already_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.key");
+        let first = StandaloneIdentity::generate();
+        let writer = publish_empty_then_fill(&path, first.to_bytes().unwrap());
+        let got = load_or_create_master_with(&path, None, KdfParams::MIN, || {
+            panic!("o arquivo existia: não há corrida")
+        })
+        .expect("espera o vencedor terminar de gravar");
+        writer.join().unwrap();
+        assert_eq!(got.id(), first.id());
+    }
+
+    #[test]
+    fn a_plain_master_key_still_being_written_is_waited_for_after_losing_the_race() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.key");
+        let first = StandaloneIdentity::generate();
+        let mut writer = None;
+        let got = master_losing_the_race(&path, None, |p| {
+            writer = Some(publish_empty_then_fill(p, first.to_bytes().unwrap()));
+        })
+        .expect("espera o vencedor terminar de gravar");
+        writer.unwrap().join().unwrap();
+        assert_eq!(got.id(), first.id());
+    }
+
+    #[test]
+    fn a_locked_directory_on_sealed_master_creation_explains_the_cause_and_creates_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::File::create(locked.join("probe")).is_ok() {
+            eprintln!("PULADO: root ignora o modo do diretório, o cenário não existe aqui");
+            return;
+        }
+        let path = locked.join("identity.key");
+        let err = match load_or_create_master_with(&path, Some(PASS), KdfParams::MIN, || {}) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("sem permissão de escrita não cria"),
+        };
+        let plain_err = match load_or_create_master_with(&path, None, KdfParams::MIN, || {}) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("sem permissão de escrita não cria"),
+        };
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(err.contains("hard link"), "{err}");
+        assert!(err.contains("identity.key é criado"), "{err}");
+        assert!(!err.contains("device.key"), "{err}");
+        assert!(!plain_err.contains("hard link"), "{plain_err}");
+        assert_eq!(std::fs::read_dir(&locked).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_creation_failure_text_names_the_file_it_was_given() {
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let text = sealed_creation_failure(Path::new("/dados/identity.key"), &denied, Some(PASS))
+            .expect("negado");
+        assert!(
+            text.contains("identity.key é criado por hard link"),
+            "{text}"
+        );
+        assert!(!text.contains("device.key"), "{text}");
+
+        let text = sealed_creation_failure(Path::new("/dados/device.key"), &denied, Some(PASS))
+            .expect("negado");
+        assert!(text.contains("device.key é criado por hard link"), "{text}");
+        assert!(!text.contains("identity.key"), "{text}");
+    }
+
+    #[test]
+    fn a_dangling_symlink_as_a_key_file_fails_with_the_path_and_creates_nothing() {
+        // O pai do alvo existe: código que seguisse o link criaria o alvo, e o teste cairia.
+        for name in ["identity.key", "device.key"] {
+            for passphrase in [Some(PASS), None] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join(name);
+                let mounted = dir.path().join("volume-desmontado");
+                std::fs::create_dir(&mounted).unwrap();
+                let target = mounted.join(name);
+                std::os::unix::fs::symlink(&target, &path).unwrap();
+                let err = if name == "identity.key" {
+                    load_or_create_master_with(&path, passphrase, KdfParams::MIN, || {}).err()
+                } else {
+                    load_or_create_device_with(&path, passphrase, KdfParams::MIN, || {}).err()
+                };
+                let err = err
+                    .expect("symlink pendurado não gera chave nova")
+                    .to_string();
+                assert!(err.contains("não foi possível abrir"), "{name}: {err}");
+                assert!(err.contains(name), "{name}: {err}");
+                assert!(err.contains("symlink pendurado"), "{name}: {err}");
+                assert!(
+                    std::fs::symlink_metadata(&path)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    "{name}: o symlink continua no lugar"
+                );
+                assert!(!target.exists(), "{name}: nada criado no alvo");
+                assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_io_error_that_is_not_not_found_keeps_its_own_text() {
+        for name in ["identity.key", "device.key"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            let err = if name == "identity.key" {
+                load_or_create_master_with(&path, None, KdfParams::MIN, || {}).err()
+            } else {
+                load_or_create_device_with(&path, None, KdfParams::MIN, || {}).err()
+            };
+            let err = err
+                .expect("diretório no lugar da chave não abre")
+                .to_string();
+            assert!(!err.contains("symlink pendurado"), "{name}: {err}");
+            assert!(!err.contains("não foi possível abrir"), "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn only_an_incomplete_master_key_is_retried() {
+        use kin_identity::Error as E;
+        let decoding = || match StandaloneIdentity::from_bytes(&[]) {
+            Err(e) => e,
+            Ok(_) => unreachable!("arquivo vazio não é uma mestra"),
+        };
+        assert!(matches!(decoding(), E::Decoding(_)), "premissa do cenário");
+        let calls = |make: &dyn Fn() -> E| {
+            let mut n = 0;
+            let result = retry_while_incomplete(
+                || {
+                    n += 1;
+                    Err::<(), E>(make())
+                },
+                master_key_is_incomplete,
+                20,
+                std::time::Duration::ZERO,
+            );
+            (n, result.is_err())
+        };
+        assert_eq!(calls(&decoding), (20, true));
+        assert_eq!(calls(&|| E::InvalidDeviceKey), (1, true));
+        assert_eq!(calls(&|| E::WrongPassphraseOrCorrupt), (1, true));
+        assert_eq!(calls(&|| E::PassphraseRequired), (1, true));
+        assert_eq!(calls(&|| E::PlainFileWhereSealedExpected), (1, true));
+    }
+
+    #[test]
+    fn a_device_key_error_is_not_incomplete_for_the_master_and_the_other_way_round() {
+        use kin_identity::Error as E;
+        let decoding = match StandaloneIdentity::from_bytes(&[]) {
+            Err(e) => e,
+            Ok(_) => unreachable!("arquivo vazio não é uma mestra"),
+        };
+        assert!(master_key_is_incomplete(&decoding));
+        assert!(!device_key_is_incomplete(&decoding));
+        assert!(device_key_is_incomplete(&E::InvalidDeviceKey));
+        assert!(!master_key_is_incomplete(&E::InvalidDeviceKey));
+    }
+
+    #[test]
+    fn an_existing_master_key_is_loaded_without_creating_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.key");
+        let first = StandaloneIdentity::generate();
+        first.save_sealed(&path, PASS, KdfParams::MIN).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let got = load_or_create_master_with(&path, Some(PASS), KdfParams::MIN, || {
+            panic!("o arquivo existia: não há corrida")
+        })
+        .unwrap();
+        assert_eq!(got.id(), first.id());
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }
