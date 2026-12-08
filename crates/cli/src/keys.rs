@@ -727,7 +727,7 @@ fn retry_while_incomplete<T>(
     let mut attempt = 1;
     loop {
         match load() {
-            Err(e) if is_incomplete(&e) && attempt < attempts => {
+            Err(e) if is_incomplete(&e) && attempt <= attempts => {
                 attempt += 1;
                 std::thread::sleep(pause);
             }
