@@ -383,16 +383,23 @@ fn parse_from(
 /// ADR 0012). Por padrão ficam **cifradas** com uma senha (prompt, `--passphrase-file` ou
 /// `KIN_PASSPHRASE_FILE`); `--no-passphrase` grava em claro; `--protect` cifra no lugar um diretório
 /// antigo em claro. Com senha, também cria e abre o `db.key` dos bancos; `--protect` cifra os bancos
-/// em claro (P13 fatia 3, ADR 0045). Com `--serve-relay` isso não acontece: o relay não abre banco, e o
-/// terceiro valor devolvido é sempre `None`.
+/// em claro (P13 fatia 3, ADR 0045). Com `--serve-relay` isso não acontece: o relay não abre banco nem a
+/// identidade (P31 (g): só o `device.key`), e o primeiro e o terceiro valores devolvidos são `None`.
 ///
 /// `params` é o custo do Argon2 de tudo o que for criado ou re-selado aqui (`DEFAULT` em produção; os
 /// testes passam `MIN`).
+#[allow(clippy::type_complexity)]
 fn open_keys(
     args: &Args,
     params: kin_identity::KdfParams,
-) -> Result<(keys::LocalIdentity, DeviceKey, Option<kin_identity::DbKey>), Box<dyn std::error::Error>>
-{
+) -> Result<
+    (
+        Option<keys::LocalIdentity>,
+        DeviceKey,
+        Option<kin_identity::DbKey>,
+    ),
+    Box<dyn std::error::Error>,
+> {
     let dir = &args.data_dir;
     std::fs::create_dir_all(dir)?;
     let state = keys::files_state(dir)?;
@@ -431,14 +438,10 @@ fn open_keys(
     if passphrase.is_some() {
         eprintln!("{}", kdf_notice(protect));
     }
-    let loaded = keys::load(
-        dir,
-        passphrase.as_ref().map(|p| p.as_slice()),
-        protect,
-        params,
-    )
-    .map_err(|e| -> Box<dyn std::error::Error> {
-        if from_keyring {
+    let pass = passphrase.as_ref().map(|p| p.as_slice());
+    let with_keyring_hint = |e: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
+        // A recusa de criar o `device.key` (relay) não é de senha: a dica do keyring não ajuda.
+        if from_keyring && !e.is::<keys::DeviceCreationRefused>() {
             // O caso comum é a entrada velha (depois de `kin passwd`) ou alterada por outro programa.
             format!(
                 "{e} (a senha gravada no keyring pode estar velha ou ter sido alterada: rode `kin keyring save`)"
@@ -447,19 +450,17 @@ fn open_keys(
         } else {
             e
         }
-    })?;
-    // O relay não abre banco: nem cria, nem lê, nem migra o `db.key` (um `db.key` ausente ou ilegível
-    // não pode impedi-lo de subir). `None` aqui só quer dizer "não aplicável"; `main` não o usa no relay.
-    let db_key = if args.serve_relay {
-        None
-    } else {
-        keys::open_db_key(
-            dir,
-            passphrase.as_ref().map(|p| p.as_slice()),
-            protect,
-            params,
-        )?
     };
+    // O relay só usa o `device.key` (P31 (g)): não abre a mestra nem a autoridade. Também não abre banco:
+    // nem cria, nem lê, nem migra o `db.key` (um `db.key` ausente ou ilegível não pode impedi-lo de subir).
+    // A identidade `None` é o que diz a `main` que isto é o relay.
+    if args.serve_relay {
+        let device =
+            keys::load_device_only(dir, pass, protect, params).map_err(with_keyring_hint)?;
+        return Ok((None, device, None));
+    }
+    let loaded = keys::load(dir, pass, protect, params).map_err(with_keyring_hint)?;
+    let db_key = keys::open_db_key(dir, pass, protect, params)?;
     // O pareado só se anuncia depois de o `Chat::open_paired` e o `ensure_current_issuer` passarem (em
     // `main`): antes disso ainda pode ser um pareamento pendente ou um banco v3.
     if matches!(loaded.0, keys::LocalIdentity::Primary(_)) {
@@ -471,7 +472,7 @@ fn open_keys(
             "aviso: o certificado deste device é v4; builds antigos do kin não o leem (atualize os outros devices)"
         );
     }
-    Ok((loaded.0, loaded.1, db_key))
+    Ok((Some(loaded.0), loaded.1, db_key))
 }
 
 /// Aviso do `--protect`: o arquivo em claro antigo pode continuar no disco. O relay só cifra as chaves
@@ -631,9 +632,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         e
     })?;
     let (identity, device, db_key) = open_keys(&args, kin_identity::KdfParams::DEFAULT)?;
-    if args.serve_relay {
+    let Some(identity) = identity else {
         return serve_relay(&args, &device).await;
-    }
+    };
     let config = NodeConfig {
         mdns: args.mdns,
         relays: args.relays.clone(),
@@ -2489,24 +2490,27 @@ mod tests {
     }
 
     /// O relay não abre banco: com chaves seladas e sem `db.key`, não cria um (o caminho normal cria,
-    /// como no teste seguinte), mas a identidade e o `device.key` continuam sendo criados e devolvidos.
+    /// como no teste seguinte). Só o `device.key` é criado e devolvido: a identidade não (P31 (g)).
     #[test]
     fn serve_relay_with_sealed_keys_does_not_create_a_db_key() {
         let (dir, pass) = data_dir_and_passphrase();
         let args = key_args(dir.path(), &pass, true, &[]);
-        let (_, _, db_key) = open_keys(&args, FAST).unwrap();
+        let (identity, _, db_key) = open_keys(&args, FAST).unwrap();
+        assert!(identity.is_none(), "o relay não abre identidade");
         assert!(db_key.is_none(), "o relay não devolve chave de banco");
         assert!(
             !dir.path().join(keys::DB_KEY_FILE).exists(),
             "o relay criou o db.key"
         );
-        for name in ["identity.key", "device.key"] {
-            let path = dir.path().join(name);
-            assert!(
-                kin_identity::key_file_is_sealed(&path).unwrap(),
-                "{name} devia existir e estar selado"
-            );
-        }
+        let device = dir.path().join("device.key");
+        assert!(
+            kin_identity::key_file_is_sealed(&device).unwrap(),
+            "device.key devia existir e estar selado"
+        );
+        assert!(
+            !dir.path().join("identity.key").exists(),
+            "o relay criou a mestra, que não usa"
+        );
     }
 
     /// A outra metade: o caminho do chat, com as mesmas chaves seladas, segue criando o `db.key`. Sem isto
@@ -2548,7 +2552,10 @@ mod tests {
         let (dir, pass) = dir_with_the_passphrase_in_the_keyring(false);
         let (by_file, _, _) = open_keys(&key_args(dir.path(), &pass, false, &[]), FAST).unwrap();
         let (by_keyring, _, db_key) = open_keys(&keyring_args(dir.path(), false), FAST).unwrap();
-        assert_eq!(by_keyring.id(), by_file.id());
+        assert_eq!(
+            by_keyring.expect("o chat devolve a identidade").id(),
+            by_file.expect("o chat devolve a identidade").id()
+        );
         assert!(db_key.is_some(), "o chat precisa da chave dos bancos");
     }
 
@@ -2559,6 +2566,26 @@ mod tests {
         let (_, _, db_key) = open_keys(&keyring_args(dir.path(), true), FAST).unwrap();
         assert!(db_key.is_none());
         assert!(!dir.path().join(keys::DB_KEY_FILE).exists());
+    }
+
+    /// A recusa do relay de criar o `device.key` ao lado da mestra não tem a ver com a senha do keyring: a
+    /// dica de `kin keyring save` só vale para erro de senha (achado da revisão do #677).
+    #[test]
+    fn the_relay_refusal_to_create_a_device_key_gets_no_keyring_hint() {
+        os_keyring::use_mock_store();
+        let (dir, pass) = data_dir_and_passphrase();
+        let secret = keys::read_passphrase_file(&pass).unwrap();
+        keys::load(dir.path(), Some(secret.as_slice()), false, FAST).unwrap();
+        std::fs::remove_file(dir.path().join("device.key")).unwrap();
+        os_keyring::save_verified(dir.path(), &secret).unwrap();
+
+        let err = open_keys(&keyring_args(dir.path(), true), FAST)
+            .err()
+            .expect("o relay devia recusar")
+            .to_string();
+
+        assert!(err.contains("device.key"), "{err}");
+        assert!(!err.contains("kin keyring save"), "{err}");
     }
 
     /// Entrada velha (senha trocada por `kin passwd`): erro que cita o keyring e manda regravar, sem
@@ -2597,7 +2624,9 @@ mod tests {
     #[test]
     fn serve_relay_ignores_a_db_key_it_could_not_open() {
         let (dir, pass) = data_dir_and_passphrase();
-        open_keys(&key_args(dir.path(), &pass, true, &[]), FAST).unwrap();
+        // Chaves (com a identidade) pelo caminho do chat: o relay não cria a mestra.
+        let secret = keys::read_passphrase_file(&pass).unwrap();
+        keys::load(dir.path(), Some(secret.as_slice()), false, FAST).unwrap();
         let db_key = dir.path().join(keys::DB_KEY_FILE);
         std::fs::write(&db_key, b"isto nao e um db.key").unwrap();
 
@@ -2661,8 +2690,10 @@ mod tests {
     #[test]
     fn serve_relay_ignores_a_plain_database_without_protect() {
         let (dir, pass) = data_dir_and_passphrase();
-        let relay = key_args(dir.path(), &pass, true, &[]);
-        open_keys(&relay, FAST).unwrap();
+        // As chaves (com a identidade) vêm do caminho do chat, sem `db.key`: o relay já não cria a mestra, e
+        // um `mls.sqlite` sem identidade não é um diretório que o relay aceite.
+        let secret = keys::read_passphrase_file(&pass).unwrap();
+        keys::load(dir.path(), Some(secret.as_slice()), false, FAST).unwrap();
         let database = dir.path().join("mls.sqlite");
         plain_database(&database);
         let before = std::fs::read(&database).unwrap();
@@ -2671,6 +2702,7 @@ mod tests {
         assert!(open_keys(&chat, FAST).is_err(), "o chat devia recusar");
         assert!(!dir.path().join(keys::DB_KEY_FILE).exists());
 
+        let relay = key_args(dir.path(), &pass, true, &[]);
         let (_, _, db_key) = open_keys(&relay, FAST).unwrap();
         assert!(db_key.is_none());
         assert!(!dir.path().join(keys::DB_KEY_FILE).exists());
@@ -2720,11 +2752,11 @@ mod tests {
                 "--data-dir",
                 dir.path().to_str().unwrap(),
                 "--no-passphrase",
-                "--serve-relay",
             ],
             None,
         )
         .unwrap();
+        // Pelo caminho do chat: o relay já não cria a identidade (P31 (g)).
         open_keys(&plain, FAST).unwrap();
         for name in ["identity.key", "device.key"] {
             let path = dir.path().join(name);

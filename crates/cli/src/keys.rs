@@ -317,27 +317,115 @@ pub fn load(
     }
     let identity_path = dir.join("identity.key");
     let device_path = dir.join("device.key");
-    // Estado MLS sem nenhuma identidade (nem `identity.key`, nem `primary.id`, nem autoridade) não é um
-    // diretório novo: um device pareado a quem apagaram o `primary.id` não pode ganhar uma mestra nova
-    // (auditoria da 2d-ii-b, I1).
-    if !present(&identity_path)? && present(&dir.join("mls.sqlite"))? {
+    check_master_dir(dir, &identity_path)?;
+    protect_master_dir(&identity_path, &device_path, passphrase, protect, params)?;
+    // Um `device.key` que já existe confere a senha: abre-se ANTES de criar a mestra. O relay (P31 (g)) deixa
+    // diretórios só com o `device.key`, e uma senha errada não pode gravar uma mestra nova com ela.
+    let existing_device = if present(&device_path)? {
+        Some(load_or_create_device(&device_path, passphrase, params)?)
+    } else {
+        None
+    };
+    let identity = load_or_create_master(&identity_path, passphrase, params)?;
+    let device = match existing_device {
+        Some(device) => device,
+        None => load_or_create_device(&device_path, passphrase, params)?,
+    };
+    Ok((LocalIdentity::Master(Box::new(identity)), device))
+}
+
+/// Estado MLS sem nenhuma identidade (nem `identity.key`, nem `primary.id`, nem autoridade) não é um
+/// diretório novo: um device pareado a quem apagaram o `primary.id` não pode ganhar uma mestra nova
+/// (auditoria da 2d-ii-b, I1).
+fn check_master_dir(dir: &Path, identity_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    if !present(identity_path)? && present(&dir.join("mls.sqlite"))? {
         return Err(
             "este --data-dir tem estado (mls.sqlite) mas nenhuma identidade: restaure identity.key ou primary.id (device pareado), ou use um diretório novo"
                 .into(),
         );
     }
+    Ok(())
+}
+
+/// `--protect` no modo mestra: cifra no lugar o que ainda está em claro (só lê o arquivo em claro).
+fn protect_master_dir(
+    identity_path: &Path,
+    device_path: &Path,
+    passphrase: Option<&[u8]>,
+    protect: bool,
+    params: KdfParams,
+) -> Result<(), Box<dyn std::error::Error>> {
     if protect {
         let pass = passphrase.ok_or("--protect exige uma senha")?;
-        if identity_path.exists() && !kin_identity::key_file_is_sealed(&identity_path)? {
-            StandaloneIdentity::protect(&identity_path, pass, params)?;
+        if identity_path.exists() && !kin_identity::key_file_is_sealed(identity_path)? {
+            StandaloneIdentity::protect(identity_path, pass, params)?;
         }
-        if device_path.exists() && !kin_identity::key_file_is_sealed(&device_path)? {
-            DeviceKey::protect(&device_path, pass, params)?;
+        if device_path.exists() && !kin_identity::key_file_is_sealed(device_path)? {
+            DeviceKey::protect(device_path, pass, params)?;
         }
     }
-    let identity = load_or_create_master(&identity_path, passphrase, params)?;
-    let device = load_or_create_device(&device_path, passphrase, params)?;
-    Ok((LocalIdentity::Master(Box::new(identity)), device))
+    Ok(())
+}
+
+/// Abre só o `device.key` para o `--serve-relay` (P31 (g)): o relay não usa a mestra nem a autoridade, então
+/// não as abre, não as cria e não as decifra (o `--protect` ainda sela as que estão em claro). Mesmo despacho
+/// por modo de `load` e as mesmas recusas.
+///
+/// Como a senha é conferida **abrindo** um arquivo, sem a mestra ou a autoridade o `device.key` é o único
+/// verificador. Com senha, se ele não existe e há `identity.key` ou `authority.key`, o relay recusa criá-lo:
+/// com a senha errada deixaria o diretório com duas senhas. Num diretório novo cria só o `device.key`.
+pub fn load_device_only(
+    dir: &Path,
+    passphrase: Option<&[u8]>,
+    protect: bool,
+    params: KdfParams,
+) -> Result<DeviceKey, Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(dir)?;
+    let device_path = dir.join("device.key");
+    if present(&dir.join(crate::pair::PRIMARY_ID_FILE))? {
+        return paired_device(dir, passphrase, protect, params).map(|(_, device)| device);
+    }
+    if present(&dir.join(AUTHORITY_KEY_FILE))? || present(&dir.join(AUTHORITY_CERT_FILE))? {
+        let (key_path, _certificate, device_path) = primary_files(dir)?;
+        refuse_device_creation_without_verifier(&device_path, AUTHORITY_KEY_FILE, passphrase)?;
+        protect_primary_dir(&key_path, &device_path, passphrase, protect, params)?;
+        return load_or_create_device(&device_path, passphrase, params);
+    }
+    let identity_path = dir.join("identity.key");
+    check_master_dir(dir, &identity_path)?;
+    if present(&identity_path)? {
+        refuse_device_creation_without_verifier(&device_path, "identity.key", passphrase)?;
+    }
+    protect_master_dir(&identity_path, &device_path, passphrase, protect, params)?;
+    load_or_create_device(&device_path, passphrase, params)
+}
+
+/// O relay recusou criar o `device.key`. Tipo próprio para a `main` não pôr a dica do keyring (que é de
+/// senha velha) numa recusa que não tem a ver com a senha do keyring.
+#[derive(Debug)]
+pub struct DeviceCreationRefused(String);
+
+impl std::fmt::Display for DeviceCreationRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DeviceCreationRefused {}
+
+/// O relay não confere a senha contra `key_file`; sem o `device.key` não há quem a confira. Sem senha (chaves
+/// em claro) não há o que conferir, e criar o `device.key` em claro ao lado é inofensivo.
+fn refuse_device_creation_without_verifier(
+    device_path: &Path,
+    key_file: &str,
+    passphrase: Option<&[u8]>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if passphrase.is_none() || present(device_path)? {
+        return Ok(());
+    }
+    Err(Box::new(DeviceCreationRefused(format!(
+        "este --data-dir tem {key_file} mas não tem device.key: o relay não abre {key_file} e não pode conferir a senha sem o device.key; abra o kin (sem --serve-relay) uma vez com a senha certa para criá-lo"
+    ))))
 }
 
 /// Chave dos bancos, selada com a mesma senha das outras chaves (P13 fatia 3, ADR 0045).
@@ -446,6 +534,18 @@ fn load_primary(
     protect: bool,
     params: KdfParams,
 ) -> Result<(LocalIdentity, DeviceKey), Box<dyn std::error::Error>> {
+    let (key_path, certificate_bytes, device_path) = primary_files(dir)?;
+    protect_primary_dir(&key_path, &device_path, passphrase, protect, params)?;
+    let key = AuthorityKey::load_with(&key_path, passphrase)?;
+    let certificate = AuthorityCertificate::from_bytes(&certificate_bytes)?;
+    let primary = AuthorityIdentity::new(key, certificate)?;
+    let device = load_or_create_device(&device_path, passphrase, params)?;
+    Ok((LocalIdentity::Primary(Box::new(primary)), device))
+}
+
+/// As recusas do diretório de primário, sem efeito colateral: devolve o caminho do `authority.key`, os
+/// bytes do `authority.cert` e o caminho do `device.key`.
+fn primary_files(dir: &Path) -> Result<(PathBuf, Vec<u8>, PathBuf), Box<dyn std::error::Error>> {
     let key_path = dir.join(AUTHORITY_KEY_FILE);
     let cert_path = dir.join(AUTHORITY_CERT_FILE);
     let device_path = dir.join("device.key");
@@ -462,20 +562,27 @@ fn load_primary(
         .into());
     }
     let certificate_bytes = read_authority_cert(&cert_path)?;
+    Ok((key_path, certificate_bytes, device_path))
+}
+
+/// `--protect` no primário: cifra no lugar o `authority.key` e o `device.key` que ainda estão em claro.
+fn protect_primary_dir(
+    key_path: &Path,
+    device_path: &Path,
+    passphrase: Option<&[u8]>,
+    protect: bool,
+    params: KdfParams,
+) -> Result<(), Box<dyn std::error::Error>> {
     if protect {
         let pass = passphrase.ok_or("--protect exige uma senha")?;
-        if !kin_identity::key_file_is_sealed(&key_path)? {
-            AuthorityKey::protect(&key_path, pass, params)?;
+        if !kin_identity::key_file_is_sealed(key_path)? {
+            AuthorityKey::protect(key_path, pass, params)?;
         }
-        if device_path.exists() && !kin_identity::key_file_is_sealed(&device_path)? {
-            DeviceKey::protect(&device_path, pass, params)?;
+        if device_path.exists() && !kin_identity::key_file_is_sealed(device_path)? {
+            DeviceKey::protect(device_path, pass, params)?;
         }
     }
-    let key = AuthorityKey::load_with(&key_path, passphrase)?;
-    let certificate = AuthorityCertificate::from_bytes(&certificate_bytes)?;
-    let primary = AuthorityIdentity::new(key, certificate)?;
-    let device = load_or_create_device(&device_path, passphrase, params)?;
-    Ok((LocalIdentity::Primary(Box::new(primary)), device))
+    Ok(())
 }
 
 /// Carrega um device **pareado** (P30 2d-ii-b, ADR 0021): `primary.id` + `device.key` já existente,
@@ -486,6 +593,17 @@ fn load_paired(
     protect: bool,
     params: KdfParams,
 ) -> Result<(LocalIdentity, DeviceKey), Box<dyn std::error::Error>> {
+    let (expected, device) = paired_device(dir, passphrase, protect, params)?;
+    Ok((LocalIdentity::Paired(expected), device))
+}
+
+/// O que um device pareado abre: a identidade de `primary.id` e o `device.key`. O relay usa só o segundo.
+fn paired_device(
+    dir: &Path,
+    passphrase: Option<&[u8]>,
+    protect: bool,
+    params: KdfParams,
+) -> Result<(kin_identity::IdentityId, DeviceKey), Box<dyn std::error::Error>> {
     for name in ["identity.key", AUTHORITY_KEY_FILE, AUTHORITY_CERT_FILE] {
         if present(&dir.join(name))? {
             return Err(format!(
@@ -513,7 +631,7 @@ fn load_paired(
         }
     }
     let device = DeviceKey::load_with(&device_path, passphrase)?;
-    Ok((LocalIdentity::Paired(expected), device))
+    Ok((expected, device))
 }
 
 /// Abre só a identidade do **primário** (`authority.key` + `authority.cert`), sem criar `device.key`
@@ -2761,5 +2879,324 @@ mod tests {
         .unwrap();
         assert_eq!(got.id(), first.id());
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    // ---- o relay abre só o device.key (P31 (g)) ----
+
+    fn relay_load(dir: &Path) -> Result<DeviceKey, Box<dyn std::error::Error>> {
+        load_device_only(dir, Some(PASS), false, KdfParams::MIN)
+    }
+
+    fn relay_error(dir: &Path) -> String {
+        relay_load(dir)
+            .err()
+            .expect("o relay devia recusar")
+            .to_string()
+    }
+
+    /// Um diretório de chat de verdade (mestra e device), criado pelo caminho normal.
+    fn chat_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        load(dir.path(), Some(PASS), false, KdfParams::MIN).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_relay_in_a_new_directory_creates_only_the_device_key() {
+        let dir = tempfile::tempdir().unwrap();
+
+        relay_load(dir.path()).unwrap();
+
+        assert_eq!(names(dir.path()), ["device.key"], "criou mais que o device");
+        assert!(kin_identity::key_file_is_sealed(&dev_path(dir.path())).unwrap());
+    }
+
+    #[test]
+    fn the_relay_in_a_new_directory_without_a_passphrase_creates_only_a_plain_device_key() {
+        let dir = tempfile::tempdir().unwrap();
+
+        load_device_only(dir.path(), None, false, KdfParams::MIN).unwrap();
+
+        assert_eq!(names(dir.path()), ["device.key"], "criou mais que o device");
+        assert!(!kin_identity::key_file_is_sealed(&dev_path(dir.path())).unwrap());
+    }
+
+    #[test]
+    fn the_relay_in_a_chat_directory_returns_the_chats_device_key_and_touches_nothing() {
+        let dir = chat_dir();
+        let (_, chat_device) = load(dir.path(), Some(PASS), false, KdfParams::MIN).unwrap();
+        let before = [
+            std::fs::read(id_path(dir.path())).unwrap(),
+            std::fs::read(dev_path(dir.path())).unwrap(),
+        ];
+
+        let relay = relay_load(dir.path()).unwrap();
+
+        assert_eq!(relay.peer_id(), chat_device.peer_id());
+        assert_eq!(
+            [
+                std::fs::read(id_path(dir.path())).unwrap(),
+                std::fs::read(dev_path(dir.path())).unwrap(),
+            ],
+            before
+        );
+    }
+
+    /// O contrato novo: a mestra não é aberta. Selada com outra senha, ela abriria o chat com erro; o relay
+    /// só precisa do `device.key` e sobe.
+    #[test]
+    fn the_relay_does_not_open_the_master_key() {
+        let dir = chat_dir();
+        std::fs::remove_file(id_path(dir.path())).unwrap();
+        StandaloneIdentity::generate()
+            .save_sealed(&id_path(dir.path()), b"outra senha", KdfParams::MIN)
+            .unwrap();
+        let before = std::fs::read(id_path(dir.path())).unwrap();
+        assert!(
+            load(dir.path(), Some(PASS), false, KdfParams::MIN).is_err(),
+            "premissa: o chat não abre esta mestra"
+        );
+
+        relay_load(dir.path()).unwrap();
+
+        assert_eq!(std::fs::read(id_path(dir.path())).unwrap(), before);
+    }
+
+    #[test]
+    fn the_relay_with_the_wrong_passphrase_fails_on_the_device_key_and_changes_nothing() {
+        let dir = chat_dir();
+        let before = names(dir.path());
+        let device_before = std::fs::read(dev_path(dir.path())).unwrap();
+
+        let err = load_device_only(dir.path(), Some(b"errada"), false, KdfParams::MIN)
+            .err()
+            .expect("aceitou a senha errada");
+
+        assert!(matches!(
+            err.downcast_ref::<Error>(),
+            Some(Error::WrongPassphraseOrCorrupt)
+        ));
+        assert_eq!(names(dir.path()), before);
+        assert_eq!(std::fs::read(dev_path(dir.path())).unwrap(), device_before);
+    }
+
+    /// Sem `device.key` o relay não confere a senha contra a mestra, então não cria o device: poderia
+    /// deixar o diretório com duas senhas.
+    #[test]
+    fn the_relay_refuses_to_create_a_device_key_next_to_a_master_key() {
+        let dir = tempfile::tempdir().unwrap();
+        StandaloneIdentity::generate()
+            .save_sealed(&id_path(dir.path()), PASS, KdfParams::MIN)
+            .unwrap();
+        let before = names(dir.path());
+
+        let message = relay_error(dir.path());
+
+        for needle in ["identity.key", "device.key", "abra o kin"] {
+            assert!(message.contains(needle), "falta {needle}: {message}");
+        }
+        assert_eq!(names(dir.path()), before, "criou o device.key");
+    }
+
+    #[test]
+    fn the_relay_refuses_to_create_a_device_key_next_to_an_authority_key() {
+        let root = tempfile::tempdir().unwrap();
+        let (primary, _) = cold_init(root.path());
+        assert!(!dev_path(&primary).exists());
+        let before = names(&primary);
+
+        let message = relay_error(&primary);
+
+        for needle in ["authority.key", "device.key", "abra o kin"] {
+            assert!(message.contains(needle), "falta {needle}: {message}");
+        }
+        assert_eq!(names(&primary), before, "criou o device.key");
+    }
+
+    /// A autoridade também não é aberta: ilegível, o relay do primário sobe com o `device.key` que existe.
+    #[test]
+    fn the_relay_does_not_open_the_authority_key() {
+        let root = tempfile::tempdir().unwrap();
+        let (primary, _) = cold_init(root.path());
+        let (_, chat_device) = primary_load(&primary).unwrap();
+        let authority = primary.join(AUTHORITY_KEY_FILE);
+        std::fs::write(&authority, b"isto nao e uma autoridade").unwrap();
+        assert!(primary_load(&primary).is_err(), "premissa: o chat recusa");
+
+        let relay = relay_load(&primary).unwrap();
+
+        assert_eq!(relay.peer_id(), chat_device.peer_id());
+        assert_eq!(
+            std::fs::read(&authority).unwrap(),
+            b"isto nao e uma autoridade"
+        );
+    }
+
+    #[test]
+    fn the_relay_in_a_paired_directory_returns_the_device_key_and_creates_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, _, _) = paired_dir(root.path());
+        let (_, chat_device) = paired_load(&dir).unwrap();
+        let before = names(&dir);
+
+        let relay = relay_load(&dir).unwrap();
+
+        assert_eq!(relay.peer_id(), chat_device.peer_id());
+        assert_eq!(names(&dir), before);
+    }
+
+    #[test]
+    fn the_relay_in_a_paired_directory_without_a_device_key_refuses_and_creates_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, _, _) = paired_dir(root.path());
+        std::fs::remove_file(dev_path(&dir)).unwrap();
+        let before = names(&dir);
+
+        let message = relay_error(&dir);
+
+        assert!(
+            message.contains("device pareado sem device.key"),
+            "{message}"
+        );
+        assert_eq!(names(&dir), before, "criou o device.key");
+    }
+
+    #[test]
+    fn the_relay_keeps_the_refusals_of_the_chat() {
+        // Mestra e autoridade juntas.
+        let root = tempfile::tempdir().unwrap();
+        let (primary, _) = cold_init(root.path());
+        StandaloneIdentity::generate()
+            .save_sealed(&id_path(&primary), PASS, KdfParams::MIN)
+            .unwrap();
+        // Mestra num diretório pareado.
+        let paired_root = tempfile::tempdir().unwrap();
+        let (paired, _, _) = paired_dir(paired_root.path());
+        StandaloneIdentity::generate()
+            .save_sealed(&id_path(&paired), PASS, KdfParams::MIN)
+            .unwrap();
+        // Estado sem nenhuma identidade.
+        let stateless = tempfile::tempdir().unwrap();
+        std::fs::write(stateless.path().join("mls.sqlite"), b"").unwrap();
+
+        let accepted: Vec<&Path> = [primary.as_path(), paired.as_path(), stateless.path()]
+            .into_iter()
+            .filter(|dir| relay_load(dir).is_ok())
+            .collect();
+
+        assert!(accepted.is_empty(), "o relay aceitou {accepted:?}");
+        assert!(!dev_path(&primary).exists(), "criou o device.key");
+        assert!(!dev_path(stateless.path()).exists(), "criou o device.key");
+    }
+
+    /// Achado da auditoria e da revisão do #677: o relay deixa o diretório só com o `device.key`. O chat que
+    /// vem depois com a senha errada não pode criar a mestra com ela (duas senhas): o `device.key` é aberto,
+    /// e confere a senha, antes de a mestra ser criada.
+    #[test]
+    fn a_chat_after_a_relay_with_another_passphrase_fails_before_creating_the_master() {
+        let dir = tempfile::tempdir().unwrap();
+        relay_load(dir.path()).unwrap();
+        let before = names(dir.path());
+
+        let err = load(dir.path(), Some(b"outra senha"), false, KdfParams::MIN)
+            .err()
+            .expect("aceitou a senha errada");
+
+        assert!(matches!(
+            err.downcast_ref::<Error>(),
+            Some(Error::WrongPassphraseOrCorrupt)
+        ));
+        assert_eq!(
+            names(dir.path()),
+            before,
+            "criou a mestra com a senha errada"
+        );
+    }
+
+    #[test]
+    fn a_chat_after_a_relay_with_the_same_passphrase_creates_the_master_and_keeps_the_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = relay_load(dir.path()).unwrap();
+        let device_before = std::fs::read(dev_path(dir.path())).unwrap();
+
+        let (loaded, device) = load(dir.path(), Some(PASS), false, KdfParams::MIN).unwrap();
+
+        assert!(matches!(loaded, LocalIdentity::Master(_)));
+        assert_eq!(device.peer_id(), relay.peer_id());
+        assert!(kin_identity::key_file_is_sealed(&id_path(dir.path())).unwrap());
+        assert_eq!(std::fs::read(dev_path(dir.path())).unwrap(), device_before);
+    }
+
+    /// Sem senha não há o que conferir: a recusa de criar o `device.key` vale só com senha (achado da
+    /// revisão do #677). Um `device.key` em claro ao lado de uma mestra em claro é inofensivo.
+    #[test]
+    fn the_relay_without_a_passphrase_creates_a_plain_device_key_next_to_a_plain_master() {
+        let dir = tempfile::tempdir().unwrap();
+        StandaloneIdentity::generate()
+            .save(&id_path(dir.path()))
+            .unwrap();
+        let identity_before = std::fs::read(id_path(dir.path())).unwrap();
+
+        load_device_only(dir.path(), None, false, KdfParams::MIN).unwrap();
+
+        assert!(!kin_identity::key_file_is_sealed(&dev_path(dir.path())).unwrap());
+        assert_eq!(std::fs::read(id_path(dir.path())).unwrap(), identity_before);
+    }
+
+    /// A recusa vem ANTES do `--protect`: o relay que recusa não sela a mestra em claro.
+    #[test]
+    fn the_relay_with_protect_refuses_before_sealing_the_plain_master_key() {
+        let dir = tempfile::tempdir().unwrap();
+        StandaloneIdentity::generate()
+            .save(&id_path(dir.path()))
+            .unwrap();
+        let before = std::fs::read(id_path(dir.path())).unwrap();
+
+        let err = load_device_only(dir.path(), Some(PASS), true, KdfParams::MIN)
+            .err()
+            .expect("o relay devia recusar");
+        assert!(
+            err.downcast_ref::<DeviceCreationRefused>().is_some(),
+            "recusou por outro motivo: {err}"
+        );
+
+        assert_eq!(std::fs::read(id_path(dir.path())).unwrap(), before);
+        assert!(!kin_identity::key_file_is_sealed(&id_path(dir.path())).unwrap());
+        assert!(!dev_path(dir.path()).exists(), "criou o device.key");
+    }
+
+    /// `--protect` no relay de um primário sela o `device.key` em claro; a autoridade, que o `cold init` já
+    /// selou, fica igual (não há fixture de `authority.key` em claro: o `protect` dela fica sem teste).
+    #[test]
+    fn the_relay_with_protect_seals_the_plain_device_key_of_a_primary() {
+        let root = tempfile::tempdir().unwrap();
+        let (primary, _) = cold_init(root.path());
+        std::fs::write(
+            dev_path(&primary),
+            DeviceKey::generate().to_bytes().unwrap(),
+        )
+        .unwrap();
+        let authority_before = std::fs::read(primary.join(AUTHORITY_KEY_FILE)).unwrap();
+
+        load_device_only(&primary, Some(PASS), true, KdfParams::MIN).unwrap();
+
+        assert!(kin_identity::key_file_is_sealed(&dev_path(&primary)).unwrap());
+        assert_eq!(
+            std::fs::read(primary.join(AUTHORITY_KEY_FILE)).unwrap(),
+            authority_before
+        );
+    }
+
+    /// `--protect` no relay segue selando o que está em claro (identidade e device), sem abrir a mestra.
+    #[test]
+    fn the_relay_with_protect_seals_the_plain_master_and_device_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        load(dir.path(), None, false, KdfParams::MIN).unwrap();
+
+        load_device_only(dir.path(), Some(PASS), true, KdfParams::MIN).unwrap();
+
+        for path in [id_path(dir.path()), dev_path(dir.path())] {
+            assert!(kin_identity::key_file_is_sealed(&path).unwrap(), "{path:?}");
+        }
     }
 }

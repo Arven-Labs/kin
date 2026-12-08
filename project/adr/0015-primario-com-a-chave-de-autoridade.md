@@ -60,6 +60,6 @@ Sem críticos. Confirmou a ordem das recusas no `load_primary`, a interação co
 | 3: `device.key` criado antes de uma recusa do `Chat::open` | sugestão | comentário corrigido; **pendência** (P31), igual no modo mestra |
 | 4: `--protect` regrava antes de validar | sugestão | **pendência** (P31), igual no modo mestra |
 | 5: `exists()` trata link quebrado como ausente e o diretório ganha uma mestra nova | sugestão | **feito**: `symlink_metadata`; teste que falhou antes |
-| 6: `--serve-relay` decifra a autoridade sem precisar | sugestão | **pendência** (P31), igual no modo mestra |
+| 6: `--serve-relay` decifra a autoridade sem precisar | sugestão | **fechado na Sessão 76 (PR #677)**: o relay abre só o `device.key` (`keys::load_device_only`), no primário e no modo mestra |
 | 7: ADR 0015 citado e inexistente | sugestão | este arquivo |
 | Corrida no primeiro uso (dois `device.key`) | observação | **pendência** (P31): `save_sealed_new` |
