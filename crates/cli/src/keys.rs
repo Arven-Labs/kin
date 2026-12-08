@@ -567,7 +567,7 @@ fn load_or_create_master_with(
     match created {
         Ok(()) => Ok(identity),
         Err(kin_identity::Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            load_master_waiting_for_a_writer(path, passphrase)
+            Ok(StandaloneIdentity::load_with(path, passphrase)?)
         }
         Err(e) => Err(creation_failure(path, e, passphrase)),
     }
