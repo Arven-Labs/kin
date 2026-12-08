@@ -455,6 +455,7 @@ fn open_keys(
     // nem cria, nem lê, nem migra o `db.key` (um `db.key` ausente ou ilegível não pode impedi-lo de subir).
     // A identidade `None` é o que diz a `main` que isto é o relay.
     if args.serve_relay {
+        keys::load(dir, pass, protect, params).map_err(with_keyring_hint)?;
         let device =
             keys::load_device_only(dir, pass, protect, params).map_err(with_keyring_hint)?;
         return Ok((None, device, None));
