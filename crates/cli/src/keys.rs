@@ -396,7 +396,6 @@ pub fn load_device_only(
     if present(&identity_path)? {
         refuse_device_creation_without_verifier(&device_path, "identity.key", passphrase)?;
     }
-    protect_master_dir(&identity_path, &device_path, passphrase, protect, params)?;
     load_or_create_device(&device_path, passphrase, params)
 }
 
