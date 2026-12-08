@@ -831,6 +831,11 @@ pub struct Chat {
     /// proposta pendente do openmls não faz (ela falha sempre, desde o 1º item).
     #[cfg(test)]
     revocation_encrypt_budget: Option<usize>,
+    /// Só nos testes: com `true`, a cifra recusada falha UMA vez e volta (o orçamento vira `None`), como uma
+    /// falha transitória. Com `false` ela falha para sempre. Limite: a costura troca a cifra inteira, então
+    /// não exercita o `Err` real de `Conversation::encrypt` no meio do lote (o teste I-1 o cobre no 1º item).
+    #[cfg(test)]
+    revocation_encrypt_recovers: bool,
     /// Irmãos cujo re-anúncio caiu dentro do intervalo mínimo; saem no próximo evento depois do prazo.
     sibling_pending: std::collections::HashSet<PeerId>,
     /// Intervalo mínimo entre re-anúncios ao mesmo irmão (campo, para o teste não esperar 5 s).
@@ -1094,6 +1099,8 @@ impl Chat {
             transmitted: Vec::new(),
             #[cfg(test)]
             revocation_encrypt_budget: None,
+            #[cfg(test)]
+            revocation_encrypt_recovers: false,
             sibling_pending: Default::default(),
             sibling_announce_gap: SIBLING_ANNOUNCE_MIN,
             retry: HashMap::new(),
@@ -4076,6 +4083,9 @@ impl Chat {
             Some(0) => {
                 let cause = CryptoError::Mls("cifra recusada (teste)".into());
                 self.drop_message(peer, cause.into());
+                if self.revocation_encrypt_recovers {
+                    self.revocation_encrypt_budget = None;
+                }
                 return false;
             }
             Some(left) => self.revocation_encrypt_budget = Some(left - 1),
@@ -13998,7 +14008,9 @@ mod tests {
         assert_eq!(first, newest[0..4].to_vec(), "1ª volta: os 4 mais novos");
         events(&mut bia);
 
+        // A cifra falha na 3ª e VOLTA: o 4º item cifraria, então só o `break` o impede de sair.
         bia.revocation_encrypt_budget = Some(2);
+        bia.revocation_encrypt_recovers = true;
         let second = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
 
         assert_eq!(
@@ -14017,11 +14029,9 @@ mod tests {
         assert_eq!(cursor.head, newest[0]);
         assert!(
             bia.revocations_sent.contains_key(&ana_peer),
-            "saiu algo: o intervalo foi gasto"
+            "saiu algo: a entrada do intervalo existe (gap zero: o bloqueio é de outro teste)"
         );
 
-        bia.revocation_encrypt_budget = None;
-        bia.revocations_sent.clear();
         let third = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
         assert_eq!(
             third,
@@ -14063,7 +14073,6 @@ mod tests {
         );
 
         bia.revocation_encrypt_budget = None;
-        bia.revocations_sent.clear();
         let second = reconnect_and_collect(&mut bia, ana_peer, &mut ana_raw);
         assert_eq!(second, newest[3..4].to_vec(), "só o que faltou");
         assert!(bia.revocations_cursor.is_empty(), "agora esgotou");
