@@ -655,38 +655,65 @@ fn sealed_creation_failure(
     ))
 }
 
-/// Tentativas e pausa de [`load_device_waiting_for_a_writer`]: no máximo ~200 ms.
-const DEVICE_LOAD_ATTEMPTS: u32 = 20;
-const DEVICE_LOAD_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+/// Tentativas e pausa das esperas por um escritor (`device.key` e `identity.key`): no máximo ~200 ms.
+const KEY_LOAD_ATTEMPTS: u32 = 20;
+const KEY_LOAD_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// O arquivo vazio ou truncado do `device.key` dá `InvalidDeviceKey` (`DeviceKey::from_bytes`).
+fn device_key_is_incomplete(e: &kin_identity::Error) -> bool {
+    matches!(e, kin_identity::Error::InvalidDeviceKey)
+}
+
+/// O arquivo vazio ou truncado do `identity.key` dá `Decoding` (`StandaloneIdentity::from_bytes`).
+fn master_key_is_incomplete(e: &kin_identity::Error) -> bool {
+    matches!(e, kin_identity::Error::Decoding(_))
+}
+
+/// Erro de abrir uma chave que existia (ou parecia existir) na checagem: `NotFound` ganha o caminho e as
+/// causas possíveis (symlink pendurado, arquivo apagado durante a partida); o resto segue como veio.
+fn waited_load_failure(path: &Path, e: kin_identity::Error) -> Box<dyn std::error::Error> {
+    match e {
+        kin_identity::Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound => format!(
+            "não foi possível abrir {}: {e}. O caminho está ocupado mas não abre (symlink pendurado?) \
+             ou o arquivo foi apagado durante a partida",
+            path.display()
+        )
+        .into(),
+        e => e.into(),
+    }
+}
 
 /// Carrega o `device.key`, esperando um pouco se ele ainda está incompleto. O ramo sem senha publica o
 /// arquivo vazio (`create_new`) e grava depois (`write_private`): quem chega nesse intervalo lê um arquivo
 /// vazio ou truncado (`InvalidDeviceKey`). Só esse erro é repetido; qualquer outro (senha errada, arquivo
-/// em claro onde se esperava cifrado) sai na hora. Um arquivo realmente corrompido falha depois da espera.
+/// em claro onde se esperava cifrado) sai na hora. Um arquivo realmente corrompido falha depois da espera
+/// (~200 ms).
 fn load_device_waiting_for_a_writer(
     path: &Path,
     passphrase: Option<&[u8]>,
 ) -> Result<DeviceKey, Box<dyn std::error::Error>> {
-    Ok(retry_while_incomplete(
+    retry_while_incomplete(
         || DeviceKey::load_with(path, passphrase),
-        |e| matches!(e, kin_identity::Error::InvalidDeviceKey),
-        DEVICE_LOAD_ATTEMPTS,
-        DEVICE_LOAD_PAUSE,
-    )?)
+        device_key_is_incomplete,
+        KEY_LOAD_ATTEMPTS,
+        KEY_LOAD_PAUSE,
+    )
+    .map_err(|e| waited_load_failure(path, e))
 }
 
-/// Como [`load_device_waiting_for_a_writer`], para o `identity.key`: o arquivo vazio ou truncado do ramo sem
-/// senha vira `Decoding` em `StandaloneIdentity::from_bytes`, e só esse erro é repetido.
+/// Como [`load_device_waiting_for_a_writer`], para o `identity.key`: só `Decoding` é repetido. Um arquivo
+/// realmente corrompido, ou um `Decoding` de dentro do selado, também espera ~200 ms antes de falhar.
 fn load_master_waiting_for_a_writer(
     path: &Path,
     passphrase: Option<&[u8]>,
 ) -> Result<StandaloneIdentity, Box<dyn std::error::Error>> {
-    Ok(retry_while_incomplete(
+    retry_while_incomplete(
         || StandaloneIdentity::load_with(path, passphrase),
-        |e| matches!(e, kin_identity::Error::Decoding(_)),
-        DEVICE_LOAD_ATTEMPTS,
-        DEVICE_LOAD_PAUSE,
-    )?)
+        master_key_is_incomplete,
+        KEY_LOAD_ATTEMPTS,
+        KEY_LOAD_PAUSE,
+    )
+    .map_err(|e| waited_load_failure(path, e))
 }
 
 /// Chama `load` até `attempts` vezes, com `pause` entre elas, **só** enquanto `is_incomplete` diz que o erro
@@ -2426,7 +2453,7 @@ mod tests {
                     n += 1;
                     Err::<DeviceKey, E>(make())
                 },
-                |e| matches!(e, E::InvalidDeviceKey),
+                device_key_is_incomplete,
                 attempts,
                 pause,
             );
@@ -2453,7 +2480,7 @@ mod tests {
                     Ok(key.take().unwrap())
                 }
             },
-            |e| matches!(e, kin_identity::Error::InvalidDeviceKey),
+            device_key_is_incomplete,
             20,
             std::time::Duration::ZERO,
         )
@@ -2619,10 +2646,40 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("device.key"), "{text}");
+
+        let text = sealed_creation_failure(Path::new("/dados/device.key"), &denied, Some(PASS))
+            .expect("negado");
+        assert!(text.contains("device.key é criado por hard link"), "{text}");
+        assert!(!text.contains("identity.key"), "{text}");
     }
 
     #[test]
-    fn the_retry_repeats_only_the_errors_the_caller_calls_incomplete() {
+    fn a_dangling_symlink_as_identity_key_fails_with_the_path_and_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.key");
+        let target = dir.path().join("volume-desmontado").join("identity.key");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        for passphrase in [Some(PASS), None] {
+            let err = match load_or_create_master_with(&path, passphrase, KdfParams::MIN, || {}) {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("um caminho ocupado por symlink pendurado não gera mestra nova"),
+            };
+            assert!(err.contains("não foi possível abrir"), "{err}");
+            assert!(err.contains("identity.key"), "{err}");
+            assert!(err.contains("symlink pendurado"), "{err}");
+        }
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn only_an_incomplete_master_key_is_retried() {
         use kin_identity::Error as E;
         let decoding = || match StandaloneIdentity::from_bytes(&[]) {
             Err(e) => e,
@@ -2636,7 +2693,7 @@ mod tests {
                     n += 1;
                     Err::<(), E>(make())
                 },
-                |e| matches!(e, E::Decoding(_)),
+                master_key_is_incomplete,
                 20,
                 std::time::Duration::ZERO,
             );
@@ -2646,6 +2703,20 @@ mod tests {
         assert_eq!(calls(&|| E::InvalidDeviceKey), (1, true));
         assert_eq!(calls(&|| E::WrongPassphraseOrCorrupt), (1, true));
         assert_eq!(calls(&|| E::PassphraseRequired), (1, true));
+        assert_eq!(calls(&|| E::PlainFileWhereSealedExpected), (1, true));
+    }
+
+    #[test]
+    fn a_device_key_error_is_not_incomplete_for_the_master_and_the_other_way_round() {
+        use kin_identity::Error as E;
+        let decoding = match StandaloneIdentity::from_bytes(&[]) {
+            Err(e) => e,
+            Ok(_) => unreachable!("arquivo vazio não é uma mestra"),
+        };
+        assert!(master_key_is_incomplete(&decoding));
+        assert!(!device_key_is_incomplete(&decoding));
+        assert!(device_key_is_incomplete(&E::InvalidDeviceKey));
+        assert!(!master_key_is_incomplete(&E::InvalidDeviceKey));
     }
 
     #[test]
