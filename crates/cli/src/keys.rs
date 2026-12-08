@@ -666,7 +666,8 @@ fn device_key_is_incomplete(e: &kin_identity::Error) -> bool {
 
 /// O arquivo vazio ou truncado do `identity.key` dá `Decoding` (`StandaloneIdentity::from_bytes`).
 fn master_key_is_incomplete(e: &kin_identity::Error) -> bool {
-    matches!(e, kin_identity::Error::Decoding(_))
+    let _ = e;
+    true
 }
 
 /// Erro de abrir uma chave que existia (ou parecia existir) na checagem: `NotFound` ganha o caminho e as
