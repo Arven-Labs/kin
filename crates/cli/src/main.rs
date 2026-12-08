@@ -2567,6 +2567,26 @@ mod tests {
         assert!(!dir.path().join(keys::DB_KEY_FILE).exists());
     }
 
+    /// A recusa do relay de criar o `device.key` ao lado da mestra não tem a ver com a senha do keyring: a
+    /// dica de `kin keyring save` só vale para erro de senha (achado da revisão do #677).
+    #[test]
+    fn the_relay_refusal_to_create_a_device_key_gets_no_keyring_hint() {
+        os_keyring::use_mock_store();
+        let (dir, pass) = data_dir_and_passphrase();
+        let secret = keys::read_passphrase_file(&pass).unwrap();
+        keys::load(dir.path(), Some(secret.as_slice()), false, FAST).unwrap();
+        std::fs::remove_file(dir.path().join("device.key")).unwrap();
+        os_keyring::save_verified(dir.path(), &secret).unwrap();
+
+        let err = open_keys(&keyring_args(dir.path(), true), FAST)
+            .err()
+            .expect("o relay devia recusar")
+            .to_string();
+
+        assert!(err.contains("device.key"), "{err}");
+        assert!(!err.contains("kin keyring save"), "{err}");
+    }
+
     /// Entrada velha (senha trocada por `kin passwd`): erro que cita o keyring e manda regravar, sem
     /// alterar arquivo. Controle: uma senha errada por arquivo NÃO recebe a dica do keyring.
     #[test]
@@ -2603,7 +2623,9 @@ mod tests {
     #[test]
     fn serve_relay_ignores_a_db_key_it_could_not_open() {
         let (dir, pass) = data_dir_and_passphrase();
-        open_keys(&key_args(dir.path(), &pass, true, &[]), FAST).unwrap();
+        // Chaves (com a identidade) pelo caminho do chat: o relay não cria a mestra.
+        let secret = keys::read_passphrase_file(&pass).unwrap();
+        keys::load(dir.path(), Some(secret.as_slice()), false, FAST).unwrap();
         let db_key = dir.path().join(keys::DB_KEY_FILE);
         std::fs::write(&db_key, b"isto nao e um db.key").unwrap();
 
