@@ -551,9 +551,21 @@ pub(crate) fn load_or_create_device(
     passphrase: Option<&[u8]>,
     params: KdfParams,
 ) -> Result<DeviceKey, Box<dyn std::error::Error>> {
+    load_or_create_device_with(path, passphrase, params, || {})
+}
+
+/// `between` roda entre a checagem de existência e a gravação: nos testes, é onde outro processo "chega
+/// primeiro" (P31 (h)); em produção é vazio.
+fn load_or_create_device_with(
+    path: &Path,
+    passphrase: Option<&[u8]>,
+    params: KdfParams,
+    between: impl FnOnce(),
+) -> Result<DeviceKey, Box<dyn std::error::Error>> {
     if path.exists() {
         return Ok(DeviceKey::load_with(path, passphrase)?);
     }
+    between();
     let device = DeviceKey::generate();
     match passphrase {
         Some(pass) => device.save_sealed(path, pass, params)?,
@@ -2099,5 +2111,89 @@ mod tests {
 
         assert!(err.contains("MESMA senha nova"), "{err}");
         assert_eq!(key_bytes(dir.path()), before);
+    }
+
+    // ---- primeiro uso do device.key com outro processo chegando antes (P31 (h)) ----
+
+    /// Roda `load_or_create_device_with` e, entre a checagem e a gravação, deixa `winner` gravar o arquivo.
+    fn create_losing_the_race(
+        path: &Path,
+        passphrase: Option<&[u8]>,
+        winner: impl FnOnce(&Path),
+    ) -> Result<DeviceKey, Box<dyn std::error::Error>> {
+        load_or_create_device_with(path, passphrase, KdfParams::MIN, || winner(path))
+    }
+
+    #[test]
+    fn a_sealed_device_key_created_meanwhile_is_loaded_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.key");
+        let first = DeviceKey::generate();
+        let got = create_losing_the_race(&path, Some(PASS), |p| {
+            first.save_sealed(p, PASS, KdfParams::MIN).unwrap();
+        });
+        let on_disk = std::fs::read(&path).unwrap();
+        let got = got.expect("quem perde a corrida carrega o arquivo do vencedor");
+        assert_eq!(got.peer_id(), first.peer_id());
+        assert_eq!(
+            DeviceKey::load_with(&path, Some(PASS)).unwrap().peer_id(),
+            first.peer_id()
+        );
+        assert!(is_sealed(&on_disk));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_plain_device_key_created_meanwhile_is_loaded_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.key");
+        let first = DeviceKey::generate();
+        let got = create_losing_the_race(&path, None, |p| {
+            crate::write_private(p, &first.to_bytes().unwrap()).unwrap();
+        });
+        let got = got.expect("quem perde a corrida carrega o arquivo do vencedor");
+        assert_eq!(got.peer_id(), first.peer_id());
+        assert_eq!(
+            DeviceKey::load_with(&path, None).unwrap().peer_id(),
+            first.peer_id()
+        );
+    }
+
+    #[test]
+    fn a_device_key_created_meanwhile_with_another_passphrase_fails_and_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.key");
+        let first = DeviceKey::generate();
+        let got = create_losing_the_race(&path, Some(PASS), |p| {
+            first
+                .save_sealed(p, b"outra senha", KdfParams::MIN)
+                .unwrap();
+        });
+        assert!(
+            got.is_err(),
+            "senha diferente não abre o arquivo do vencedor"
+        );
+        assert_eq!(
+            DeviceKey::load_with(&path, Some(b"outra senha"))
+                .unwrap()
+                .peer_id(),
+            first.peer_id()
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn an_existing_device_key_is_loaded_without_creating_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.key");
+        let first = DeviceKey::generate();
+        first.save_sealed(&path, PASS, KdfParams::MIN).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let got = load_or_create_device_with(&path, Some(PASS), KdfParams::MIN, || {
+            panic!("o arquivo existia: não há corrida")
+        })
+        .unwrap();
+        assert_eq!(got.peer_id(), first.peer_id());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }

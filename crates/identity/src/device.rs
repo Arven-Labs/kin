@@ -146,6 +146,17 @@ impl DeviceKey {
         )
     }
 
+    /// Como [`Self::save_sealed`], mas **falha se o arquivo já existe** (P31 (h)): nunca substitui o
+    /// `device.key` de outro processo que chegou primeiro.
+    pub fn save_sealed_new(
+        &self,
+        path: &Path,
+        passphrase: &[u8],
+        params: KdfParams,
+    ) -> Result<(), Error> {
+        self.save_sealed(path, passphrase, params)
+    }
+
     /// Cifra no lugar um `device.key` **em claro** (migração), com as mesmas garantias de
     /// `StandaloneIdentity::protect`.
     pub fn protect(path: &Path, passphrase: &[u8], params: KdfParams) -> Result<(), Error> {
@@ -431,6 +442,28 @@ mod tests {
         assert_eq!(loaded.peer_id(), device.peer_id());
         assert_eq!(loaded.nostr_public_key(), device.nostr_public_key());
         assert_eq!(loaded.nostr_secret_bytes(), device.nostr_secret_bytes());
+    }
+
+    #[test]
+    fn save_sealed_new_refuses_an_existing_file_and_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.key");
+        let first = DeviceKey::generate();
+        first.save_sealed_new(&path, PASS, KdfParams::MIN).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let err = DeviceKey::generate()
+            .save_sealed_new(&path, PASS, KdfParams::MIN)
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(
+            DeviceKey::load_with(&path, Some(PASS)).unwrap().peer_id(),
+            first.peer_id()
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
