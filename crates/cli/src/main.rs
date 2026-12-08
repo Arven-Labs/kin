@@ -2667,8 +2667,10 @@ mod tests {
     #[test]
     fn serve_relay_ignores_a_plain_database_without_protect() {
         let (dir, pass) = data_dir_and_passphrase();
-        let relay = key_args(dir.path(), &pass, true, &[]);
-        open_keys(&relay, FAST).unwrap();
+        // As chaves (com a identidade) vêm do caminho do chat, sem `db.key`: o relay já não cria a mestra, e
+        // um `mls.sqlite` sem identidade não é um diretório que o relay aceite.
+        let secret = keys::read_passphrase_file(&pass).unwrap();
+        keys::load(dir.path(), Some(secret.as_slice()), false, FAST).unwrap();
         let database = dir.path().join("mls.sqlite");
         plain_database(&database);
         let before = std::fs::read(&database).unwrap();
@@ -2677,6 +2679,7 @@ mod tests {
         assert!(open_keys(&chat, FAST).is_err(), "o chat devia recusar");
         assert!(!dir.path().join(keys::DB_KEY_FILE).exists());
 
+        let relay = key_args(dir.path(), &pass, true, &[]);
         let (_, _, db_key) = open_keys(&relay, FAST).unwrap();
         assert!(db_key.is_none());
         assert!(!dir.path().join(keys::DB_KEY_FILE).exists());
