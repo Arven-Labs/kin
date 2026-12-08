@@ -569,7 +569,7 @@ fn load_or_create_master_with(
         Err(kin_identity::Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             load_master_waiting_for_a_writer(path, passphrase)
         }
-        Err(e) => Err(creation_failure(path, e, passphrase)),
+        Err(e) => Err(e.into()),
     }
 }
 
