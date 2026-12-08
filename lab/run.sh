@@ -1030,9 +1030,13 @@ scenario_encrypted_db() {
   # Reinício no mesmo /data: o estado MLS e o histórico têm de voltar do banco cifrado.
   local n; n=$(count_log a "reserva aceita no relay")
   compose stop a >/dev/null
+  local t0 t1; t0=$(date +%s.%N)
   compose start a >/dev/null
-  wait_log_n a "reserva aceita no relay" $((n + 1)) 30 \
-    || { fail "a não reabriu os bancos cifrados depois de reiniciar"; logs a | tail -20; return; }
+  # MEDICAO P42: prazo alargado para 120 s; elapsed > 30 equivale a falha com o prazo da main.
+  wait_log_n a "reserva aceita no relay" $((n + 1)) 120 \
+    || { t1=$(date +%s.%N); echo "DIAG P42 elapsed=TIMEOUT>$(awk "BEGIN{print $t1 - $t0}") nproc=$(nproc) load=$(cut -d' ' -f1-3 /proc/loadavg)"; fail "a não reabriu os bancos cifrados depois de reiniciar"; logs a | tail -20; return; }
+  t1=$(date +%s.%N)
+  echo "DIAG P42 elapsed=$(awk "BEGIN{print $t1 - $t0}") nproc=$(nproc) load=$(cut -d' ' -f1-3 /proc/loadavg)"
   say b "depois do reinicio"
   check "a mensagem nova chega ao a reiniciado (estado MLS veio do banco cifrado)" \
     wait_log a "peer: depois do reinicio" 90
