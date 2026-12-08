@@ -562,7 +562,7 @@ fn load_or_create_master_with(
     // do vencedor.
     let created: Result<(), kin_identity::Error> = match passphrase {
         Some(pass) => identity.save_sealed_new(path, pass, params),
-        None => crate::write_private(path, &identity.to_bytes()?).map_err(Into::into),
+        None => identity.save(path),
     };
     match created {
         Ok(()) => Ok(identity),
