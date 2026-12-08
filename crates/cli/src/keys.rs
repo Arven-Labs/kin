@@ -595,7 +595,7 @@ fn sealed_creation_failure(
     e: &std::io::Error,
     passphrase: Option<&[u8]>,
 ) -> Option<String> {
-    passphrase?;
+    let _ = passphrase;
     let advice = match e.kind() {
         std::io::ErrorKind::PermissionDenied => {
             "confira a permissão de escrita no diretório; se ela está certa, o volume pode não aceitar \
