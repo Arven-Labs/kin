@@ -3152,14 +3152,21 @@ mod tests {
             .unwrap();
         let before = std::fs::read(id_path(dir.path())).unwrap();
 
-        assert!(load_device_only(dir.path(), Some(PASS), true, KdfParams::MIN).is_err());
+        let err = load_device_only(dir.path(), Some(PASS), true, KdfParams::MIN)
+            .err()
+            .expect("o relay devia recusar");
+        assert!(
+            err.downcast_ref::<DeviceCreationRefused>().is_some(),
+            "recusou por outro motivo: {err}"
+        );
 
         assert_eq!(std::fs::read(id_path(dir.path())).unwrap(), before);
         assert!(!kin_identity::key_file_is_sealed(&id_path(dir.path())).unwrap());
         assert!(!dev_path(dir.path()).exists(), "criou o device.key");
     }
 
-    /// `--protect` no relay de um primário sela o `device.key` em claro e deixa a autoridade como está.
+    /// `--protect` no relay de um primário sela o `device.key` em claro; a autoridade, que o `cold init` já
+    /// selou, fica igual (não há fixture de `authority.key` em claro: o `protect` dela fica sem teste).
     #[test]
     fn the_relay_with_protect_seals_the_plain_device_key_of_a_primary() {
         let root = tempfile::tempdir().unwrap();
