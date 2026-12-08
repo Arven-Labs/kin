@@ -319,8 +319,18 @@ pub fn load(
     let device_path = dir.join("device.key");
     check_master_dir(dir, &identity_path)?;
     protect_master_dir(&identity_path, &device_path, passphrase, protect, params)?;
+    // Um `device.key` que já existe confere a senha: abre-se ANTES de criar a mestra. O relay (P31 (g)) deixa
+    // diretórios só com o `device.key`, e uma senha errada não pode gravar uma mestra nova com ela.
+    let existing_device = if present(&device_path)? {
+        Some(load_or_create_device(&device_path, passphrase, params)?)
+    } else {
+        None
+    };
     let identity = load_or_create_master(&identity_path, passphrase, params)?;
-    let device = load_or_create_device(&device_path, passphrase, params)?;
+    let device = match existing_device {
+        Some(device) => device,
+        None => load_or_create_device(&device_path, passphrase, params)?,
+    };
     Ok((LocalIdentity::Master(Box::new(identity)), device))
 }
 
@@ -358,11 +368,12 @@ fn protect_master_dir(
 }
 
 /// Abre só o `device.key` para o `--serve-relay` (P31 (g)): o relay não usa a mestra nem a autoridade, então
-/// não as abre, não as cria e não as decifra. Mesmo despacho por modo de `load` e as mesmas recusas.
+/// não as abre, não as cria e não as decifra (o `--protect` ainda sela as que estão em claro). Mesmo despacho
+/// por modo de `load` e as mesmas recusas.
 ///
 /// Como a senha é conferida **abrindo** um arquivo, sem a mestra ou a autoridade o `device.key` é o único
-/// verificador. Se ele não existe e há `identity.key` ou `authority.key`, o relay recusa criá-lo: com a senha
-/// errada deixaria o diretório com duas senhas. Num diretório novo cria só o `device.key`.
+/// verificador. Com senha, se ele não existe e há `identity.key` ou `authority.key`, o relay recusa criá-lo:
+/// com a senha errada deixaria o diretório com duas senhas. Num diretório novo cria só o `device.key`.
 pub fn load_device_only(
     dir: &Path,
     passphrase: Option<&[u8]>,
@@ -376,31 +387,45 @@ pub fn load_device_only(
     }
     if present(&dir.join(AUTHORITY_KEY_FILE))? || present(&dir.join(AUTHORITY_CERT_FILE))? {
         let (key_path, _certificate, device_path) = primary_files(dir)?;
-        refuse_device_creation_without_verifier(&device_path, AUTHORITY_KEY_FILE)?;
+        refuse_device_creation_without_verifier(&device_path, AUTHORITY_KEY_FILE, passphrase)?;
         protect_primary_dir(&key_path, &device_path, passphrase, protect, params)?;
         return load_or_create_device(&device_path, passphrase, params);
     }
     let identity_path = dir.join("identity.key");
     check_master_dir(dir, &identity_path)?;
     if present(&identity_path)? {
-        refuse_device_creation_without_verifier(&device_path, "identity.key")?;
+        refuse_device_creation_without_verifier(&device_path, "identity.key", passphrase)?;
     }
     protect_master_dir(&identity_path, &device_path, passphrase, protect, params)?;
     load_or_create_device(&device_path, passphrase, params)
 }
 
-/// O relay não confere a senha contra `key_file`; sem o `device.key` não há quem a confira.
+/// O relay recusou criar o `device.key`. Tipo próprio para a `main` não pôr a dica do keyring (que é de
+/// senha velha) numa recusa que não tem a ver com a senha do keyring.
+#[derive(Debug)]
+pub struct DeviceCreationRefused(String);
+
+impl std::fmt::Display for DeviceCreationRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DeviceCreationRefused {}
+
+/// O relay não confere a senha contra `key_file`; sem o `device.key` não há quem a confira. Sem senha (chaves
+/// em claro) não há o que conferir, e criar o `device.key` em claro ao lado é inofensivo.
 fn refuse_device_creation_without_verifier(
     device_path: &Path,
     key_file: &str,
+    passphrase: Option<&[u8]>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if present(device_path)? {
+    if passphrase.is_none() || present(device_path)? {
         return Ok(());
     }
-    Err(format!(
+    Err(Box::new(DeviceCreationRefused(format!(
         "este --data-dir tem {key_file} mas não tem device.key: o relay não abre {key_file} e não pode conferir a senha sem o device.key; abra o kin (sem --serve-relay) uma vez com a senha certa para criá-lo"
-    )
-    .into())
+    ))))
 }
 
 /// Chave dos bancos, selada com a mesma senha das outras chaves (P13 fatia 3, ADR 0045).
