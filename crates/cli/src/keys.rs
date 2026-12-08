@@ -553,7 +553,7 @@ fn load_or_create_master_with(
     between: impl FnOnce(),
 ) -> Result<StandaloneIdentity, Box<dyn std::error::Error>> {
     if path.exists() {
-        return load_master_waiting_for_a_writer(path, passphrase);
+        return Ok(StandaloneIdentity::load_with(path, passphrase)?);
     }
     between();
     let identity = StandaloneIdentity::generate();
