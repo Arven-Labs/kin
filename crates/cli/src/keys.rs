@@ -420,7 +420,8 @@ fn refuse_device_creation_without_verifier(
     key_file: &str,
     passphrase: Option<&[u8]>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if passphrase.is_none() || present(device_path)? {
+    let _ = passphrase;
+    if present(device_path)? {
         return Ok(());
     }
     Err(Box::new(DeviceCreationRefused(format!(
