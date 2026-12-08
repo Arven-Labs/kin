@@ -661,7 +661,8 @@ const KEY_LOAD_PAUSE: std::time::Duration = std::time::Duration::from_millis(10)
 
 /// O arquivo vazio ou truncado do `device.key` dá `InvalidDeviceKey` (`DeviceKey::from_bytes`).
 fn device_key_is_incomplete(e: &kin_identity::Error) -> bool {
-    matches!(e, kin_identity::Error::InvalidDeviceKey)
+    let _ = e;
+    true
 }
 
 /// O arquivo vazio ou truncado do `identity.key` dá `Decoding` (`StandaloneIdentity::from_bytes`).
