@@ -2387,7 +2387,7 @@ mod tests {
             let result = retry_while_incomplete(
                 || {
                     n += 1;
-                    Err(make())
+                    Err::<DeviceKey, E>(make())
                 },
                 |e| matches!(e, E::InvalidDeviceKey),
                 attempts,
