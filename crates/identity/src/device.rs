@@ -154,7 +154,7 @@ impl DeviceKey {
         passphrase: &[u8],
         params: KdfParams,
     ) -> Result<(), Error> {
-        store::write_key_sealed_new(
+        store::write_key_sealed(
             path,
             &zeroize::Zeroizing::new(self.to_bytes()?),
             passphrase,
