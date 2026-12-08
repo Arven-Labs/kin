@@ -4053,7 +4053,7 @@ impl Chat {
             return;
         }
         self.revocations_sent.insert(peer, now);
-        match cursor_after(skip, sent, batch.len(), list.len(), head) {
+        match cursor_after(skip, batch.len(), batch.len(), list.len(), head) {
             Some(cursor) => {
                 self.revocations_cursor.insert(peer, cursor);
             }
