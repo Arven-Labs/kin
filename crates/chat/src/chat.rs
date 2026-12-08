@@ -4045,7 +4045,7 @@ impl Chat {
         let mut sent = 0;
         for revocation in batch {
             if !self.send_revocation(peer, revocation) {
-                break;
+                continue;
             }
             sent += 1;
         }
