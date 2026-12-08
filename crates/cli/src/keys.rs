@@ -713,7 +713,7 @@ fn load_master_waiting_for_a_writer(
         KEY_LOAD_ATTEMPTS,
         KEY_LOAD_PAUSE,
     )
-    .map_err(|e| waited_load_failure(path, e))
+    .map_err(Into::into)
 }
 
 /// Chama `load` até `attempts` vezes, com `pause` entre elas, **só** enquanto `is_incomplete` diz que o erro
