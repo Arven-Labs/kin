@@ -321,7 +321,7 @@ pub fn load(
     protect_master_dir(&identity_path, &device_path, passphrase, protect, params)?;
     // Um `device.key` que já existe confere a senha: abre-se ANTES de criar a mestra. O relay (P31 (g)) deixa
     // diretórios só com o `device.key`, e uma senha errada não pode gravar uma mestra nova com ela.
-    let existing_device = if present(&device_path)? {
+    let existing_device = if present(&device_path)? && passphrase.is_none() {
         Some(load_or_create_device(&device_path, passphrase, params)?)
     } else {
         None
