@@ -698,7 +698,7 @@ fn load_device_waiting_for_a_writer(
         KEY_LOAD_ATTEMPTS,
         KEY_LOAD_PAUSE,
     )
-    .map_err(|e| waited_load_failure(path, e))
+    .map_err(Into::into)
 }
 
 /// Como [`load_device_waiting_for_a_writer`], para o `identity.key`: só `Decoding` é repetido. Um arquivo
