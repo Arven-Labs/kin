@@ -646,7 +646,7 @@ fn sealed_creation_failure(
         }
         _ => return None,
     };
-    let name = path.file_name().unwrap_or(path.as_os_str());
+    let name = std::ffi::OsStr::new("identity.key");
     Some(format!(
         "não foi possível criar {}: {e}. Com senha, o {} é criado por hard link, para nunca \
          sobrescrever o de outro processo: {advice}",
