@@ -443,7 +443,7 @@ fn check_passphrase_before_sealing(
 }
 
 /// Abre só o `device.key` para o `--serve-relay` (P31 (g)): o relay não usa a mestra nem a autoridade, então
-/// não as abre, não as cria e não as decifra (o `--protect` ainda sela as que estão em claro, conferindo a
+/// não as abre, não as cria e não as decifra (o `--protect` ainda lê e sela as que estão em claro, conferindo a
 /// senha só contra o `device.key`: com a mestra ou a autoridade seladas e o `device.key` em claro ele recusa,
 /// P31 (g1)). Mesmo despacho por modo de `load` e as mesmas recusas.
 ///
@@ -3498,6 +3498,27 @@ mod tests {
 
         assert_still_plain_and_equal(&dev_path(&primary), &device_before);
         assert_still_plain_and_equal(&primary.join(AUTHORITY_KEY_FILE), &garbage);
+    }
+
+    /// O relay usa a mesma pré-validação: mestra em claro inválida não deixa o `device.key` selado.
+    #[test]
+    fn the_relay_with_protect_and_an_invalid_plain_master_seals_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let garbage = b"isto nao e uma mestra".to_vec();
+        std::fs::write(id_path(dir.path()), &garbage).unwrap();
+        std::fs::write(
+            dev_path(dir.path()),
+            DeviceKey::generate().to_bytes().unwrap(),
+        )
+        .unwrap();
+        let device_before = std::fs::read(dev_path(dir.path())).unwrap();
+
+        load_device_only(dir.path(), Some(PASS), true, KdfParams::MIN)
+            .err()
+            .expect("o relay selou com uma mestra inválida");
+
+        assert_still_plain_and_equal(&dev_path(dir.path()), &device_before);
+        assert_still_plain_and_equal(&id_path(dir.path()), &garbage);
     }
 
     /// O mesmo para um `device.key` inválido ao lado de uma mestra em claro válida.
