@@ -561,7 +561,7 @@ impl std::fmt::Display for ProtectCheckFailed {
                 f,
                 "{file} em claro não abre ({source}): nada foi alterado nesta execução; corrija ou restaure o arquivo"
             )
-        } else if matches!(source, kin_identity::Error::WrongPassphraseOrCorrupt) {
+        } else if matches!(source, kin_identity::Error::AlreadySealed) {
             write!(
                 f,
                 "senha errada ou {file} corrompido: nada foi alterado nesta execução"
