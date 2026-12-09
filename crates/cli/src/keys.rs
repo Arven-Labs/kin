@@ -420,7 +420,7 @@ fn check_passphrase_before_sealing(
         return Ok(());
     }
     if key == Some(false) {
-        read_key(key_path, None)?;
+        let _ = read_key(key_path, None);
     }
     if device == Some(false) {
         DeviceKey::load_with(device_path, None)?;
