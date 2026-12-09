@@ -375,7 +375,15 @@ fn protect_master_dir(
             DeviceKey::protect(device_path, pass, params)?;
         }
         if identity_path.exists() && !kin_identity::key_file_is_sealed(identity_path)? {
-            StandaloneIdentity::protect(identity_path, pass, params)?;
+            // Se o `device.key` existe, o passo acima o deixou selado (ou já estava): o erro diz isso.
+            let device_is_sealed = device_path.exists();
+            StandaloneIdentity::protect(identity_path, pass, params).map_err(|e| {
+                if device_is_sealed {
+                    second_seal_failure("device.key", "identity.key", e)
+                } else {
+                    e.into()
+                }
+            })?;
         }
     }
     Ok(())
@@ -419,23 +427,38 @@ fn check_passphrase_before_sealing(
     if key != Some(false) && device != Some(false) {
         return Ok(());
     }
+    let key_name = key_path.file_name().unwrap_or_default().to_string_lossy();
+    let failed = |file: &str, sealed: bool| {
+        let file = file.to_string();
+        move |source| -> Box<dyn std::error::Error> {
+            Box::new(ProtectCheckFailed {
+                file,
+                sealed,
+                source,
+            })
+        }
+    };
     if key == Some(false) {
-        read_key(key_path, None)?;
+        read_key(key_path, None).map_err(failed(&key_name, false))?;
     }
     if device == Some(false) {
-        DeviceKey::load_with(device_path, None)?;
+        DeviceKey::load_with(device_path, None)
+            .map(|_| ())
+            .map_err(failed("device.key", false))?;
     }
     if device == Some(true) {
-        DeviceKey::load_with(device_path, Some(pass))?;
+        DeviceKey::load_with(device_path, Some(pass))
+            .map(|_| ())
+            .map_err(failed("device.key", true))?;
     } else if key == Some(true) {
         match verifier {
-            Verifier::Everything => read_key(key_path, Some(pass))?,
+            Verifier::Everything => {
+                read_key(key_path, Some(pass)).map_err(failed(&key_name, true))?
+            }
             Verifier::DeviceKeyOnly => {
-                let name = key_path.file_name().unwrap_or_default().to_string_lossy();
-                return Err(format!(
-                    "este --data-dir tem {name} selado e device.key em claro: o relay não abre {name} e não pode conferir a senha antes de selar o device.key; rode o kin (sem --serve-relay) uma vez com --protect"
-                )
-                .into());
+                return Err(Box::new(RelayProtectRefused(format!(
+                    "este --data-dir tem {key_name} selado e device.key não selado (em claro, vazio ou truncado): o relay não abre {key_name} e não pode conferir a senha antes de selar o device.key; rode o kin (sem --serve-relay) uma vez com --protect"
+                ))));
             }
         }
     }
@@ -503,9 +526,8 @@ impl std::fmt::Display for DeviceCreationRefused {
 
 impl std::error::Error for DeviceCreationRefused {}
 
-// ESQUELETO (P31 f3/f5): tipos e funções ainda sem o comportamento; os testes novos caem por asserção.
-/// O relay com `--protect` recusou selar o `device.key` sem poder conferir a senha (P31 g1, f5).
-#[allow(dead_code)]
+/// O relay com `--protect` recusou selar o `device.key` sem poder conferir a senha (P31 g1, f5). Tipo próprio
+/// para os testes (e quem decide pelo tipo) não dependerem do texto.
 #[derive(Debug)]
 pub struct RelayProtectRefused(String);
 
@@ -517,18 +539,34 @@ impl std::fmt::Display for RelayProtectRefused {
 
 impl std::error::Error for RelayProtectRefused {}
 
-/// A conferência de antes do `--protect` falhou ao abrir `file` (P31 f3).
-#[allow(dead_code)]
+/// A conferência de antes do `--protect` falhou ao abrir `file` (P31 f3). Roda antes de qualquer escrita:
+/// "nada foi selado" vale em todos os casos. Embrulha o erro de origem (acessível por `source`).
 #[derive(Debug)]
 struct ProtectCheckFailed {
     file: String,
+    /// `true`: o arquivo está selado e não abriu com a senha digitada; `false`: está em claro e não abre.
     sealed: bool,
     source: kin_identity::Error,
 }
 
 impl std::fmt::Display for ProtectCheckFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.source)
+        let Self {
+            file,
+            sealed,
+            source,
+        } = self;
+        if *sealed {
+            write!(
+                f,
+                "senha errada ou {file} corrompido ({source}): nada foi selado"
+            )
+        } else {
+            write!(
+                f,
+                "{file} em claro não abre ({source}): nada foi selado; corrija ou restaure o arquivo"
+            )
+        }
     }
 }
 
@@ -538,14 +576,17 @@ impl std::error::Error for ProtectCheckFailed {
     }
 }
 
-/// O 2º selo falhou depois de o 1º já ter sido gravado (P31 f3).
-#[allow(dead_code)]
+/// O 2º selo falhou depois de o 1º já ter sido gravado (P31 f3): o estado é "`first` selado, `second` em
+/// claro", que repetir o `--protect` termina.
 fn second_seal_failure(
-    _first: &str,
-    _second: &str,
-    source: Box<dyn std::error::Error>,
+    first: &str,
+    second: &str,
+    source: impl std::fmt::Display,
 ) -> Box<dyn std::error::Error> {
-    source
+    format!(
+        "{first} já foi selado com a senha digitada, mas {second} não ({source}); rode --protect de novo depois de corrigir a causa"
+    )
+    .into()
 }
 
 /// O relay não confere a senha contra `key_file`; sem o `device.key` não há quem a confira. Sem senha (chaves
@@ -726,7 +767,14 @@ fn protect_primary_dir(
             DeviceKey::protect(device_path, pass, params)?;
         }
         if !kin_identity::key_file_is_sealed(key_path)? {
-            AuthorityKey::protect(key_path, pass, params)?;
+            let device_is_sealed = device_path.exists();
+            AuthorityKey::protect(key_path, pass, params).map_err(|e| {
+                if device_is_sealed {
+                    second_seal_failure("device.key", AUTHORITY_KEY_FILE, e)
+                } else {
+                    e.into()
+                }
+            })?;
         }
     }
     Ok(())
