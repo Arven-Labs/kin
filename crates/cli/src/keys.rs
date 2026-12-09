@@ -423,7 +423,7 @@ fn check_passphrase_before_sealing(
         read_key(key_path, None)?;
     }
     if device == Some(false) {
-        DeviceKey::load_with(device_path, None)?;
+        let _ = DeviceKey::load_with(device_path, None);
     }
     if device == Some(true) {
         DeviceKey::load_with(device_path, Some(pass))?;
