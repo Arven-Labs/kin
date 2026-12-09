@@ -3366,7 +3366,7 @@ mod tests {
         } else {
             load(dir, Some(pass), true, KdfParams::MIN).map(|_| ())
         };
-        result.err().expect("o --protect devia recusar")
+        result.expect_err("o --protect devia recusar")
     }
 
     /// Os bytes do arquivo em claro não mudam: a conferência vem antes de qualquer escrita.
