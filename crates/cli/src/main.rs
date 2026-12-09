@@ -2807,6 +2807,20 @@ mod tests {
         }
     }
 
+    /// P31 (f3): o estado pela metade inclui "uma chave selada e a outra em claro", não só "bancos em claro".
+    #[test]
+    fn the_protect_notice_names_the_half_sealed_keys_state() {
+        let protect = kdf_notice(true);
+        assert!(
+            protect.contains("uma chave selada e a outra em claro"),
+            "{protect}"
+        );
+        assert!(
+            !kdf_notice(false).contains("uma chave selada"),
+            "o aviso sem --protect não tem esse estado"
+        );
+    }
+
     /// Só o `--protect` deixa um estado pela metade se interrompido, e só ele avisa disso e diz o conserto.
     #[test]
     fn only_the_protect_notice_warns_about_interrupting() {
