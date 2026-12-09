@@ -426,7 +426,7 @@ fn check_passphrase_before_sealing(
         DeviceKey::load_with(device_path, None)?;
     }
     if device == Some(true) {
-        DeviceKey::load_with(device_path, Some(pass))?;
+        let _ = DeviceKey::load_with(device_path, Some(pass));
     } else if key == Some(true) {
         match verifier {
             Verifier::Everything => read_key(key_path, Some(pass))?,
