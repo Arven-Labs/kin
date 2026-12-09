@@ -495,7 +495,7 @@ fn kdf_notice(protect: bool) -> String {
     let base = "derivando a chave da senha (Argon2id); pode levar alguns segundos...";
     if protect {
         format!(
-            "{base} não interrompa: um Ctrl-C no meio deixa as chaves cifradas e os bancos em claro, ou uma chave selada e a outra em claro; se acontecer, rode --protect de novo"
+            "{base} não interrompa: um Ctrl-C no meio deixa as chaves cifradas e os bancos em claro; se acontecer, rode --protect de novo"
         )
     } else {
         base.to_string()
