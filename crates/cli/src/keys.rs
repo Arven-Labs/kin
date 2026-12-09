@@ -451,7 +451,7 @@ fn check_passphrase_before_sealing(
             }
             Verifier::DeviceKeyOnly => {
                 return Err(Box::new(RelayProtectRefused(format!(
-                    "este --data-dir tem {key_name} selado e device.key em claro: o relay não abre {key_name} e não pode conferir a senha antes de selar o device.key; rode o kin (sem --serve-relay) uma vez com --protect"
+                    "este --data-dir tem {key_name} selado e device.key selado: o relay não abre {key_name} e não pode conferir a senha antes de selar o device.key; rode o kin (sem --serve-relay) uma vez com --protect"
                 ))));
             }
         }
