@@ -3684,10 +3684,12 @@ mod tests {
     fn the_wrong_passphrase_error_names_the_sealed_file_that_did_not_open() {
         let mut wrong = Vec::new();
         let mut check = |label: &str, message: String, file: &str| {
-            for needle in [file, "senha errada", "nada foi alterado nesta execução"] {
-                if !message.contains(needle) {
-                    wrong.push(format!("{label}: falta {needle:?}: {message}"));
-                }
+            // A frase inteira do ramo: a causa raiz (`WrongPassphraseOrCorrupt`) já diz "senha errada" no
+            // próprio `Display`, então só "senha errada" passaria também sem o ramo de senha errada.
+            let branch =
+                format!("senha errada ou {file} corrompido: nada foi alterado nesta execução");
+            if !message.contains(&branch) {
+                wrong.push(format!("{label}: falta {branch:?}: {message}"));
             }
         };
 
