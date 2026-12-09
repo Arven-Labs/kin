@@ -484,7 +484,7 @@ pub fn load_device_only(
         &device_path,
         passphrase,
         protect,
-        Verifier::DeviceKeyOnly,
+        Verifier::Everything,
         params,
     )?;
     load_or_create_device(&device_path, passphrase, params)
