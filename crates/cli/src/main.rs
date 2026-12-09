@@ -489,12 +489,13 @@ fn protect_warning(relay: bool) -> String {
 }
 
 /// Aviso antes do Argon2id (P13): a derivação leva segundos de CPU sem nenhuma saída, e quem aperta
-/// Ctrl-C achando que travou, com `--protect`, deixa as chaves seladas e os bancos ainda em claro.
+/// Ctrl-C achando que travou, com `--protect`, deixa as chaves seladas e os bancos ainda em claro, ou uma chave
+/// selada e a outra em claro (P31 f3).
 fn kdf_notice(protect: bool) -> String {
     let base = "derivando a chave da senha (Argon2id); pode levar alguns segundos...";
     if protect {
         format!(
-            "{base} não interrompa: um Ctrl-C no meio deixa as chaves cifradas e os bancos em claro; se acontecer, rode --protect de novo"
+            "{base} não interrompa: um Ctrl-C no meio deixa as chaves cifradas e os bancos em claro, ou uma chave selada e a outra em claro; se acontecer, rode --protect de novo"
         )
     } else {
         base.to_string()
@@ -2805,6 +2806,20 @@ mod tests {
                 "protect={protect}: {notice}"
             );
         }
+    }
+
+    /// P31 (f3): o estado pela metade inclui "uma chave selada e a outra em claro", não só "bancos em claro".
+    #[test]
+    fn the_protect_notice_names_the_half_sealed_keys_state() {
+        let protect = kdf_notice(true);
+        assert!(
+            protect.contains("uma chave selada e a outra em claro"),
+            "{protect}"
+        );
+        assert!(
+            !kdf_notice(false).contains("uma chave selada"),
+            "o aviso sem --protect não tem esse estado"
+        );
     }
 
     /// Só o `--protect` deixa um estado pela metade se interrompido, e só ele avisa disso e diz o conserto.
