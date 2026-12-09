@@ -443,7 +443,7 @@ fn check_passphrase_before_sealing(
     if device == Some(true) {
         DeviceKey::load_with(device_path, Some(pass))
             .map(|_| ())
-            .map_err(failed("device.key", true))?;
+            .map_err(failed("identity.key", true))?;
     } else if key == Some(true) {
         match verifier {
             Verifier::Everything => {
