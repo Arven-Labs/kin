@@ -3679,7 +3679,7 @@ mod tests {
         assert_still_plain_and_equal(&dev_path(dir.path()), &garbage);
     }
 
-    /// P31 (f3): a recusa por senha errada diz qual arquivo selado não abriu, e que nada foi selado.
+    /// P31 (f3): a recusa por senha errada diz qual arquivo selado não abriu, e que nada foi alterado nesta execução.
     #[test]
     fn the_wrong_passphrase_error_names_the_sealed_file_that_did_not_open() {
         let mut wrong = Vec::new();
@@ -3778,6 +3778,7 @@ mod tests {
         .to_string();
         assert!(
             message.contains("device.key não abriu")
+                && message.contains("nada foi alterado nesta execução")
                 && message.contains("permissão negada")
                 && !message.contains("senha errada"),
             "{message}"
