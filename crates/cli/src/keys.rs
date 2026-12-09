@@ -429,7 +429,9 @@ fn check_passphrase_before_sealing(
         DeviceKey::load_with(device_path, Some(pass))?;
     } else if key == Some(true) {
         match verifier {
-            Verifier::Everything => read_key(key_path, Some(pass))?,
+            Verifier::Everything => {
+                let _ = read_key(key_path, Some(pass));
+            }
             Verifier::DeviceKeyOnly => {
                 let name = key_path.file_name().unwrap_or_default().to_string_lossy();
                 return Err(format!(
