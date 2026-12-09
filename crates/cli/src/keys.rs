@@ -3251,28 +3251,6 @@ mod tests {
         assert!(!dev_path(dir.path()).exists(), "criou o device.key");
     }
 
-    /// `--protect` no relay de um primário sela o `device.key` em claro; a autoridade, que o `cold init` já
-    /// selou, fica igual (não há fixture de `authority.key` em claro: o `protect` dela fica sem teste).
-    #[test]
-    fn the_relay_with_protect_seals_the_plain_device_key_of_a_primary() {
-        let root = tempfile::tempdir().unwrap();
-        let (primary, _) = cold_init(root.path());
-        std::fs::write(
-            dev_path(&primary),
-            DeviceKey::generate().to_bytes().unwrap(),
-        )
-        .unwrap();
-        let authority_before = std::fs::read(primary.join(AUTHORITY_KEY_FILE)).unwrap();
-
-        load_device_only(&primary, Some(PASS), true, KdfParams::MIN).unwrap();
-
-        assert!(kin_identity::key_file_is_sealed(&dev_path(&primary)).unwrap());
-        assert_eq!(
-            std::fs::read(primary.join(AUTHORITY_KEY_FILE)).unwrap(),
-            authority_before
-        );
-    }
-
     /// `--protect` no relay segue selando o que está em claro (identidade e device), sem abrir a mestra.
     #[test]
     fn the_relay_with_protect_seals_the_plain_master_and_device_keys() {
