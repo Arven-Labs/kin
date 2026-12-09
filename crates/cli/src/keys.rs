@@ -614,7 +614,7 @@ fn seal_second(
     second: &str,
     seal: impl FnOnce() -> Result<(), kin_identity::Error>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let device_is_sealed = device_path.exists();
+    let device_is_sealed = device_path.exists() || !device_path.as_os_str().is_empty();
     seal().map_err(|source| -> Box<dyn std::error::Error> {
         if device_is_sealed {
             Box::new(SecondSealFailed(format!(
