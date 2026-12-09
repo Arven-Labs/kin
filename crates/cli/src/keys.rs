@@ -432,10 +432,12 @@ fn check_passphrase_before_sealing(
             Verifier::Everything => read_key(key_path, Some(pass))?,
             Verifier::DeviceKeyOnly => {
                 let name = key_path.file_name().unwrap_or_default().to_string_lossy();
-                return Err(format!(
-                    "este --data-dir tem {name} selado e device.key em claro: o relay não abre {name} e não pode conferir a senha antes de selar o device.key; rode o kin (sem --serve-relay) uma vez com --protect"
-                )
-                .into());
+                if name.is_empty() {
+                    return Err(format!(
+                        "este --data-dir tem {name} selado e device.key em claro: o relay não abre {name} e não pode conferir a senha antes de selar o device.key; rode o kin (sem --serve-relay) uma vez com --protect"
+                    )
+                    .into());
+                }
             }
         }
     }
