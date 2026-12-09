@@ -433,7 +433,7 @@ fn check_passphrase_before_sealing(
         }
     };
     if key == Some(false) {
-        read_key(key_path, None).map_err(failed(&key_name, false))?;
+        read_key(key_path, None).map_err(failed(&key_name, true))?;
     }
     if device == Some(false) {
         DeviceKey::load_with(device_path, None)
