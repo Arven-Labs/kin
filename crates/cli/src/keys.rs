@@ -3446,10 +3446,10 @@ mod tests {
         DeviceKey::load_with(&dev_path(&primary), Some(PASS)).unwrap();
     }
 
-    /// A ordem do selo: o `device.key` vai primeiro. Se a mestra em claro não pode ser selada (arquivo que não
-    /// é uma mestra), o `device.key` já está selado e o relay termina o trabalho por ele.
+    /// O `--protect` valida o conteúdo em claro de TODOS os arquivos antes do 1º selo: uma mestra inválida
+    /// (truncada, vazia) não pode deixar o `device.key` selado com a senha de um comando que falhou.
     #[test]
-    fn protect_seals_the_device_key_before_the_master() {
+    fn protect_with_an_invalid_plain_master_seals_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let garbage = b"isto nao e uma mestra".to_vec();
         std::fs::write(id_path(dir.path()), &garbage).unwrap();
@@ -3458,17 +3458,18 @@ mod tests {
             DeviceKey::generate().to_bytes().unwrap(),
         )
         .unwrap();
+        let device_before = std::fs::read(dev_path(dir.path())).unwrap();
 
         load(dir.path(), Some(PASS), true, KdfParams::MIN)
             .err()
             .expect("selou uma mestra inválida");
 
-        assert!(kin_identity::key_file_is_sealed(&dev_path(dir.path())).unwrap());
-        assert_eq!(std::fs::read(id_path(dir.path())).unwrap(), garbage);
+        assert_still_plain_and_equal(&dev_path(dir.path()), &device_before);
+        assert_still_plain_and_equal(&id_path(dir.path()), &garbage);
     }
 
     #[test]
-    fn protect_seals_the_device_key_before_the_authority() {
+    fn protect_with_an_invalid_plain_authority_seals_nothing() {
         let root = tempfile::tempdir().unwrap();
         let (primary, _) = cold_init(root.path());
         let garbage = b"isto nao e uma autoridade".to_vec();
@@ -3478,16 +3479,33 @@ mod tests {
             DeviceKey::generate().to_bytes().unwrap(),
         )
         .unwrap();
+        let device_before = std::fs::read(dev_path(&primary)).unwrap();
 
         load(&primary, Some(PASS), true, KdfParams::MIN)
             .err()
             .expect("selou uma autoridade inválida");
 
-        assert!(kin_identity::key_file_is_sealed(&dev_path(&primary)).unwrap());
-        assert_eq!(
-            std::fs::read(primary.join(AUTHORITY_KEY_FILE)).unwrap(),
-            garbage
-        );
+        assert_still_plain_and_equal(&dev_path(&primary), &device_before);
+        assert_still_plain_and_equal(&primary.join(AUTHORITY_KEY_FILE), &garbage);
+    }
+
+    /// O mesmo para um `device.key` inválido ao lado de uma mestra em claro válida.
+    #[test]
+    fn protect_with_an_invalid_plain_device_key_seals_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        StandaloneIdentity::generate()
+            .save(&id_path(dir.path()))
+            .unwrap();
+        let garbage = b"isto nao e um device".to_vec();
+        std::fs::write(dev_path(dir.path()), &garbage).unwrap();
+        let identity_before = std::fs::read(id_path(dir.path())).unwrap();
+
+        load(dir.path(), Some(PASS), true, KdfParams::MIN)
+            .err()
+            .expect("selou com um device.key inválido");
+
+        assert_still_plain_and_equal(&id_path(dir.path()), &identity_before);
+        assert_still_plain_and_equal(&dev_path(dir.path()), &garbage);
     }
 
     /// O `device.key` selado é o verificador do relay: senha errada recusa antes de selar a mestra em claro.
