@@ -630,7 +630,7 @@ fn load_primary(
         &device_path,
         passphrase,
         protect,
-        Verifier::Everything,
+        Verifier::DeviceKeyOnly,
         params,
     )?;
     let key = AuthorityKey::load_with(&key_path, passphrase)?;
