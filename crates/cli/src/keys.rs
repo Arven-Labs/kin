@@ -371,11 +371,11 @@ fn protect_master_dir(
         // O `device.key` primeiro: uma interrupção entre os dois deixa "mestra em claro e device selado", que o
         // relay sabe terminar (o `device.key` confere a senha). Na ordem inversa sobraria "mestra selada e
         // device em claro", que o relay recusa.
-        if device_path.exists() && !kin_identity::key_file_is_sealed(device_path)? {
-            DeviceKey::protect(device_path, pass, params)?;
-        }
         if identity_path.exists() && !kin_identity::key_file_is_sealed(identity_path)? {
             StandaloneIdentity::protect(identity_path, pass, params)?;
+        }
+        if device_path.exists() && !kin_identity::key_file_is_sealed(device_path)? {
+            DeviceKey::protect(device_path, pass, params)?;
         }
     }
     Ok(())
