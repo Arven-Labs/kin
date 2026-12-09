@@ -365,8 +365,8 @@ fn protect_master_dir(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if protect {
         let pass = passphrase.ok_or("--protect exige uma senha")?;
-        check_passphrase_before_sealing(identity_path, device_path, pass, verifier, |path| {
-            StandaloneIdentity::load_with(path, Some(pass)).map(|_| ())
+        check_passphrase_before_sealing(identity_path, device_path, pass, verifier, |path, p| {
+            StandaloneIdentity::load_with(path, p).map(|_| ())
         })?;
         // O `device.key` primeiro: uma interrupção entre os dois deixa "mestra em claro e device selado", que o
         // relay sabe terminar (o `device.key` confere a senha). Na ordem inversa sobraria "mestra selada e
@@ -392,16 +392,20 @@ enum Verifier {
 
 /// Antes de selar um arquivo em claro, confere a senha digitada contra um irmão que já está selado. Sem isto,
 /// um diretório misto (um `--protect` interrompido) com a senha errada sela o arquivo em claro com ela e só
-/// depois falha ao abrir o outro, deixando duas senhas no diretório. Nada é escrito aqui.
+/// depois falha ao abrir o outro, deixando duas senhas no diretório. Também valida o conteúdo de cada arquivo
+/// em claro que vai ser selado (como `change_passphrase`: confere todos antes de gravar o primeiro), para um
+/// arquivo inválido não deixar o outro selado com a senha de um comando que falhou. Nada é escrito aqui.
 ///
 /// Só o `device.key` selado confere a senha para o relay; se o único selado é `key_path` (mestra ou
 /// autoridade), o relay recusa em vez de abri-lo.
+///
+/// `read_key` lê a mestra ou a autoridade (em claro com `None`, selada com a senha); só lê.
 fn check_passphrase_before_sealing(
     key_path: &Path,
     device_path: &Path,
     pass: &[u8],
     verifier: Verifier,
-    open_key: impl FnOnce(&Path) -> Result<(), kin_identity::Error>,
+    read_key: impl Fn(&Path, Option<&[u8]>) -> Result<(), kin_identity::Error>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let sealed = |path: &Path| -> Result<Option<bool>, Box<dyn std::error::Error>> {
         if !present(path)? {
@@ -415,11 +419,17 @@ fn check_passphrase_before_sealing(
     if key != Some(false) && device != Some(false) {
         return Ok(());
     }
+    if key == Some(false) {
+        read_key(key_path, None)?;
+    }
+    if device == Some(false) {
+        DeviceKey::load_with(device_path, None)?;
+    }
     if device == Some(true) {
         DeviceKey::load_with(device_path, Some(pass))?;
     } else if key == Some(true) {
         match verifier {
-            Verifier::Everything => open_key(key_path)?,
+            Verifier::Everything => read_key(key_path, Some(pass))?,
             Verifier::DeviceKeyOnly => {
                 let name = key_path.file_name().unwrap_or_default().to_string_lossy();
                 return Err(format!(
@@ -663,8 +673,8 @@ fn protect_primary_dir(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if protect {
         let pass = passphrase.ok_or("--protect exige uma senha")?;
-        check_passphrase_before_sealing(key_path, device_path, pass, verifier, |path| {
-            AuthorityKey::load_with(path, Some(pass)).map(|_| ())
+        check_passphrase_before_sealing(key_path, device_path, pass, verifier, |path, p| {
+            AuthorityKey::load_with(path, p).map(|_| ())
         })?;
         // O `device.key` primeiro, pelo mesmo motivo de `protect_master_dir`.
         if device_path.exists() && !kin_identity::key_file_is_sealed(device_path)? {
@@ -3274,7 +3284,8 @@ mod tests {
 
     const OTHER_PASS: &[u8] = b"a outra senha";
 
-    /// Mestra selada com `PASS` e `device.key` em claro: o estado deixado por um `--protect` interrompido.
+    /// Mestra selada com `PASS` e `device.key` em claro: um diretório misto (de uma versão antiga ou de um
+    /// backup misturado; o `--protect` atual sela o `device.key` primeiro).
     fn sealed_master_plain_device(dir: &Path) {
         StandaloneIdentity::generate()
             .save_sealed(&id_path(dir), PASS, KdfParams::MIN)
