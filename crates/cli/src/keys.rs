@@ -579,7 +579,7 @@ impl std::fmt::Display for ProtectCheckFailed {
 /// struct. O `Debug` é o texto (mesma forma de `Error: WrongPassphraseOrCorrupt` que o lab procura).
 impl std::fmt::Debug for ProtectCheckFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
+        f.write_str("ProtectCheckFailed")
     }
 }
 
