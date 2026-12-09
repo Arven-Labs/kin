@@ -368,11 +368,14 @@ fn protect_master_dir(
         check_passphrase_before_sealing(identity_path, device_path, pass, verifier, |path| {
             StandaloneIdentity::load_with(path, Some(pass)).map(|_| ())
         })?;
-        if identity_path.exists() && !kin_identity::key_file_is_sealed(identity_path)? {
-            StandaloneIdentity::protect(identity_path, pass, params)?;
-        }
+        // O `device.key` primeiro: uma interrupção entre os dois deixa "mestra em claro e device selado", que o
+        // relay sabe terminar (o `device.key` confere a senha). Na ordem inversa sobraria "mestra selada e
+        // device em claro", que o relay recusa.
         if device_path.exists() && !kin_identity::key_file_is_sealed(device_path)? {
             DeviceKey::protect(device_path, pass, params)?;
+        }
+        if identity_path.exists() && !kin_identity::key_file_is_sealed(identity_path)? {
+            StandaloneIdentity::protect(identity_path, pass, params)?;
         }
     }
     Ok(())
@@ -401,12 +404,14 @@ fn check_passphrase_before_sealing(
     open_key: impl FnOnce(&Path) -> Result<(), kin_identity::Error>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let sealed = |path: &Path| -> Result<Option<bool>, Box<dyn std::error::Error>> {
-        if !path.exists() {
+        if !present(path)? {
             return Ok(None);
         }
         Ok(Some(kin_identity::key_file_is_sealed(path)?))
     };
     let (key, device) = (sealed(key_path)?, sealed(device_path)?);
+    // Nada em claro: nada a selar, e o `load` seguinte já abre os arquivos. Evita uma derivação Argon2 a mais
+    // no `--protect` que só migra os bancos.
     if key != Some(false) && device != Some(false) {
         return Ok(());
     }
@@ -661,11 +666,12 @@ fn protect_primary_dir(
         check_passphrase_before_sealing(key_path, device_path, pass, verifier, |path| {
             AuthorityKey::load_with(path, Some(pass)).map(|_| ())
         })?;
-        if !kin_identity::key_file_is_sealed(key_path)? {
-            AuthorityKey::protect(key_path, pass, params)?;
-        }
+        // O `device.key` primeiro, pelo mesmo motivo de `protect_master_dir`.
         if device_path.exists() && !kin_identity::key_file_is_sealed(device_path)? {
             DeviceKey::protect(device_path, pass, params)?;
+        }
+        if !kin_identity::key_file_is_sealed(key_path)? {
+            AuthorityKey::protect(key_path, pass, params)?;
         }
     }
     Ok(())
@@ -3395,6 +3401,7 @@ mod tests {
         )
         .unwrap();
         let device_before = std::fs::read(dev_path(&primary)).unwrap();
+        let authority_before = std::fs::read(primary.join(AUTHORITY_KEY_FILE)).unwrap();
 
         let message = load_device_only(&primary, Some(PASS), true, KdfParams::MIN)
             .err()
@@ -3410,6 +3417,77 @@ mod tests {
             assert!(message.contains(needle), "falta {needle}: {message}");
         }
         assert_still_plain_and_equal(&dev_path(&primary), &device_before);
+        assert_eq!(
+            std::fs::read(primary.join(AUTHORITY_KEY_FILE)).unwrap(),
+            authority_before
+        );
+    }
+
+    /// Caracterização do chat (o teste do relay que fixava isto foi removido): com a senha certa o `--protect`
+    /// do primário abre a autoridade selada, sela o `device.key` e deixa a autoridade igual.
+    #[test]
+    fn protect_with_the_right_passphrase_seals_the_plain_device_key_of_a_primary() {
+        let root = tempfile::tempdir().unwrap();
+        let (primary, _) = cold_init(root.path());
+        std::fs::write(
+            dev_path(&primary),
+            DeviceKey::generate().to_bytes().unwrap(),
+        )
+        .unwrap();
+        let authority_before = std::fs::read(primary.join(AUTHORITY_KEY_FILE)).unwrap();
+
+        load(&primary, Some(PASS), true, KdfParams::MIN).unwrap();
+
+        assert!(kin_identity::key_file_is_sealed(&dev_path(&primary)).unwrap());
+        assert_eq!(
+            std::fs::read(primary.join(AUTHORITY_KEY_FILE)).unwrap(),
+            authority_before
+        );
+        DeviceKey::load_with(&dev_path(&primary), Some(PASS)).unwrap();
+    }
+
+    /// A ordem do selo: o `device.key` vai primeiro. Se a mestra em claro não pode ser selada (arquivo que não
+    /// é uma mestra), o `device.key` já está selado e o relay termina o trabalho por ele.
+    #[test]
+    fn protect_seals_the_device_key_before_the_master() {
+        let dir = tempfile::tempdir().unwrap();
+        let garbage = b"isto nao e uma mestra".to_vec();
+        std::fs::write(id_path(dir.path()), &garbage).unwrap();
+        std::fs::write(
+            dev_path(dir.path()),
+            DeviceKey::generate().to_bytes().unwrap(),
+        )
+        .unwrap();
+
+        load(dir.path(), Some(PASS), true, KdfParams::MIN)
+            .err()
+            .expect("selou uma mestra inválida");
+
+        assert!(kin_identity::key_file_is_sealed(&dev_path(dir.path())).unwrap());
+        assert_eq!(std::fs::read(id_path(dir.path())).unwrap(), garbage);
+    }
+
+    #[test]
+    fn protect_seals_the_device_key_before_the_authority() {
+        let root = tempfile::tempdir().unwrap();
+        let (primary, _) = cold_init(root.path());
+        let garbage = b"isto nao e uma autoridade".to_vec();
+        std::fs::write(primary.join(AUTHORITY_KEY_FILE), &garbage).unwrap();
+        std::fs::write(
+            dev_path(&primary),
+            DeviceKey::generate().to_bytes().unwrap(),
+        )
+        .unwrap();
+
+        load(&primary, Some(PASS), true, KdfParams::MIN)
+            .err()
+            .expect("selou uma autoridade inválida");
+
+        assert!(kin_identity::key_file_is_sealed(&dev_path(&primary)).unwrap());
+        assert_eq!(
+            std::fs::read(primary.join(AUTHORITY_KEY_FILE)).unwrap(),
+            garbage
+        );
     }
 
     /// O `device.key` selado é o verificador do relay: senha errada recusa antes de selar a mestra em claro.
