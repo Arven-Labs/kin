@@ -408,7 +408,7 @@ fn check_passphrase_before_sealing(
     read_key: impl Fn(&Path, Option<&[u8]>) -> Result<(), kin_identity::Error>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let sealed = |path: &Path| -> Result<Option<bool>, Box<dyn std::error::Error>> {
-        if !present(path)? {
+        if !path.exists() {
             return Ok(None);
         }
         Ok(Some(kin_identity::key_file_is_sealed(path)?))
