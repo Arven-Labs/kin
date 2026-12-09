@@ -416,7 +416,7 @@ fn check_passphrase_before_sealing(
     let (key, device) = (sealed(key_path)?, sealed(device_path)?);
     // Nada em claro: nada a selar, e o `load` seguinte já abre os arquivos. Evita uma derivação Argon2 a mais
     // no `--protect` que só migra os bancos.
-    if key != Some(false) && device != Some(false) {
+    if key != Some(false) || device != Some(false) {
         return Ok(());
     }
     if key == Some(false) {
