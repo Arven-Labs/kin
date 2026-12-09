@@ -489,7 +489,8 @@ fn protect_warning(relay: bool) -> String {
 }
 
 /// Aviso antes do Argon2id (P13): a derivação leva segundos de CPU sem nenhuma saída, e quem aperta
-/// Ctrl-C achando que travou, com `--protect`, deixa as chaves seladas e os bancos ainda em claro.
+/// Ctrl-C achando que travou, com `--protect`, deixa as chaves seladas e os bancos ainda em claro, ou uma chave
+/// selada e a outra em claro (P31 f3).
 fn kdf_notice(protect: bool) -> String {
     let base = "derivando a chave da senha (Argon2id); pode levar alguns segundos...";
     if protect {

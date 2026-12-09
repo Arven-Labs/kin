@@ -375,14 +375,8 @@ fn protect_master_dir(
             DeviceKey::protect(device_path, pass, params)?;
         }
         if identity_path.exists() && !kin_identity::key_file_is_sealed(identity_path)? {
-            // Se o `device.key` existe, o passo acima o deixou selado (ou já estava): o erro diz isso.
-            let device_is_sealed = device_path.exists();
-            StandaloneIdentity::protect(identity_path, pass, params).map_err(|e| {
-                if device_is_sealed {
-                    second_seal_failure("device.key", "identity.key", e)
-                } else {
-                    e.into()
-                }
+            seal_second(device_path, "identity.key", || {
+                StandaloneIdentity::protect(identity_path, pass, params)
             })?;
         }
     }
@@ -457,7 +451,7 @@ fn check_passphrase_before_sealing(
             }
             Verifier::DeviceKeyOnly => {
                 return Err(Box::new(RelayProtectRefused(format!(
-                    "este --data-dir tem {key_name} selado e device.key não selado (em claro, vazio ou truncado): o relay não abre {key_name} e não pode conferir a senha antes de selar o device.key; rode o kin (sem --serve-relay) uma vez com --protect"
+                    "este --data-dir tem {key_name} selado e device.key em claro: o relay não abre {key_name} e não pode conferir a senha antes de selar o device.key; rode o kin (sem --serve-relay) uma vez com --protect"
                 ))));
             }
         }
@@ -527,9 +521,14 @@ impl std::fmt::Display for DeviceCreationRefused {
 impl std::error::Error for DeviceCreationRefused {}
 
 /// O relay com `--protect` recusou selar o `device.key` sem poder conferir a senha (P31 g1, f5). Tipo próprio
-/// para os testes (e quem decide pelo tipo) não dependerem do texto.
-#[derive(Debug)]
+/// para os testes (e quem decide pelo tipo) não dependerem do texto. `Debug` é o texto (ver `ProtectCheckFailed`).
 pub struct RelayProtectRefused(String);
+
+impl std::fmt::Debug for RelayProtectRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 impl std::fmt::Display for RelayProtectRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -540,8 +539,9 @@ impl std::fmt::Display for RelayProtectRefused {
 impl std::error::Error for RelayProtectRefused {}
 
 /// A conferência de antes do `--protect` falhou ao abrir `file` (P31 f3). Roda antes de qualquer escrita:
-/// "nada foi selado" vale em todos os casos. Embrulha o erro de origem (acessível por `source`).
-#[derive(Debug)]
+/// "nada foi alterado" vale em todos os casos (num diretório misto de uma rodada anterior, um arquivo já pode
+/// estar selado; por isso o texto diz "nesta execução"). Embrulha o erro de origem (acessível por `source`:
+/// quem decide pelo tipo percorre a cadeia, como `assert_wrong_passphrase`).
 struct ProtectCheckFailed {
     file: String,
     /// `true`: o arquivo está selado e não abriu com a senha digitada; `false`: está em claro e não abre.
@@ -556,17 +556,30 @@ impl std::fmt::Display for ProtectCheckFailed {
             sealed,
             source,
         } = self;
-        if *sealed {
+        if !*sealed {
             write!(
                 f,
-                "senha errada ou {file} corrompido ({source}): nada foi selado"
+                "{file} em claro não abre ({source}): nada foi alterado nesta execução; corrija ou restaure o arquivo"
+            )
+        } else if matches!(source, kin_identity::Error::WrongPassphraseOrCorrupt) {
+            write!(
+                f,
+                "senha errada ou {file} corrompido: nada foi alterado nesta execução"
             )
         } else {
             write!(
                 f,
-                "{file} em claro não abre ({source}): nada foi selado; corrija ou restaure o arquivo"
+                "{file} não abriu ({source}): nada foi alterado nesta execução"
             )
         }
+    }
+}
+
+/// O `main` devolve o erro e o `Termination` o imprime com `Debug`: sem isto o usuário veria um dump da
+/// struct. O `Debug` é o texto (mesma forma de `Error: WrongPassphraseOrCorrupt` que o lab procura).
+impl std::fmt::Debug for ProtectCheckFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
     }
 }
 
@@ -576,17 +589,41 @@ impl std::error::Error for ProtectCheckFailed {
     }
 }
 
-/// O 2º selo falhou depois de o 1º já ter sido gravado (P31 f3): o estado é "`first` selado, `second` em
-/// claro", que repetir o `--protect` termina.
-fn second_seal_failure(
-    first: &str,
+/// O 2º selo falhou depois de o `device.key` já estar selado (P31 f3). `Debug` é o texto (ver `ProtectCheckFailed`).
+struct SecondSealFailed(String);
+
+impl std::fmt::Debug for SecondSealFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::fmt::Display for SecondSealFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SecondSealFailed {}
+
+/// Roda o 2º selo (mestra ou autoridade, `second`). Se ele falha e o `device.key` existe, o 1º passo o deixou
+/// selado (ou já estava, com a senha conferida): o estado é "`device.key` selado, `second` em claro", que
+/// repetir o `--protect` termina, e o erro diz isso. Sem `device.key` não houve 1º selo e o erro segue cru.
+fn seal_second(
+    device_path: &Path,
     second: &str,
-    source: impl std::fmt::Display,
-) -> Box<dyn std::error::Error> {
-    format!(
-        "{first} já foi selado com a senha digitada, mas {second} não ({source}); rode --protect de novo depois de corrigir a causa"
-    )
-    .into()
+    seal: impl FnOnce() -> Result<(), kin_identity::Error>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let device_is_sealed = device_path.exists();
+    seal().map_err(|source| -> Box<dyn std::error::Error> {
+        if device_is_sealed {
+            Box::new(SecondSealFailed(format!(
+                "device.key já foi selado com a senha digitada, mas {second} não ({source}); rode --protect de novo depois de corrigir a causa"
+            )))
+        } else {
+            source.into()
+        }
+    })
 }
 
 /// O relay não confere a senha contra `key_file`; sem o `device.key` não há quem a confira. Sem senha (chaves
@@ -767,13 +804,8 @@ fn protect_primary_dir(
             DeviceKey::protect(device_path, pass, params)?;
         }
         if !kin_identity::key_file_is_sealed(key_path)? {
-            let device_is_sealed = device_path.exists();
-            AuthorityKey::protect(key_path, pass, params).map_err(|e| {
-                if device_is_sealed {
-                    second_seal_failure("device.key", AUTHORITY_KEY_FILE, e)
-                } else {
-                    e.into()
-                }
+            seal_second(device_path, AUTHORITY_KEY_FILE, || {
+                AuthorityKey::protect(key_path, pass, params)
             })?;
         }
     }
@@ -3652,7 +3684,7 @@ mod tests {
     fn the_wrong_passphrase_error_names_the_sealed_file_that_did_not_open() {
         let mut wrong = Vec::new();
         let mut check = |label: &str, message: String, file: &str| {
-            for needle in [file, "senha errada", "nada foi selado"] {
+            for needle in [file, "senha errada", "nada foi alterado nesta execução"] {
                 if !message.contains(needle) {
                     wrong.push(format!("{label}: falta {needle:?}: {message}"));
                 }
@@ -3707,7 +3739,7 @@ mod tests {
                 std::fs::write(dev_path(dir.path()), b"").unwrap();
             }
             let message = protect_error(dir.path(), PASS, false).to_string();
-            for needle in [file, "em claro", "nada foi selado"] {
+            for needle in [file, "em claro", "nada foi alterado nesta execução"] {
                 if !message.contains(needle) {
                     wrong.push(format!("{file}: falta {needle:?}: {message}"));
                 }
@@ -3716,12 +3748,72 @@ mod tests {
                 wrong.push(format!("{file}: culpou a senha: {message}"));
             }
         }
+        // A autoridade em claro e ilegível (vazia), no chat e no relay: o nome vem do arquivo, não é fixo.
+        for relay in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (primary, _) = cold_init(root.path());
+            std::fs::write(primary.join(AUTHORITY_KEY_FILE), b"").unwrap();
+            std::fs::write(
+                dev_path(&primary),
+                DeviceKey::generate().to_bytes().unwrap(),
+            )
+            .unwrap();
+            let message = protect_error(&primary, PASS, relay).to_string();
+            if !message.contains("authority.key em claro não abre") {
+                wrong.push(format!("autoridade (relay={relay}): {message}"));
+            }
+        }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// P31 (f5): a recusa do relay tem tipo próprio e diz que "em claro" inclui vazio ou truncado.
+    /// P31 (f3): uma causa que não é senha (E/S) num arquivo selado não é chamada de "senha errada".
     #[test]
-    fn the_relay_refusal_has_its_own_type_and_names_the_empty_or_truncated_case() {
+    fn a_sealed_file_that_fails_for_another_reason_is_not_blamed_on_the_passphrase() {
+        let io = kin_identity::Error::Io(std::io::Error::other("permissão negada"));
+        let message = ProtectCheckFailed {
+            file: "device.key".into(),
+            sealed: true,
+            source: io,
+        }
+        .to_string();
+        assert!(
+            message.contains("device.key não abriu")
+                && message.contains("permissão negada")
+                && !message.contains("senha errada"),
+            "{message}"
+        );
+    }
+
+    /// O `main` devolve o erro e o `Termination` o imprime com `Debug`: o que o usuário lê tem de ser o texto.
+    #[test]
+    fn the_protect_errors_print_their_text_with_debug() {
+        let mut wrong = Vec::new();
+        let dir = tempfile::tempdir().unwrap();
+        sealed_master_plain_device(dir.path());
+        let cases = [
+            ("conferência", protect_error(dir.path(), OTHER_PASS, false)),
+            ("relay", protect_error(dir.path(), PASS, true)),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dev_path(dir.path()), b"x").unwrap();
+        let second = seal_second(&dev_path(dir.path()), "identity.key", || {
+            Err(kin_identity::Error::Io(std::io::Error::other(
+                "disco cheio",
+            )))
+        })
+        .expect_err("o 2º selo devia falhar");
+        for (label, err) in cases.into_iter().chain([("2º selo", second)]) {
+            let (debug, display) = (format!("{err:?}"), err.to_string());
+            if debug != display {
+                wrong.push(format!("{label}: Debug {debug:?} != Display {display:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// P31 (f5): a recusa do relay tem tipo próprio e diz que o `device.key` está em claro.
+    #[test]
+    fn the_relay_refusal_has_its_own_type_and_says_the_device_key_is_plain() {
         let mut wrong = Vec::new();
         let dir = tempfile::tempdir().unwrap();
         sealed_master_plain_device(dir.path());
@@ -3729,8 +3821,10 @@ mod tests {
         if err.downcast_ref::<RelayProtectRefused>().is_none() {
             wrong.push(format!("mestra: não é RelayProtectRefused: {err}"));
         }
-        if !err.to_string().contains("vazio ou truncado") {
-            wrong.push(format!("mestra: falta o caso vazio/truncado: {err}"));
+        if !err.to_string().contains("device.key em claro") {
+            wrong.push(format!(
+                "mestra: não diz que o device.key está em claro: {err}"
+            ));
         }
 
         let root = tempfile::tempdir().unwrap();
@@ -3750,19 +3844,39 @@ mod tests {
     /// P31 (f3): se o 2º selo falha depois do 1º, o erro diz o que já foi selado e como terminar.
     #[test]
     fn a_failed_second_seal_says_the_first_one_is_already_sealed() {
-        let source: Box<dyn std::error::Error> = Box::new(std::io::Error::other("disco cheio"));
-        let message = second_seal_failure("device.key", "identity.key", source).to_string();
+        let fail = || {
+            Err(kin_identity::Error::Io(std::io::Error::other(
+                "disco cheio",
+            )))
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dev_path(dir.path()), b"x").unwrap();
+        let message = seal_second(&dev_path(dir.path()), "identity.key", fail)
+            .expect_err("o 2º selo devia falhar")
+            .to_string();
 
         let mut wrong = Vec::new();
         for needle in [
             "device.key já foi selado",
-            "identity.key",
+            "mas identity.key não",
             "disco cheio",
             "--protect de novo",
         ] {
             if !message.contains(needle) {
                 wrong.push(format!("falta {needle:?}: {message}"));
             }
+        }
+        // Sem `device.key` não houve 1º selo: o erro segue cru e não afirma que algo foi selado.
+        let empty = tempfile::tempdir().unwrap();
+        let raw = seal_second(&dev_path(empty.path()), "identity.key", fail)
+            .expect_err("o 2º selo devia falhar")
+            .to_string();
+        if raw.contains("já foi selado") || !raw.contains("disco cheio") {
+            wrong.push(format!("sem device.key: {raw}"));
+        }
+        // Sucesso do 2º selo passa sem erro.
+        if seal_second(&dev_path(dir.path()), "identity.key", || Ok(())).is_err() {
+            wrong.push("o sucesso do 2º selo virou erro".into());
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
