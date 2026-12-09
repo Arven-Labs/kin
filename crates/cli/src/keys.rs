@@ -323,7 +323,7 @@ pub fn load(
         &device_path,
         passphrase,
         protect,
-        Verifier::Everything,
+        Verifier::DeviceKeyOnly,
         params,
     )?;
     // Um `device.key` que já existe confere a senha: abre-se ANTES de criar a mestra. O relay (P31 (g)) deixa
