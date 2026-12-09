@@ -447,7 +447,7 @@ fn check_passphrase_before_sealing(
     } else if key == Some(true) {
         match verifier {
             Verifier::Everything => {
-                read_key(key_path, Some(pass)).map_err(failed(&key_name, true))?
+                read_key(key_path, Some(pass)).map_err(failed("identity.key", true))?
             }
             Verifier::DeviceKeyOnly => {
                 return Err(Box::new(RelayProtectRefused(format!(
