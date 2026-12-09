@@ -618,7 +618,7 @@ fn seal_second(
     seal().map_err(|source| -> Box<dyn std::error::Error> {
         if device_is_sealed {
             Box::new(SecondSealFailed(format!(
-                "device.key já foi selado com a senha digitada, mas {second} não ({source}); rode --protect de novo depois de corrigir a causa"
+                "device.key já foi selado com a senha digitada, e {second} também ({source}); rode --protect de novo depois de corrigir a causa"
             )))
         } else {
             source.into()
