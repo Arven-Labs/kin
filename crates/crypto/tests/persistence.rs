@@ -221,8 +221,72 @@ fn reopening_refuses_a_valid_certificate_of_another_mls_key_in_the_database() {
     let swapped = ana
         .authorize_device(&other_mls.public_key(), &net, &nostr, 2_000)
         .unwrap();
+    swapped.verify().expect("o certificado trocado é válido");
     replace_stored_certificate(&db, swapped.to_bytes());
 
     let result = CryptoDevice::open(&ana, &net, &nostr, &db, 2, None);
     assert!(matches!(result, Err(Error::InvalidCredential)));
+}
+
+/// Cria o banco de `ana` e quebra a assinatura do certificado guardado.
+fn database_with_a_broken_certificate(
+    db: &std::path::Path,
+    ana: &StandaloneIdentity,
+    net: &PublicKey,
+    nostr: &NostrPublicKey,
+) {
+    let mut broken = CryptoDevice::open(ana, net, nostr, db, 1, None)
+        .unwrap()
+        .certificate()
+        .clone();
+    broken.signature[0] ^= 1;
+    replace_stored_certificate(db, broken.to_bytes());
+}
+
+/// A ordem dos checks (P31 b): outra identidade é dita antes de o certificado quebrado ser conferido.
+#[test]
+fn another_identity_is_reported_before_a_broken_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("kin.db");
+    let ana = StandaloneIdentity::generate();
+    let (net, nostr) = (key(), nostr());
+    database_with_a_broken_certificate(&db, &ana, &net, &nostr);
+
+    let other = StandaloneIdentity::generate();
+    let result = CryptoDevice::open(&other, &net, &nostr, &db, 2, None);
+    assert!(matches!(result, Err(Error::IdentityMismatch)));
+}
+
+/// A ordem dos checks (P31 b): outra chave de rede é dita antes de o certificado quebrado ser conferido.
+#[test]
+fn another_network_key_is_reported_before_a_broken_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("kin.db");
+    let ana = StandaloneIdentity::generate();
+    let (net, nostr) = (key(), nostr());
+    database_with_a_broken_certificate(&db, &ana, &net, &nostr);
+
+    let result = CryptoDevice::open(&ana, &key(), &nostr, &db, 2, None);
+    assert!(matches!(result, Err(Error::DeviceMismatch)));
+}
+
+/// A ordem dos checks (P31 b): o certificado quebrado é dito antes de a chave MLS não bater.
+#[test]
+fn a_broken_certificate_is_reported_before_another_mls_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("kin.db");
+    let ana = StandaloneIdentity::generate();
+    let (net, nostr) = (key(), nostr());
+    drop(CryptoDevice::open(&ana, &net, &nostr, &db, 1, None).unwrap());
+    let mut swapped = ana
+        .authorize_device(&DeviceKey::generate().public_key(), &net, &nostr, 2_000)
+        .unwrap();
+    swapped.signature[0] ^= 1;
+    replace_stored_certificate(&db, swapped.to_bytes());
+
+    let result = CryptoDevice::open(&ana, &net, &nostr, &db, 2, None);
+    assert!(matches!(
+        result,
+        Err(Error::Identity(kin_identity::Error::InvalidCertificate))
+    ));
 }
