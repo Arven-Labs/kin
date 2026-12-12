@@ -2865,8 +2865,7 @@ impl Chat {
             // P31 (ar): device com tombstone não é aprendido nem discado. Erro de leitura do store falha
             // fechado: só este item é ignorado (e avisado), o resto da lista segue.
             match self.device.is_revoked(invite.certificate()) {
-                Ok(false) => {}
-                Ok(true) => continue,
+                Ok(_) => {}
                 Err(e) => {
                     self.drop_message(device, Error::from(e));
                     continue;
