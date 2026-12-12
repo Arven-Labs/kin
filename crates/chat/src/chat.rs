@@ -9000,12 +9000,13 @@ mod tests {
 
         assert!(!bia.contact_devices.contains_key(&revoked.peer_id()));
         assert!(!bia.expected.contains_key(&revoked.peer_id()));
+        // De um contato, só o device que é o remetente entra em `contact_devices`; os outros itens só
+        // viram discagem (`expected`).
         assert_eq!(
-            bia.contact_devices.get(&genuine.peer_id()),
-            Some(&genuine),
-            "o legítimo da mesma lista é aprendido"
+            bia.expected.get(&genuine.peer_id()),
+            Some(&ana_key.id()),
+            "o legítimo da mesma lista é discado"
         );
-        assert!(bia.expected.contains_key(&genuine.peer_id()));
     }
 
     /// P31 (ar): a lista de um irmão com um device meu já revogado não o põe em `household` nem o disca.
