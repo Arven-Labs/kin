@@ -52,7 +52,8 @@ impl CryptoDevice {
 
     /// Device persistente: o estado MLS vive no banco SQLite em `path`. Na primeira vez gera e
     /// certifica a chave; nas seguintes recarrega a mesma (e falha se o banco é de outra identidade
-    /// ou foi criado com outra chave de rede ou Nostr). Com `key` o banco é cifrado (SQLCipher, P13); a
+    /// ou foi criado com outra chave de rede ou Nostr, ou se o certificado guardado não passa em `verify` ou
+    /// não cobre a chave MLS guardada: P31 b). Com `key` o banco é cifrado (SQLCipher, P13); a
     /// política de abertura (chave errada, ausente, banco em claro) está em [`crate::open_db`].
     pub fn open(
         identity: &dyn IdentityProvider,
@@ -164,6 +165,15 @@ impl CryptoDevice {
         }
         if &certificate.network_key != network_key || &certificate.nostr_key != nostr_key {
             return Err(Error::DeviceMismatch);
+        }
+        // O banco é só um arquivo (P31 b): o certificado é conferido a cada abertura e a chave MLS dele tem
+        // de ser a do signer guardado, como no `open_paired`. A ORDEM difere: aqui vem depois dos checks de
+        // identidade e de chaves de rede, para não esconder `IdentityMismatch` e `DeviceMismatch` (o
+        // `open_paired` verifica primeiro, e um certificado adulterado de outra identidade lá dá
+        // `InvalidCertificate`, aqui `IdentityMismatch`).
+        certificate.verify()?;
+        if certificate.signing_key != public_key_from_ed25519(signer.public())? {
+            return Err(Error::InvalidCredential);
         }
         Ok(Self::assemble(provider, signer, certificate))
     }
