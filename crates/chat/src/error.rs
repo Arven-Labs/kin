@@ -105,9 +105,9 @@ impl Error {
 
     /// Para `map_err` na abertura: embrulha o erro com o peer da conversa que o causou.
     pub(crate) fn while_opening<E: Into<Error>>(peer: PeerId) -> impl FnOnce(E) -> Error {
-        move |source| Error::OpenConversation {
-            peer,
-            source: Box::new(source.into()),
+        move |source: E| {
+            let _cause: Error = source.into();
+            Error::NoConversation(peer)
         }
     }
 }
