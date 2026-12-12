@@ -8960,6 +8960,84 @@ mod tests {
         assert!(!bia.expected.contains_key(&bia.peer_id()));
     }
 
+    /// Um convite como a `DeviceList` o carrega, para um certificado que já tem tombstone gravado em `bia`.
+    fn revoked_invite_in(bia: &mut Chat, owner: &StandaloneIdentity) -> Invite {
+        let (revocation, certificate) = revocation_by(owner);
+        bia.device.store_revocation(&revocation).unwrap();
+        assert!(bia.is_revoked(&certificate).unwrap(), "o tombstone existe");
+        Invite::new(
+            certificate,
+            vec!["/ip4/203.0.113.9/tcp/1".parse::<Multiaddr>().unwrap()],
+        )
+    }
+
+    /// P31 (ar): a lista de um contato com um device já revogado não o guarda nem o disca; o device legítimo
+    /// da mesma lista continua sendo aprendido (a recusa é por item, não da lista).
+    #[tokio::test]
+    async fn a_contacts_device_list_skips_a_revoked_device_and_keeps_the_rest() {
+        let Household {
+            mut bia,
+            ana_key,
+            ana_device: (ana_peer, mut ana_raw),
+            ..
+        } = household();
+        bia.trust(ana_key.id()).unwrap();
+        let revoked = revoked_invite_in(&mut bia, &ana_key);
+        let genuine = invite_for(&ana_key);
+
+        let wire = device_list_wire(&mut ana_raw, vec![revoked.clone(), genuine.clone()]);
+        bia.on_mls(ana_peer, &wire).unwrap();
+
+        assert!(!bia.contact_devices.contains_key(&revoked.peer_id()));
+        assert!(!bia.expected.contains_key(&revoked.peer_id()));
+        assert_eq!(
+            bia.contact_devices.get(&genuine.peer_id()),
+            Some(&genuine),
+            "o legítimo da mesma lista é aprendido"
+        );
+        assert!(bia.expected.contains_key(&genuine.peer_id()));
+    }
+
+    /// P31 (ar): a lista de um irmão com um device meu já revogado não o põe em `household` nem o disca.
+    #[tokio::test]
+    async fn a_siblings_device_list_skips_a_revoked_device_of_my_identity() {
+        let Household {
+            mut bia,
+            bia_key,
+            sibling: (sibling, mut sibling_raw),
+            ..
+        } = household();
+        let revoked = revoked_invite_in(&mut bia, &bia_key);
+        let genuine = invite_for(&bia_key);
+
+        let wire = device_list_wire(&mut sibling_raw, vec![revoked.clone(), genuine.clone()]);
+        bia.on_mls(sibling, &wire).unwrap();
+
+        assert!(!bia.household.contains_key(&revoked.peer_id()));
+        assert!(!bia.expected.contains_key(&revoked.peer_id()));
+        assert_eq!(bia.household.get(&genuine.peer_id()), Some(&genuine));
+    }
+
+    /// P31 (ar): o device de um irmão que lista um contato revogado (repasse) também é ignorado, e a
+    /// confiança herdada do irmão não é dada por causa dele.
+    #[tokio::test]
+    async fn a_sibling_relaying_a_revoked_contact_device_does_not_trust_its_owner() {
+        let Household {
+            mut bia,
+            sibling: (sibling, mut sibling_raw),
+            ..
+        } = household();
+        let dani = StandaloneIdentity::generate();
+        let revoked = revoked_invite_in(&mut bia, &dani);
+
+        let wire = device_list_wire(&mut sibling_raw, vec![revoked.clone()]);
+        bia.on_mls(sibling, &wire).unwrap();
+
+        assert!(!bia.contact_devices.contains_key(&revoked.peer_id()));
+        assert!(!bia.expected.contains_key(&revoked.peer_id()));
+        assert!(!bia.is_trusted(&dani.id()));
+    }
+
     /// 3.5 etapa 5 (auditoria I3): um item da lista não sobrescreve a identidade que EU já exigi para
     /// aquele Peer ID (ex.: por `accept`). Senão uma identidade poderia reivindicar o Peer ID de um
     /// device alheio e travar o handshake legítimo dele.
