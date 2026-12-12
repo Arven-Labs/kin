@@ -85,6 +85,11 @@ impl Invite {
         self.certificate.identity()
     }
 
+    /// Certificado (já verificado no `new` e no `from_bytes`) do device que convida.
+    pub(crate) fn certificate(&self) -> &DeviceCertificate {
+        &self.certificate
+    }
+
     /// Peer ID do device que atende pelo convite.
     pub fn peer_id(&self) -> PeerId {
         self.certificate.network_peer_id()

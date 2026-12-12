@@ -2862,6 +2862,16 @@ impl Chat {
             if device == me {
                 continue;
             }
+            // P31 (ar): device com tombstone não é aprendido nem discado. Erro de leitura do store falha
+            // fechado: só este item é ignorado (e avisado), o resto da lista segue.
+            match self.device.is_revoked(invite.certificate()) {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(e) => {
+                    self.drop_message(device, Error::from(e));
+                    continue;
+                }
+            }
             let owner = invite.identity().clone();
             // Teto de cada mapa (P24): Peer ID novo com o mapa cheio é ignorado por inteiro (nem
             // guardado, nem discado); quem já está segue sendo atualizado.
