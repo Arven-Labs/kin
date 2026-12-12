@@ -1499,10 +1499,10 @@ impl Chat {
             .certificate()
             .verify()
             .map_err(|_| Error::InvalidInvite)?;
+        self.trust(invite.identity().clone())?;
         if self.device.is_revoked(invite.certificate())? {
             return Err(Error::RevokedInvite);
         }
-        self.trust(invite.identity().clone())?;
         self.expected.insert(peer, invite.identity().clone());
         // O token do link v3 vai no `Hello` a este peer (e só a ele) até a conversa ficar pronta.
         match invite.token() {
