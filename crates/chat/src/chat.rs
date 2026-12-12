@@ -1036,8 +1036,7 @@ impl Chat {
             return Err(Error::while_opening(peer)(error));
         }
         for (peer, identity, reason) in to_drop {
-            chat.drop_peer(peer, identity, reason)
-                .map_err(Error::while_opening(peer))?;
+            chat.drop_peer(peer, identity, reason)?;
         }
         // Depois da varredura de revogados: quem foi derrubado não tem mais conversa e não é rediscado.
         chat.restore_peer_addrs();
