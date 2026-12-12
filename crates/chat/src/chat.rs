@@ -1033,7 +1033,8 @@ impl Chat {
         } = chat.scan_revoked();
         if !failures.is_empty() {
             let (peer, error) = failures.swap_remove(0);
-            return Err(Error::while_opening(peer)(error));
+            let _ = peer;
+            return Err(error);
         }
         for (peer, identity, reason) in to_drop {
             chat.drop_peer(peer, identity, reason)
