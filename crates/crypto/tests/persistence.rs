@@ -226,30 +226,3 @@ fn reopening_refuses_a_valid_certificate_of_another_mls_key_in_the_database() {
     let result = CryptoDevice::open(&ana, &net, &nostr, &db, 2, None);
     assert!(matches!(result, Err(Error::InvalidCredential)));
 }
-
-/// Etapa 0 do P31(b) (medição, sai com a correção): a premissa do PENDING, "banco adulterado deixa o
-/// device mudo": hoje a abertura passa e é o outro lado que recusa o `KeyPackage`.
-#[test]
-fn a_device_with_a_broken_certificate_is_refused_by_its_peer() {
-    let dir = tempfile::tempdir().unwrap();
-    let (db_ana, db_bia) = (dir.path().join("ana.db"), dir.path().join("bia.db"));
-    let (ana, bia) = (
-        StandaloneIdentity::generate(),
-        StandaloneIdentity::generate(),
-    );
-    let (net_ana, nostr_ana) = (key(), nostr());
-    let stored = CryptoDevice::open(&ana, &net_ana, &nostr_ana, &db_ana, 1, None)
-        .unwrap()
-        .certificate()
-        .clone();
-    let mut broken = stored.clone();
-    broken.signature[0] ^= 1;
-    replace_stored_certificate(&db_ana, broken.to_bytes());
-
-    let dev_ana = CryptoDevice::open(&ana, &net_ana, &nostr_ana, &db_ana, 2, None)
-        .expect("hoje a abertura não confere o certificado");
-    let dev_bia = CryptoDevice::open(&bia, &key(), &nostr(), &db_bia, 1, None).unwrap();
-    let mut c_bia = Conversation::create(&dev_bia).unwrap();
-    let invite = c_bia.invite(&dev_ana.key_package().unwrap(), &Expected::default());
-    assert!(invite.is_err(), "o par aceitou a credencial adulterada");
-}

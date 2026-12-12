@@ -165,6 +165,13 @@ impl CryptoDevice {
         if &certificate.network_key != network_key || &certificate.nostr_key != nostr_key {
             return Err(Error::DeviceMismatch);
         }
+        // O banco é só um arquivo (P31 b): como no `open_paired`, o certificado é conferido a cada abertura
+        // e a chave MLS dele tem de ser a do signer guardado. Depois dos checks de identidade e de chaves de
+        // rede, para não esconder `IdentityMismatch` e `DeviceMismatch`.
+        certificate.verify()?;
+        if certificate.signing_key != public_key_from_ed25519(signer.public())? {
+            return Err(Error::InvalidCredential);
+        }
         Ok(Self::assemble(provider, signer, certificate))
     }
 
