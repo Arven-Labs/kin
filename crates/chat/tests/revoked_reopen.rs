@@ -155,3 +155,62 @@ async fn reopening_fails_when_the_revocation_store_cannot_be_read() {
 
     assert!(result.is_err(), "abriu com o store ilegível");
 }
+
+/// Abre o `Chat` de `b` e devolve o erro (a abertura tem de falhar).
+fn open_error(b: &Person) -> kin_chat::Error {
+    let result = Chat::open(
+        &b.identity,
+        &b.device,
+        kin_transport::NodeConfig {
+            mdns: false,
+            ..Default::default()
+        },
+        &b.db,
+        None,
+    );
+    match result {
+        Err(error) => error,
+        Ok(_) => panic!("a abertura tinha de falhar"),
+    }
+}
+
+/// P31 (ay): o erro da reabertura diz de qual peer vem. A CLI imprime com `Debug` (o `main` devolve
+/// `Result`), então os dois textos são conferidos.
+fn assert_names_the_peer(error: &kin_chat::Error, peer: &str) {
+    let (display, debug) = (error.to_string(), format!("{error:?}"));
+    assert!(display.contains(peer), "Display sem o peer: {display}");
+    assert!(debug.contains(peer), "Debug sem o peer: {debug}");
+}
+
+/// P31 (ay): a varredura que não consegue ler o store de tombstones diz de qual conversa.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reopen_error_names_the_peer_whose_revocation_store_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (Person::new(dir.path(), "a"), Person::new(dir.path(), "b"));
+    talked_once(&a, &b).await;
+    let conn = rusqlite::Connection::open(&b.db).unwrap();
+    conn.execute_batch(
+        "DROP TABLE kin_revocations; CREATE TABLE kin_revocations (broken INTEGER);",
+    )
+    .unwrap();
+    drop(conn);
+
+    assert_names_the_peer(&open_error(&b), &a.peer_id().to_string());
+}
+
+/// P31 (ay): a derrubada que falha na reabertura diz de qual peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reopen_error_names_the_peer_that_could_not_be_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (Person::new(dir.path(), "a"), Person::new(dir.path(), "b"));
+    let certificate = talked_once(&a, &b).await;
+    store_tombstone_while_closed(&a, &b, &certificate);
+    let conn = rusqlite::Connection::open(b.db.with_extension("outbox.db")).unwrap();
+    conn.execute_batch(
+        "DROP TABLE kin_history_cursor; CREATE TABLE kin_history_cursor (broken INTEGER);",
+    )
+    .unwrap();
+    drop(conn);
+
+    assert_names_the_peer(&open_error(&b), &a.peer_id().to_string());
+}
