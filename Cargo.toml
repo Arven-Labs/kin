@@ -24,7 +24,7 @@ all = "warn"
 [workspace.dependencies]
 # Dependências externas entram aqui e são herdadas pelos crates que as usam.
 # Previstas: libp2p 0.57 (D3, transport/overlay), openmls 0.9 (D2, crypto).
-libp2p-identity = { version = "0.3", features = ["ed25519", "peerid", "rand"] }
+libp2p-identity = { version = "0.3", features = ["ed25519", "peerid", "rand", "secp256k1"] }
 thiserror = "2"
 # Chave Schnorr (BIP-340) do device para o backend Nostr (ADR 0004). libsecp256k1 em C, versão exata (cripto).
 secp256k1 = { version = "=0.30.0", default-features = false, features = ["std", "rand"] }
