@@ -202,7 +202,10 @@ fn reopening_refuses_a_certificate_with_a_broken_signature_in_the_database() {
     replace_stored_certificate(&db, broken.to_bytes());
 
     let result = CryptoDevice::open(&ana, &net, &nostr, &db, 2, None);
-    assert!(matches!(result, Err(Error::InvalidCertificate)));
+    assert!(matches!(
+        result,
+        Err(Error::Identity(kin_identity::Error::InvalidCertificate))
+    ));
 }
 
 /// P31(b): um certificado válido, da mesma identidade e das mesmas chaves de rede e Nostr, mas de outra
