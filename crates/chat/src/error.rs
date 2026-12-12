@@ -81,8 +81,8 @@ pub enum Error {
     #[error("convite vencido")]
     ExpiredInvite,
     /// `Chat::accept` de um convite cujo device tem tombstone gravado neste device (P31 B1): nada é
-    /// confiado, guardado nem discado. Vale só para este convite: outro link da mesma pessoa, de um device
-    /// sem tombstone, é aceito.
+    /// confiado, guardado nem discado. Vale para este device (qualquer link futuro dele também é recusado):
+    /// outro link da mesma pessoa, de um device sem tombstone, é aceito.
     #[error("convite de um device revogado")]
     RevokedInvite,
     /// Já há convites vivos demais (P18, ADR 0039): revogue um ou espere vencer.
