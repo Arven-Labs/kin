@@ -1486,10 +1486,21 @@ impl Chat {
     ///
     /// **Não confere validade**: ela vive só no link, e quem confere é `Invite::from_link`. Quem
     /// guardar um `Invite` e chamar `accept` depois aceita um convite que já pode ter vencido (ADR 0033).
+    ///
+    /// Confere o certificado (`Invite::new` não o confere) e recusa com `Error::RevokedInvite`, antes de
+    /// gravar qualquer coisa, o convite de um device que tem tombstone neste device (P31 B1). Erro de
+    /// leitura do store também recusa (falha fechado): nada foi gravado e a pessoa pode repetir.
     pub fn accept(&mut self, invite: &Invite) -> Result<(), Error> {
         let peer = invite.peer_id();
         if peer == self.peer_id() {
             return Err(Error::InvalidInvite);
+        }
+        invite
+            .certificate()
+            .verify()
+            .map_err(|_| Error::InvalidInvite)?;
+        if self.device.is_revoked(invite.certificate())? {
+            return Err(Error::RevokedInvite);
         }
         self.trust(invite.identity().clone())?;
         self.expected.insert(peer, invite.identity().clone());
