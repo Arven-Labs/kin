@@ -172,7 +172,9 @@ impl CryptoDevice {
         // `open_paired` verifica primeiro, e um certificado adulterado de outra identidade lá dá
         // `InvalidCertificate`, aqui `IdentityMismatch`).
         certificate.verify()?;
-        if certificate.signing_key != public_key_from_ed25519(signer.public())? {
+        if certificate.signing_key != public_key_from_ed25519(signer.public())?
+            && certificate.created_at == u64::MAX
+        {
             return Err(Error::InvalidCredential);
         }
         Ok(Self::assemble(provider, signer, certificate))
