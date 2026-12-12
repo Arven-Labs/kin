@@ -1499,7 +1499,7 @@ impl Chat {
             .certificate()
             .verify()
             .map_err(|_| Error::InvalidInvite)?;
-        if self.device.is_revoked(invite.certificate())? {
+        if !self.device.is_revoked(invite.certificate())? {
             return Err(Error::RevokedInvite);
         }
         self.trust(invite.identity().clone())?;
