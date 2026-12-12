@@ -2866,7 +2866,8 @@ impl Chat {
             // fechado: só este item é ignorado (e avisado), o resto da lista segue.
             match self.device.is_revoked(invite.certificate()) {
                 Ok(false) => {}
-                Ok(true) => continue,
+                Ok(true) if !from_sibling => continue,
+                Ok(true) => {}
                 Err(e) => {
                     self.drop_message(device, Error::from(e));
                     continue;
