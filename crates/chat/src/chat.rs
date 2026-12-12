@@ -1495,10 +1495,6 @@ impl Chat {
         if peer == self.peer_id() {
             return Err(Error::InvalidInvite);
         }
-        invite
-            .certificate()
-            .verify()
-            .map_err(|_| Error::InvalidInvite)?;
         if self.device.is_revoked(invite.certificate())? {
             return Err(Error::RevokedInvite);
         }
