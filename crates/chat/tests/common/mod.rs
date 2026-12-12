@@ -13,6 +13,23 @@ use tokio::time::timeout;
 
 pub const WAIT: Duration = Duration::from_secs(20);
 
+/// P31 (ay): o erro da reabertura vem embrulhado com o peer da conversa, e a causa continua ligada. A CLI
+/// imprime com `Debug` (o `main` devolve `Result`), então `Display` e `Debug` são conferidos.
+pub fn assert_open_error_names_the_peer(error: &kin_chat::Error, peer: &PeerId) {
+    let text = peer.to_string();
+    let (display, debug) = (error.to_string(), format!("{error:?}"));
+    assert!(display.contains(&text), "Display sem o peer: {display}");
+    assert!(debug.contains(&text), "Debug sem o peer: {debug}");
+    match error {
+        kin_chat::Error::OpenConversation { peer: named, .. } => assert_eq!(named, peer),
+        other => panic!("esperava OpenConversation, veio {other:?}"),
+    }
+    assert!(
+        std::error::Error::source(error).is_some(),
+        "a causa se perdeu"
+    );
+}
+
 /// Uma pessoa com identidade, device e banco próprios; pode "reiniciar" reabrindo o mesmo banco.
 pub struct Person {
     pub identity: StandaloneIdentity,
