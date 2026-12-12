@@ -998,9 +998,15 @@ impl Chat {
             let Ok(peer) = label.parse::<PeerId>() else {
                 continue;
             };
-            if let Some(conversation) = Conversation::load(&chat.device, &id)? {
+            if let Some(conversation) =
+                Conversation::load(&chat.device, &id).map_err(Error::while_opening(peer))?
+            {
                 // O rótulo salvo tem de bater com o Peer ID certificado do outro membro.
-                if conversation.peer_ids()? == [peer] {
+                if conversation
+                    .peer_ids()
+                    .map_err(Error::while_opening(peer))?
+                    == [peer]
+                {
                     chat.conversations.insert(peer, conversation);
                 }
             }
@@ -1008,9 +1014,14 @@ impl Chat {
         // Backfill do trinco por identidade (P30 3e-ii-b, ADR 0032): quem aceitou um v4 antes de o trinco
         // existir não tem a marca; as conversas v4 já gravadas a refazem. **Antes** da varredura: sem marcar
         // primeiro, um banco antigo responderia "não" e a conversa v3 sobreviveria. Erro falha a abertura.
-        for conversation in chat.conversations.values() {
-            for certificate in conversation.peer_certificates()? {
-                chat.device.learn_regime(&certificate)?;
+        for (peer, conversation) in &chat.conversations {
+            let certificates = conversation
+                .peer_certificates()
+                .map_err(Error::while_opening(*peer))?;
+            for certificate in certificates {
+                chat.device
+                    .learn_regime(&certificate)
+                    .map_err(Error::while_opening(*peer))?;
             }
         }
         // Um device revogado com o processo fechado (ou cuja derrubada parou no meio) não volta vivo (P30,
@@ -1021,10 +1032,12 @@ impl Chat {
             mut failures,
         } = chat.scan_revoked();
         if !failures.is_empty() {
-            return Err(failures.swap_remove(0).1);
+            let (peer, error) = failures.swap_remove(0);
+            return Err(Error::while_opening(peer)(error));
         }
         for (peer, identity, reason) in to_drop {
-            chat.drop_peer(peer, identity, reason)?;
+            chat.drop_peer(peer, identity, reason)
+                .map_err(Error::while_opening(peer))?;
         }
         // Depois da varredura de revogados: quem foi derrubado não tem mais conversa e não é rediscado.
         chat.restore_peer_addrs();

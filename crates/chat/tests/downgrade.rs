@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{
-    Person, WAIT, connect, connect_until_ready_within, listen, receive_while_driving, settle,
-    until_disconnected, wait_for,
+    Person, WAIT, assert_open_error_names_the_peer, connect, connect_until_ready_within, listen,
+    receive_while_driving, settle, until_disconnected, wait_for,
 };
 use kin_chat::{Chat, ChatEvent, MessageId};
 use kin_crypto::{Conversation, CryptoDevice, Expected, PendingDevice};
@@ -477,6 +477,46 @@ async fn reopening_fails_when_the_backfill_cannot_write_the_latch() {
     let result = Chat::open(&c.identity, &c.device, config(), &c.db, None);
 
     assert!(result.is_err(), "abriu sem gravar o trinco do backfill");
+}
+
+/// P31 (ay): a falha de gravar o trinco no backfill diz de qual peer é a conversa (site de `learn_regime`).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reopen_error_names_the_peer_when_the_backfill_cannot_write_the_latch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (m, c) = (Person::new(dir.path(), "m"), Person::new(dir.path(), "c"));
+    let p = V4::new(dir.path(), "p", &m.identity);
+    legacy_conversation_with_v4(&c, &p);
+    rusqlite::Connection::open(&c.db)
+        .unwrap()
+        .execute_batch("DROP TABLE kin_regime; CREATE TABLE kin_regime (other TEXT);")
+        .unwrap();
+
+    let Err(error) = Chat::open(&c.identity, &c.device, config(), &c.db, None) else {
+        panic!("abriu sem gravar o trinco do backfill");
+    };
+
+    assert_open_error_names_the_peer(&error, &p.key.peer_id());
+}
+
+/// P31 (ay): a falha de ler o store do trinco diz de qual peer é a conversa.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reopen_error_names_the_peer_when_the_regime_store_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (m, c) = (Person::new(dir.path(), "m"), Person::new(dir.path(), "c"));
+    {
+        let (mut chat_c, mut chat_m) = (c.open(), m.open());
+        connect(&mut chat_c, &mut chat_m).await;
+    }
+    rusqlite::Connection::open(&c.db)
+        .unwrap()
+        .execute_batch("DROP TABLE kin_regime; CREATE TABLE kin_regime (other TEXT);")
+        .unwrap();
+
+    let Err(error) = Chat::open(&c.identity, &c.device, config(), &c.db, None) else {
+        panic!("abriu com o store do trinco quebrado");
+    };
+
+    assert_open_error_names_the_peer(&error, &m.peer_id());
 }
 
 /// `M`, derrubado por downgrade, reabre e reconecta (reenviando o `Hello`): a conversa não ressuscita, nos
