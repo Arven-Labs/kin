@@ -1019,9 +1019,7 @@ impl Chat {
                 .peer_certificates()
                 .map_err(Error::while_opening(*peer))?;
             for certificate in certificates {
-                chat.device
-                    .learn_regime(&certificate)
-                    .map_err(Error::while_opening(*peer))?;
+                chat.device.learn_regime(&certificate)?;
             }
         }
         // Um device revogado com o processo fechado (ou cuja derrubada parou no meio) não volta vivo (P30,
