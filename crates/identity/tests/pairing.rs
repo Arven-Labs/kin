@@ -166,6 +166,67 @@ fn garbage_is_never_a_request() {
     assert!(PairRequest::from_bytes(&[0xff; 300]).is_err());
 }
 
+/// P31 (j): o pedido recusa chave MLS ou de rede que não seja Ed25519. A recusa vem de o `libp2p-identity`
+/// do workspace ter só a feature `ed25519` (o decodificador devolve `missing_feature` para os outros tipos),
+/// não de checagem nossa: se alguma dependência ligar `secp256k1`, `ecdsa` ou `rsa`, este teste cai.
+#[test]
+fn a_request_with_a_non_ed25519_mls_or_network_key_is_refused() {
+    // Protobuf do libp2p: `08 <tipo> 12 <len> <chave>`. Secp256k1 (tipo 2) com o gerador `G` comprimido,
+    // um ponto válido da curva: a recusa não pode vir de "bytes malformados".
+    let mut secp256k1 = vec![0x08, 0x02, 0x12, 0x21, 0x02];
+    secp256k1.extend_from_slice(&[
+        0x79, 0xBE, 0x66, 0x7E, 0xF9, 0xDC, 0xBB, 0xAC, 0x55, 0xA0, 0x62, 0x95, 0xCE, 0x87, 0x0B,
+        0x07, 0x02, 0x9B, 0xFC, 0xDB, 0x2D, 0xCE, 0x28, 0xD9, 0x59, 0xF2, 0x81, 0x5B, 0x16, 0xF8,
+        0x17, 0x98,
+    ]);
+
+    let valid = request_of(&new_device(), NONCE).to_bytes();
+    let (head, rest) = valid.split_at(4); // "KPR" | versão
+    let ed25519_len = 2 + 36;
+    assert_eq!(
+        &rest[..2],
+        &[0, 36],
+        "premissa: a chave Ed25519 tem 36 bytes de protobuf"
+    );
+    assert_eq!(
+        &rest[2..6],
+        &[0x08, 0x01, 0x12, 0x20],
+        "premissa: tipo Ed25519 (1)"
+    );
+    assert_eq!(&rest[ed25519_len..ed25519_len + 2], &[0, 36]);
+
+    let splice = |first: &[u8], second: &[u8]| {
+        let mut out = head.to_vec();
+        for field in [first, second] {
+            out.extend_from_slice(&u16::try_from(field.len()).unwrap().to_be_bytes());
+            out.extend_from_slice(field);
+        }
+        out.extend_from_slice(&rest[2 * ed25519_len..]);
+        out
+    };
+    let own = |range: std::ops::Range<usize>| rest[range].to_vec();
+    let (mls, net) = (own(2..ed25519_len), own(ed25519_len + 2..2 * ed25519_len));
+
+    // Controle: remontado com as chaves originais, o pedido é lido.
+    assert!(PairRequest::from_bytes(&splice(&mls, &net)).is_ok());
+    let mut errors = Vec::new();
+    for (name, bytes) in [
+        ("chave MLS", splice(&secp256k1, &net)),
+        ("chave de rede", splice(&mls, &secp256k1)),
+    ] {
+        if !matches!(
+            PairRequest::from_bytes(&bytes),
+            Err(Error::InvalidPairRequest)
+        ) {
+            errors.push(name);
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "aceitou chave que não é Ed25519: {errors:?}"
+    );
+}
+
 // ---- a resposta do primário ----
 
 #[test]
