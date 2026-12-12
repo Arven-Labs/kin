@@ -171,10 +171,10 @@ impl CryptoDevice {
         // identidade e de chaves de rede, para não esconder `IdentityMismatch` e `DeviceMismatch` (o
         // `open_paired` verifica primeiro, e um certificado adulterado de outra identidade lá dá
         // `InvalidCertificate`, aqui `IdentityMismatch`).
-        certificate.verify()?;
         if certificate.signing_key != public_key_from_ed25519(signer.public())? {
             return Err(Error::InvalidCredential);
         }
+        certificate.verify()?;
         Ok(Self::assemble(provider, signer, certificate))
     }
 
