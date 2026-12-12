@@ -85,6 +85,13 @@ impl Invite {
         self.certificate.identity()
     }
 
+    /// Certificado do device que convida. Verificado em `decode` (DeviceList) e em `from_link_at` (link);
+    /// **não** em `new`, que o aceita sem conferir. Quem consulta o store com ele (`is_revoked`) só pode
+    /// usar um `Invite` que veio desses dois caminhos.
+    pub(crate) fn certificate(&self) -> &DeviceCertificate {
+        &self.certificate
+    }
+
     /// Peer ID do device que atende pelo convite.
     pub fn peer_id(&self) -> PeerId {
         self.certificate.network_peer_id()
