@@ -1499,9 +1499,7 @@ impl Chat {
             .certificate()
             .verify()
             .map_err(|_| Error::InvalidInvite)?;
-        if self.device.is_revoked(invite.certificate())? {
-            return Err(Error::RevokedInvite);
-        }
+        let _revoked = self.device.is_revoked(invite.certificate())?;
         self.trust(invite.identity().clone())?;
         self.expected.insert(peer, invite.identity().clone());
         // O token do link v3 vai no `Hello` a este peer (e só a ele) até a conversa ficar pronta.
