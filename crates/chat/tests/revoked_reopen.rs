@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Person, WAIT, connect, wait_for};
+use common::{Person, WAIT, assert_open_error_names_the_peer, connect, wait_for};
 use kin_chat::{Chat, ChatEvent};
 use kin_crypto::CryptoDevice;
 use kin_identity::{DeviceCertificate, IdentityProvider};
@@ -174,14 +174,6 @@ fn open_error(b: &Person) -> kin_chat::Error {
     }
 }
 
-/// P31 (ay): o erro da reabertura diz de qual peer vem. A CLI imprime com `Debug` (o `main` devolve
-/// `Result`), então os dois textos são conferidos.
-fn assert_names_the_peer(error: &kin_chat::Error, peer: &str) {
-    let (display, debug) = (error.to_string(), format!("{error:?}"));
-    assert!(display.contains(peer), "Display sem o peer: {display}");
-    assert!(debug.contains(peer), "Debug sem o peer: {debug}");
-}
-
 /// P31 (ay): a varredura que não consegue ler o store de tombstones diz de qual conversa.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_reopen_error_names_the_peer_whose_revocation_store_cannot_be_read() {
@@ -195,7 +187,7 @@ async fn the_reopen_error_names_the_peer_whose_revocation_store_cannot_be_read()
     .unwrap();
     drop(conn);
 
-    assert_names_the_peer(&open_error(&b), &a.peer_id().to_string());
+    assert_open_error_names_the_peer(&open_error(&b), &a.peer_id());
 }
 
 /// P31 (ay): a derrubada que falha na reabertura diz de qual peer.
@@ -212,5 +204,5 @@ async fn the_reopen_error_names_the_peer_that_could_not_be_dropped() {
     .unwrap();
     drop(conn);
 
-    assert_names_the_peer(&open_error(&b), &a.peer_id().to_string());
+    assert_open_error_names_the_peer(&open_error(&b), &a.peer_id());
 }

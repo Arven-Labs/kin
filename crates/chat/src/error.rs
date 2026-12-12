@@ -19,10 +19,12 @@ pub enum Error {
     /// Ainda não há conversa E2EE com o peer (o handshake não terminou ou ele não está conectado).
     #[error("sem conversa com o peer {0}")]
     NoConversation(PeerId),
-    /// `Chat::open` não conseguiu ler ou derrubar a conversa com `peer` (store ilegível, derrubada que
-    /// falhou): sem isto o erro vinha cru e de uma conversa qualquer (P31 ay). Só a abertura embrulha: a
-    /// varredura também roda em execução, e `Chat::refunds_quota` decide pela variante `Crypto(Storage)`.
-    #[error("a conversa com o peer {peer} não pôde ser lida ao abrir: {source}")]
+    /// `Chat::open` falhou numa etapa da conversa com `peer`: ler a conversa, gravar o trinco do regime
+    /// (backfill), consultar o store de tombstones ou derrubá-la; o texto não diz qual, a causa em `source` diz
+    /// (P31 ay). Só a abertura embrulha: a varredura também roda em execução, e `on_mls` e `drop_message`
+    /// devolvem o erro cru. **Limite:** quando o store é global (tombstones, trinco), o peer citado é o
+    /// primeiro que a varredura devolveu (ordem de `HashMap`), não o único afetado; os outros erros se perdem.
+    #[error("falha ao abrir a conversa com o peer {peer}: {source}")]
     OpenConversation { peer: PeerId, source: Box<Error> },
     /// Nenhum device conhecido dessa identidade tem conversa pronta (`Chat::send_to`).
     #[error("sem conversa com a identidade {0}")]
