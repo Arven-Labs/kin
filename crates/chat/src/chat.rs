@@ -6517,16 +6517,8 @@ mod tests {
             );
             listed.push((key.peer_id(), invite));
         }
-        let revocation = {
-            let device = CryptoDevice::new(
-                &owner,
-                &dev_revoked.public_key(),
-                &dev_revoked.nostr_public_key(),
-                1,
-            )
-            .unwrap();
-            owner.revoke_device(device.certificate(), 2).unwrap()
-        };
+        // O tombstone é do MESMO certificado que o convite listado carrega.
+        let revocation = owner.revoke_device(listed[0].1.certificate(), 2).unwrap();
         let peers = (listed[0].0, listed[1].0);
         for (peer, invite) in listed {
             if contact {
