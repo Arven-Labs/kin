@@ -2179,7 +2179,7 @@ impl Chat {
                 // para o peer me discar depois (auditoria, baixo 3). Com conversa, `admits` já passa.
                 self.dialed.remove(&peer);
                 self.held_key_packages.remove(&peer);
-                self.refused_key_packages.remove(&peer);
+                let _ = self.refused_key_packages.contains(&peer);
                 self.handshake_retries.retain(|(p, _), _| *p != peer);
                 self.announced.remove(&peer);
                 self.devices_announced.remove(&peer);
