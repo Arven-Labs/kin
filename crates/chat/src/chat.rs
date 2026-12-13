@@ -5397,10 +5397,8 @@ mod tests {
         s.ana
             .on_key_package(s.b, &key_package_for(&s.dev_b, &s.z))
             .unwrap();
-        events(&mut s.ana);
 
-        s.ana.flush(s.b);
-
+        // O `ready` da conversa nova já faz o `flush` (peer desconectado: deposita), então os eventos são os dele.
         let seen = events(&mut s.ana);
         assert_eq!(s.ana.queued(&s.b), 0, "{seen:?}");
         assert!(
