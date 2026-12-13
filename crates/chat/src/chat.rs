@@ -6545,6 +6545,9 @@ mod tests {
         let revocation = owner.revoke_device(listed[0].1.certificate(), 2).unwrap();
         let peers = (listed[0].0, listed[1].0);
         for (peer, invite) in listed {
+            // Como `on_device_list` (`expected.insert(device, owner)`): o device listado e discável também fica
+            // esperado, e `knows` o admite por aí mesmo depois de sair das listas.
+            ana.expected.insert(peer, invite.identity().clone());
             if contact {
                 ana.contact_devices.insert(peer, invite);
             } else {
@@ -6618,6 +6621,41 @@ mod tests {
 
         assert_eq!(key_packages_sent_to(&ana, revoked), 0);
         assert_eq!(key_packages_sent_to(&ana, live), 1);
+    }
+
+    /// P31 (au5 c): com o device também em `expected` (como `on_device_list` o deixa), o tombstone o tira de
+    /// `knows`; o vivo da mesma identidade continua conhecido. Os dois caminhos e as duas listas.
+    #[tokio::test]
+    async fn a_revocation_makes_ana_stop_knowing_the_listed_expected_device() {
+        for (contact, local) in [(false, true), (true, true), (false, false), (true, false)] {
+            let (mut ana, revocation, (revoked, live)) = ana_with_listed_devices(contact);
+            assert!(ana.expected.contains_key(&revoked), "premissa");
+
+            if local {
+                ana.broadcast_revocation(&revocation).unwrap();
+            } else {
+                ana.on_revocation(PeerId::random(), &revocation).unwrap();
+            }
+
+            assert!(
+                !ana.knows(&revoked),
+                "contact={contact} local={local}: ainda conhecido"
+            );
+            assert!(ana.knows(&live), "contact={contact} local={local}: vivo");
+        }
+    }
+
+    /// P31 (au5 c): `expected` guarda a identidade que o dono esperava; se é de OUTRA identidade que a do
+    /// certificado revogado, o tombstone não o toca.
+    #[tokio::test]
+    async fn a_revocation_keeps_an_expected_entry_of_another_identity() {
+        let (mut ana, revocation, (revoked, _)) = ana_with_listed_devices(false);
+        let other = StandaloneIdentity::generate().id();
+        ana.expected.insert(revoked, other.clone());
+
+        ana.on_revocation(PeerId::random(), &revocation).unwrap();
+
+        assert_eq!(ana.expected.get(&revoked), Some(&other));
     }
 
     /// P31 (au): o contador é por conexão: depois de cair e reconectar, o peer volta a receber `KeyPackage`.
