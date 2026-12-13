@@ -304,7 +304,7 @@ impl Outbox {
                     message.parent.as_ref().map(|p| p.as_bytes().to_vec()),
                     message.sent_at_ms as i64,
                     message.text,
-                    destination.public_key().encode_protobuf(),
+                    Some(destination.public_key().encode_protobuf()).filter(|b| b.len() > 999),
                 ],
             )
             .map_err(Error::storage)?;
