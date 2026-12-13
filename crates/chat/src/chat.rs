@@ -6522,6 +6522,14 @@ mod tests {
     /// ainda NÃO gravado) e um 2º device vivo da mesma identidade (`live`). Os dois são menores que Ana e ficam
     /// listados (sem conversa) em `household` ou em `contact_devices`, conforme `contact`.
     fn ana_with_listed_devices(contact: bool) -> (Chat, DeviceRevocation, (PeerId, PeerId)) {
+        ana_with_listed_devices_at(contact, None)
+    }
+
+    /// Como `ana_with_listed_devices`; com `db`, o `Chat` é aberto nesse arquivo (para o teste quebrar o store).
+    fn ana_with_listed_devices_at(
+        contact: bool,
+        db: Option<&Path>,
+    ) -> (Chat, DeviceRevocation, (PeerId, PeerId)) {
         let (id_a, owner) = (
             StandaloneIdentity::generate(),
             StandaloneIdentity::generate(),
@@ -6533,7 +6541,20 @@ mod tests {
         ];
         keys.sort_by_key(|key| key.peer_id());
         let [dev_revoked, dev_live, dev_a] = keys;
-        let mut ana = chat(&id_a, &dev_a);
+        let mut ana = match db {
+            None => chat(&id_a, &dev_a),
+            Some(db) => Chat::open(
+                &id_a,
+                &dev_a,
+                NodeConfig {
+                    mdns: false,
+                    ..Default::default()
+                },
+                db,
+                None,
+            )
+            .unwrap(),
+        };
         ana.set_require_invite(true);
         ana.trust(owner.id()).unwrap();
         let mut listed = Vec::new();
@@ -6650,6 +6671,39 @@ mod tests {
             );
             assert!(ana.knows(&live), "contact={contact} local={local}: vivo");
         }
+    }
+
+    /// P31 (au5 c, d), falha fechada na leitura: com o store de tombstones ilegível não sei quem está
+    /// revogado, então a varredura **não** esquece ninguém (nem das listas, nem de `expected`) e avisa com um
+    /// `Dropped` por device listado (os dois, o revogado e o vivo). Técnica de `tests/revoked_reopen.rs`.
+    #[tokio::test]
+    async fn an_unreadable_revocation_store_forgets_no_listed_device_and_reports_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ana.db");
+        let (mut ana, _revocation, (revoked, live)) = ana_with_listed_devices_at(false, Some(&db));
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP TABLE kin_revocations; CREATE TABLE kin_revocations (broken INTEGER);",
+        )
+        .unwrap();
+        drop(conn);
+
+        ana.drop_revoked_peers();
+
+        assert!(is_listed(&ana, false, &revoked) && is_listed(&ana, false, &live));
+        assert!(ana.expected.contains_key(&revoked) && ana.expected.contains_key(&live));
+        let dropped: Vec<PeerId> = ana
+            .queue
+            .iter()
+            .filter_map(|event| match event {
+                ChatEvent::Dropped { peer, .. } => Some(*peer),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            dropped.contains(&revoked) && dropped.contains(&live),
+            "{dropped:?}"
+        );
     }
 
     /// P31 (au5 c): `expected` guarda a identidade que o dono esperava; se é de OUTRA identidade que a do
