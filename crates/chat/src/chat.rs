@@ -282,6 +282,13 @@ const STALE_RECOVERY_WINDOW: Duration = Duration::from_secs(600);
 /// conhecido para sempre.
 const RECOVERING_TTL: Duration = Duration::from_secs(24 * 3600);
 
+/// P31 (furo da fila): o texto do `SendFailed` quando a mensagem da fila foi escrita para uma identidade e a
+/// conversa com o device agora não é só com ela (hoje, só a troca por outra identidade é alcançável; mais de uma
+/// identidade ou nenhum outro membro são defesa em profundidade, cobertos pelo mesmo texto). A fila
+/// guarda "sem ack", não "não enviada": uma mensagem depositada na caixa postal, ou transmitida com o ack perdido,
+/// também chega aqui, então o texto não afirma que ela não foi entregue.
+const QUEUE_DESTINATION_CHANGED: &str = "A conversa com este device não é mais só com o destinatário original; a mensagem saiu da fila e pode já ter sido entregue";
+
 /// Quantas mensagens da outbox podem estar em voo (sem ack) por peer. É 1 de propósito: envios em
 /// paralelo seguem por substreams diferentes e a rede não garante qual chega primeiro, então o
 /// destinatário veria "dois" antes de "um". Um por vez garante a ordem (custo: uma ida e volta por
@@ -718,7 +725,8 @@ pub struct Chat {
     extra_connection: HashSet<PeerId>,
     /// Mensagens com ack recebido **dentro** da janela (`extra_connection`), por peer, com a hora do ack (P36,
     /// ADR 0044): se a conversa for refeita, voltam à outbox. Teto [`MAX_REPLAY`] por peer e [`REPLAY_MAX_AGE`].
-    replay: HashMap<PeerId, VecDeque<(Message, Instant)>>,
+    /// Cada item leva o destino que a linha tinha (`dest_identity`), para a recolocada continuar conferível (P31).
+    replay: HashMap<PeerId, VecDeque<(Message, Option<IdentityId>, Instant)>>,
     /// Mensagens recolocadas na outbox pelo reenvio: o ack delas não emite `Delivered` de novo (a aplicação já viu).
     replayed: HashSet<(PeerId, MessageId)>,
     /// Mensagens que estavam em voo para o peer quando a conversa foi refeita (P36, auditoria, médio 2): o ack
@@ -1651,7 +1659,9 @@ impl Chat {
     /// Põe `text` na outbox do peer e tenta enviar; `parent` faz a mensagem responder a outra
     /// (thread). A mensagem só é cifrada na hora de sair. Se o peer está offline, a janela está cheia
     /// ou o envio falha, chega [`ChatEvent::Queued`] e ela sai sozinha quando der; a entrega chega
-    /// depois como [`ChatEvent::Delivered`].
+    /// depois como [`ChatEvent::Delivered`]. Se, enquanto ela espera na fila (sem ack, mesmo depositada), a
+    /// conversa com o device deixar de ser só com o destinatário (P31), ela é descartada e chega
+    /// [`ChatEvent::SendFailed`].
     pub fn send(
         &mut self,
         peer: PeerId,
@@ -1801,7 +1811,10 @@ impl Chat {
         for (peer, mirror_to) in targets {
             match mirror_to {
                 Some(to) => self.outbox.enqueue_mirror(peer, message, to)?,
-                None => self.outbox.enqueue(peer, message)?,
+                None => match self.sole_identity(peer) {
+                    Some(identity) => self.outbox.enqueue_for(peer, message, &identity)?,
+                    None => self.outbox.enqueue(peer, message)?,
+                },
             }
         }
         for &(peer, _) in targets {
@@ -1826,10 +1839,14 @@ impl Chat {
         let Some(message) = entries.into_iter().find(|m| m.id == *id) else {
             return;
         };
+        // O destino também é lido do banco: erro de leitura não guarda (um destino ilegível não pode virar "sem destino").
+        let Ok(destination) = self.outbox.destination(&peer, id) else {
+            return;
+        };
         let kept = self.replay.entry(peer).or_default();
         // Poda por idade a cada entrada: numa conexão longa com a janela aberta o buffer não guarda texto velho.
-        kept.retain(|(_, acked_at)| acked_at.elapsed() <= REPLAY_MAX_AGE);
-        kept.push_back((message, Instant::now()));
+        kept.retain(|(_, _, acked_at)| acked_at.elapsed() <= REPLAY_MAX_AGE);
+        kept.push_back((message, destination, Instant::now()));
         while kept.len() > MAX_REPLAY {
             kept.pop_front();
         }
@@ -1855,11 +1872,15 @@ impl Chat {
         let Some(kept) = self.replay.remove(&peer) else {
             return;
         };
-        for (message, acked_at) in kept {
+        for (message, destination, acked_at) in kept {
             if acked_at.elapsed() > REPLAY_MAX_AGE {
                 continue;
             }
-            if let Err(e) = self.outbox.enqueue(&peer, &message) {
+            let requeued = match &destination {
+                Some(identity) => self.outbox.enqueue_for(&peer, &message, identity),
+                None => self.outbox.enqueue(&peer, &message),
+            };
+            if let Err(e) = requeued {
                 self.drop_message(peer, e);
                 continue;
             }
@@ -1953,31 +1974,85 @@ impl Chat {
 
     /// O que se cifra para `peer` por esta entrada da outbox: a mensagem comum ou, se a entrada for
     /// um espelho (3.5), o `Payload::Sent` com a identidade de destino. `Ok(None)` = não há o que
-    /// enviar e quem chama segue para a próxima entrada: a entrada já sumiu, ou o destino gravado está
+    /// enviar e quem chama segue para a próxima entrada: a entrada já sumiu; o destino gravado está
     /// corrompido (nunca será enviável: é apagada e avisada com `Dropped`, para não travar a fila
-    /// inteira do peer). `Err` só para falha do banco.
+    /// inteira do peer); ou a mensagem foi escrita para uma identidade e a conversa de agora não é só com ela
+    /// (P31: descartada com `SendFailed`). `Err` é falha do banco ou da leitura dos membros da conversa
+    /// (`peers()`): falha fechada, a fila do peer não anda até o erro passar e a entrada não é apagada.
     fn outgoing_plaintext(
         &mut self,
         peer: &PeerId,
         message: &Message,
     ) -> Result<Option<Vec<u8>>, Error> {
-        match self.outbox.entry_kind(peer, &message.id) {
-            Ok(EntryKind::Plain) => Ok(Some(message.encode())),
-            Ok(EntryKind::Mirror(to)) => Ok(Some(
+        match self.plaintext_of(peer, message) {
+            Err(Error::Malformed) => {
+                self.discard_queued(peer, &message.id)?;
+                self.drop_message(*peer, Error::Malformed);
+                Ok(None)
+            }
+            other => other,
+        }
+    }
+
+    /// O miolo de [`Self::outgoing_plaintext`]: `Err(Malformed)` é a entrada (tipo ou destino) ilegível, que quem
+    /// chama apaga.
+    fn plaintext_of(&mut self, peer: &PeerId, message: &Message) -> Result<Option<Vec<u8>>, Error> {
+        match self.outbox.entry_kind(peer, &message.id)? {
+            EntryKind::Plain => {
+                // P31: a mensagem foi escrita para uma identidade e a conversa de agora é de outra: não sai.
+                if self.queued_for_another_identity(peer, &message.id)? {
+                    self.discard_queued(peer, &message.id)?;
+                    self.queue.push_back(ChatEvent::SendFailed {
+                        peer: *peer,
+                        message: Some(message.id),
+                        reason: QUEUE_DESTINATION_CHANGED.into(),
+                    });
+                    return Ok(None);
+                }
+                Ok(Some(message.encode()))
+            }
+            EntryKind::Mirror(to) => Ok(Some(
                 Payload::Sent {
                     to,
                     message: message.clone(),
                 }
                 .encode(),
             )),
-            Ok(EntryKind::Missing) => Ok(None),
-            Err(Error::Malformed) => {
-                self.outbox.remove(peer, &message.id)?;
-                self.drop_message(*peer, Error::Malformed);
-                Ok(None)
-            }
-            Err(e) => Err(e),
+            EntryKind::Missing => Ok(None),
         }
+    }
+
+    /// P31 (furo da fila): a entrada comum `id` foi escrita para uma identidade e a conversa que existe agora com
+    /// `peer` não é só com ela. **Só confere com conversa**: sem ela (o `recover_from_stale` a tira e mantém a fila
+    /// de propósito, e o P16 a refaz) não há divergência, e a fila fica como está. Entrada sem destino (anterior ao
+    /// esquema 11) não é conferida.
+    fn queued_for_another_identity(&self, peer: &PeerId, id: &MessageId) -> Result<bool, Error> {
+        let Some(conversation) = self.conversations.get(peer) else {
+            return Ok(false);
+        };
+        let Some(written_for) = self.outbox.destination(peer, id)? else {
+            return Ok(false);
+        };
+        Ok(conversation.peers()?.as_slice() != std::slice::from_ref(&written_for))
+    }
+
+    /// Tira a entrada `(peer, id)` da fila e do estado por peer que a referencia (voo, depósito pedido, ack
+    /// tardio, reenvio do P36), para um depósito tardio não a reviver. **Não toca `pending`**: ele é por `SendId`
+    /// e não guarda o peer, e o `send_to` põe o mesmo `MessageId` na fila de cada device; limpar por id apagaria o
+    /// envio em voo de outro device (e prenderia a janela dele). Pelo envio direto a mensagem nunca está em voo
+    /// para este peer (o envio a pula antes). **Pelo depósito pode estar** (`undeposited` não filtra o voo): com o
+    /// peer recém-desconectado, o `SendFailed` do transporte que chega depois emite `Queued` de uma linha que já
+    /// saiu da fila. Não é alcançável pela troca de identidade (a conversa que muda tem de passar por uma
+    /// desconexão, e sem conversa a conferência não descarta), só por entrada corrompida com a mensagem em voo, e
+    /// o ramo `Malformed` já fazia o mesmo antes do P31. Um ack que chegasse emitiria `Delivered` (verdadeiro).
+    fn discard_queued(&mut self, peer: &PeerId, id: &MessageId) -> Result<(), Error> {
+        self.outbox.remove(peer, id)?;
+        self.leave_flight(*peer, id);
+        self.depositing
+            .retain(|_, (p, m)| !(*p == *peer && *m == *id));
+        self.late_ack.remove(&(*peer, *id));
+        self.replayed.remove(&(*peer, *id));
+        Ok(())
     }
 
     /// Envia o que está na outbox do peer, do mais antigo ao mais novo, até encher a janela
@@ -5129,6 +5204,388 @@ mod tests {
             );
         }
         eprintln!("{table}");
+    }
+
+    /// O `KeyPackage` do device `dev` com a identidade `identity` (o mesmo Peer ID, outra identidade).
+    fn key_package_for(dev: &DeviceKey, identity: &StandaloneIdentity) -> Vec<u8> {
+        CryptoDevice::new(identity, &dev.public_key(), &dev.nostr_public_key(), 1)
+            .unwrap()
+            .key_package()
+            .unwrap()
+    }
+
+    /// P31 (furo da fila): Ana (o device de menor Peer ID, que convida) conversou com `b` na identidade `x` e
+    /// deixou uma mensagem na fila. Depois a conversa sumiu como no `recover_from_stale` (conversa, estado e
+    /// grupo apagados; a fila fica) e o pino `expected`/`recovering` já venceu: nada segura a identidade.
+    struct QueueLeftBehind {
+        ana: Chat,
+        b: PeerId,
+        dev_b: DeviceKey,
+        x: StandaloneIdentity,
+        z: StandaloneIdentity,
+        id: MessageId,
+    }
+
+    fn ana_with_a_queue_for_x_and_no_conversation() -> QueueLeftBehind {
+        let (id_a, x, z) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let (dev_a, dev_b) = loop {
+            let keys = (DeviceKey::generate(), DeviceKey::generate());
+            if keys.0.peer_id() < keys.1.peer_id() {
+                break keys;
+            }
+        };
+        let b = dev_b.peer_id();
+        let mut ana = chat(&id_a, &dev_a);
+        ana.on_key_package(b, &key_package_for(&dev_b, &x)).unwrap();
+        assert_eq!(
+            ana.old_identity(&b),
+            Some(x.id()),
+            "premissa: a conversa é com X"
+        );
+        let id = ana.send(b, "para o X", None).unwrap();
+        assert_eq!(ana.queued(&b), 1, "premissa: a mensagem está na fila");
+        let conversation = ana.conversations.remove(&b).unwrap();
+        ana.forget_conversation_state(b);
+        conversation.delete().unwrap();
+        ana.recovering.remove(&b);
+        ana.expected.remove(&b);
+        events(&mut ana);
+        assert!(
+            !ana.conversations.contains_key(&b),
+            "premissa: sem conversa"
+        );
+        QueueLeftBehind {
+            ana,
+            b,
+            dev_b,
+            x,
+            z,
+            id,
+        }
+    }
+
+    fn send_failed_for(seen: &[ChatEvent], peer: PeerId, id: MessageId) -> Vec<String> {
+        seen.iter()
+            .filter_map(|event| match event {
+                ChatEvent::SendFailed {
+                    peer: p,
+                    message: Some(m),
+                    reason,
+                } if *p == peer && *m == id => Some(reason.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// P31 (furo da fila): a mensagem escrita para X não sai pela conversa que o mesmo Peer ID tiver depois com
+    /// Z. Ela é descartada da fila e a aplicação recebe `SendFailed` com o texto fixo. O envio direto é o
+    /// caminho aqui; o depósito tem teste próprio.
+    #[tokio::test]
+    async fn a_message_queued_for_x_is_not_sent_through_a_new_conversation_with_z() {
+        let mut s = ana_with_a_queue_for_x_and_no_conversation();
+        s.ana
+            .on_key_package(s.b, &key_package_for(&s.dev_b, &s.z))
+            .unwrap();
+        assert_eq!(
+            s.ana.old_identity(&s.b),
+            Some(s.z.id()),
+            "premissa: agora é Z"
+        );
+        assert_eq!(s.ana.queued(&s.b), 1, "premissa: a fila ainda tem a de X");
+        events(&mut s.ana);
+
+        connect_peer(&mut s.ana, s.b);
+
+        let seen = events(&mut s.ana);
+        assert!(
+            !s.ana.is_in_flight(&s.b, &s.id),
+            "a mensagem de X foi cifrada para Z"
+        );
+        assert_eq!(s.ana.queued(&s.b), 0, "descartada da fila");
+        assert_eq!(
+            send_failed_for(&seen, s.b, s.id),
+            vec![QUEUE_DESTINATION_CHANGED.to_string()],
+            "{seen:?}"
+        );
+    }
+
+    /// Controle: a conversa nova é com a MESMA identidade X (o P16, ou a identidade que voltou): sai normal.
+    #[tokio::test]
+    async fn a_message_queued_for_x_is_sent_through_a_new_conversation_with_x() {
+        let mut s = ana_with_a_queue_for_x_and_no_conversation();
+        s.ana
+            .on_key_package(s.b, &key_package_for(&s.dev_b, &s.x))
+            .unwrap();
+        assert_eq!(
+            s.ana.old_identity(&s.b),
+            Some(s.x.id()),
+            "premissa: de novo X"
+        );
+        events(&mut s.ana);
+
+        connect_peer(&mut s.ana, s.b);
+
+        let seen = events(&mut s.ana);
+        assert!(s.ana.is_in_flight(&s.b, &s.id), "{seen:?}");
+        assert!(send_failed_for(&seen, s.b, s.id).is_empty(), "{seen:?}");
+    }
+
+    /// Limite escrito: a linha sem destino (anterior ao esquema 11, ou escrita sem conversa de uma só identidade)
+    /// segue como antes, sem conferência.
+    #[tokio::test]
+    async fn a_queued_message_without_a_destination_is_sent_as_before() {
+        let mut s = ana_with_a_queue_for_x_and_no_conversation();
+        s.ana.outbox.remove(&s.b, &s.id).unwrap();
+        let old = Message::new("antiga".into(), None);
+        s.ana.outbox.enqueue(&s.b, &old).unwrap();
+        assert_eq!(s.ana.outbox.destination(&s.b, &old.id).unwrap(), None);
+        s.ana
+            .on_key_package(s.b, &key_package_for(&s.dev_b, &s.z))
+            .unwrap();
+        events(&mut s.ana);
+
+        connect_peer(&mut s.ana, s.b);
+
+        let seen = events(&mut s.ana);
+        assert!(s.ana.is_in_flight(&s.b, &old.id), "{seen:?}");
+        assert!(send_failed_for(&seen, s.b, old.id).is_empty(), "{seen:?}");
+    }
+
+    /// Sem conversa a fila fica intacta: `sole_identity` é `None` e isso NÃO é divergência (o P9 c mantém a fila
+    /// de propósito, e o P16 a entrega pela conversa refeita). Verde de primeira: guarda contra a conferência
+    /// que apaga a fila quando não há conversa.
+    #[tokio::test]
+    async fn a_queue_without_a_conversation_is_left_alone() {
+        let mut s = ana_with_a_queue_for_x_and_no_conversation();
+
+        connect_peer(&mut s.ana, s.b);
+        s.ana.handle(NodeEvent::PeerDisconnected(s.b));
+        connect_peer(&mut s.ana, s.b);
+
+        let seen = events(&mut s.ana);
+        assert_eq!(s.ana.queued(&s.b), 1, "a fila não é tocada");
+        assert!(send_failed_for(&seen, s.b, s.id).is_empty(), "{seen:?}");
+        assert!(!s.ana.is_in_flight(&s.b, &s.id));
+    }
+
+    /// Um destino gravado que não decodifica nunca será conferível: a entrada é apagada e avisada com `Dropped`,
+    /// como o espelho corrompido, em vez de travar a fila do peer.
+    #[tokio::test]
+    async fn a_queued_message_with_an_unreadable_destination_is_dropped() {
+        let mut s = ana_with_a_queue_for_x_and_no_conversation();
+        // Só esta linha está na fila (a premissa do cenário): o destino nela não decodifica.
+        s.ana
+            .outbox
+            .run_sql("UPDATE kin_outbox SET dest_identity = X'00FF'");
+        s.ana
+            .on_key_package(s.b, &key_package_for(&s.dev_b, &s.x))
+            .unwrap();
+        events(&mut s.ana);
+
+        connect_peer(&mut s.ana, s.b);
+
+        let seen = events(&mut s.ana);
+        assert_eq!(s.ana.queued(&s.b), 0, "{seen:?}");
+        assert!(!s.ana.is_in_flight(&s.b, &s.id));
+        assert!(
+            seen.iter()
+                .any(|e| matches!(e, ChatEvent::Dropped { peer, .. } if *peer == s.b)),
+            "{seen:?}"
+        );
+    }
+
+    /// O caminho do depósito na caixa postal confere igual ao do envio direto: com o peer desconectado e uma
+    /// caixa postal, a mensagem de X não é depositada para Z.
+    #[tokio::test]
+    async fn a_message_queued_for_x_is_not_deposited_for_a_new_conversation_with_z() {
+        let mut s = ana_with_a_queue_for_x_and_no_conversation();
+        let relay = MemoryRelay::default();
+        let own = s.ana.peer_id();
+        s.ana.set_mailbox(MemoryMailbox::new(&relay, own));
+        s.ana
+            .on_key_package(s.b, &key_package_for(&s.dev_b, &s.z))
+            .unwrap();
+
+        // O `ready` da conversa nova já faz o `flush` (peer desconectado: deposita), então os eventos são os dele.
+        let seen = events(&mut s.ana);
+        assert_eq!(s.ana.queued(&s.b), 0, "{seen:?}");
+        assert!(
+            !s.ana
+                .depositing
+                .values()
+                .any(|(p, m)| *p == s.b && *m == s.id),
+            "a mensagem de X foi cifrada para Z e pedida à caixa postal"
+        );
+        assert_eq!(
+            send_failed_for(&seen, s.b, s.id),
+            vec![QUEUE_DESTINATION_CHANGED.to_string()],
+            "{seen:?}"
+        );
+    }
+
+    /// Defesa em profundidade, não um caso alcançável hoje (`MAX_MEMBERS` é 2 e o chat convida uma vez por
+    /// `create`): a conversa com o device passa a ter X **e** Z. A mensagem escrita só para X não sai (o texto
+    /// em claro iria também para Z). A conferência é a igualdade de `peers()` com `[X]`; `[Z]` sozinho não exerce
+    /// o ramo de dois membros, e `peers()` vem na ordem das folhas, então os dois pedidos de convite entram.
+    async fn a_queue_for_x_meets_a_group_of(z_first: bool) {
+        let mut s = ana_with_a_queue_for_x_and_no_conversation();
+        let dev_c = DeviceKey::generate();
+        let mut group = Conversation::create(&s.ana.device).unwrap();
+        let packages = [
+            key_package_for(&s.dev_b, &s.x),
+            key_package_for(&dev_c, &s.z),
+        ];
+        let order: [usize; 2] = if z_first { [1, 0] } else { [0, 1] };
+        for i in order {
+            group.invite(&packages[i], &Expected::default()).unwrap();
+        }
+        let members = group.peers().unwrap();
+        assert_eq!(members.len(), 2, "premissa: dois outros lados");
+        assert_eq!(
+            members.first() == Some(&s.x.id()),
+            !z_first,
+            "premissa: a ordem das folhas é a dos convites"
+        );
+        s.ana.conversations.insert(s.b, group);
+        events(&mut s.ana);
+
+        connect_peer(&mut s.ana, s.b);
+
+        let seen = events(&mut s.ana);
+        assert!(!s.ana.is_in_flight(&s.b, &s.id), "{seen:?}");
+        assert_eq!(s.ana.queued(&s.b), 0, "{seen:?}");
+        assert_eq!(
+            send_failed_for(&seen, s.b, s.id),
+            vec![QUEUE_DESTINATION_CHANGED.to_string()],
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_queued_for_x_is_not_sent_through_a_conversation_with_x_then_z() {
+        a_queue_for_x_meets_a_group_of(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_message_queued_for_x_is_not_sent_through_a_conversation_with_z_then_x() {
+        a_queue_for_x_meets_a_group_of(true).await;
+    }
+
+    /// O descarte de uma entrada da fila não toca o envio em voo de OUTRO peer com o mesmo `MessageId` (o
+    /// `send_to` põe o mesmo id na fila de cada device): o `pending` não guarda o peer, então limpar por id
+    /// prenderia a janela de envio do outro device.
+    #[tokio::test]
+    async fn discarding_a_queued_message_keeps_the_pending_send_of_another_peer_with_the_same_id() {
+        let mut s = ana_with_a_queue_for_x_and_no_conversation();
+        let other_send = s.ana.node.send(PeerId::random(), Vec::new());
+        s.ana.pending.insert(other_send, Some(s.id));
+        s.ana
+            .on_key_package(s.b, &key_package_for(&s.dev_b, &s.z))
+            .unwrap();
+
+        connect_peer(&mut s.ana, s.b);
+
+        assert_eq!(s.ana.queued(&s.b), 0, "premissa: a entrada foi descartada");
+        assert_eq!(
+            s.ana.pending.get(&other_send),
+            Some(&Some(s.id)),
+            "o envio em voo do outro peer foi apagado"
+        );
+    }
+
+    /// O descarte limpa tudo o que referencia `(peer, id)`: voo, depósito pedido, ack tardio e reenvio do P36; e só
+    /// isso (o mesmo id em outro peer fica, e outro id do mesmo peer também). Caracterização: o descarte pelo
+    /// caminho comum nunca chega com a mensagem em voo (o envio a pula), então só a chamada direta exerce cada
+    /// braço. **Limite: a fiação (`plaintext_of` chama `discard_queued`, e não só `outbox.remove`) não é provada
+    /// por este teste**, porque nenhum caminho alcançável monta esse estado antes do descarte.
+    #[tokio::test]
+    async fn discarding_a_queued_message_clears_every_trace_of_it_for_that_peer_only() {
+        let mut s = ana_with_a_queue_for_x_and_no_conversation();
+        let other = PeerId::random();
+        let keep = Message::new("outra do mesmo peer".into(), None).id;
+        for peer in [s.b, other] {
+            s.ana.in_flight.entry(peer).or_default().insert(s.id);
+            s.ana
+                .depositing
+                .insert(DepositId(if peer == s.b { 1 } else { 2 }), (peer, s.id));
+            s.ana.late_ack.insert((peer, s.id));
+            s.ana.replayed.insert((peer, s.id));
+        }
+        s.ana.in_flight.entry(s.b).or_default().insert(keep);
+        s.ana.depositing.insert(DepositId(3), (s.b, keep));
+        s.ana.late_ack.insert((s.b, keep));
+        s.ana.replayed.insert((s.b, keep));
+
+        s.ana.discard_queued(&s.b, &s.id).unwrap();
+
+        assert!(
+            s.ana.is_in_flight(&s.b, &keep),
+            "outro id do mesmo peer: voo"
+        );
+        assert!(
+            s.ana
+                .depositing
+                .values()
+                .any(|(p, m)| *p == s.b && *m == keep),
+            "outro id do mesmo peer: depósito"
+        );
+        assert!(
+            s.ana.late_ack.contains(&(s.b, keep)),
+            "outro id do mesmo peer: ack tardio"
+        );
+        assert!(
+            s.ana.replayed.contains(&(s.b, keep)),
+            "outro id do mesmo peer: reenvio"
+        );
+        assert_eq!(s.ana.queued(&s.b), 0);
+        assert!(!s.ana.is_in_flight(&s.b, &s.id), "voo");
+        assert!(
+            !s.ana
+                .depositing
+                .values()
+                .any(|(p, m)| *p == s.b && *m == s.id),
+            "depósito pedido"
+        );
+        assert!(!s.ana.late_ack.contains(&(s.b, s.id)), "ack tardio");
+        assert!(!s.ana.replayed.contains(&(s.b, s.id)), "reenvio do P36");
+        assert!(s.ana.is_in_flight(&other, &s.id), "voo do outro peer");
+        assert!(
+            s.ana.depositing.values().any(|(p, _)| *p == other),
+            "depósito do outro peer"
+        );
+        assert!(s.ana.late_ack.contains(&(other, s.id)), "ack do outro peer");
+        assert!(
+            s.ana.replayed.contains(&(other, s.id)),
+            "reenvio do outro peer"
+        );
+    }
+
+    /// P36 (I2 do auditor): o reenvio da janela da conexão extra recoloca a mensagem na fila ANTES de a conversa
+    /// nova estar pronta; a linha recolocada leva o destino que a original tinha, senão o P36 geraria linhas sem
+    /// destino (sem conferência) indefinidamente.
+    #[tokio::test]
+    async fn a_message_put_back_by_the_replay_keeps_the_identity_it_was_written_for() {
+        let mut s = ana_with_a_queue_for_x_and_no_conversation();
+        assert_eq!(
+            s.ana.outbox.destination(&s.b, &s.id).unwrap(),
+            Some(s.x.id()),
+            "premissa: a original foi escrita para X"
+        );
+
+        s.ana.keep_for_replay(s.b, &s.id);
+        s.ana.outbox.remove(&s.b, &s.id).unwrap();
+        assert_eq!(s.ana.queued(&s.b), 0, "premissa: o ack tirou da fila");
+        s.ana.requeue_kept(s.b, true);
+
+        assert_eq!(s.ana.queued(&s.b), 1, "premissa: voltou à fila");
+        assert_eq!(
+            s.ana.outbox.destination(&s.b, &s.id).unwrap(),
+            Some(s.x.id())
+        );
     }
 
     /// Estoura o teto do buffer com mensagens de época futura (o commit nunca chega): devolve o `Stale`.
@@ -9073,7 +9530,7 @@ mod tests {
             .checked_sub(REPLAY_MAX_AGE + Duration::from_secs(1))
             .unwrap();
         if let Some(queue) = ana.replay.get_mut(&b) {
-            queue.front_mut().unwrap().1 = old;
+            queue.front_mut().unwrap().2 = old;
         }
         reset_conversation(&mut ana, b, &key_package);
         assert_eq!(outbox_texts(&ana, b), ["nova"]);
