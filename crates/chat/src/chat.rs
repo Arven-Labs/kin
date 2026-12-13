@@ -6487,6 +6487,123 @@ mod tests {
         assert_eq!(key_packages_sent_to(&ana, peer), 0);
     }
 
+    /// P31 (au5 c, d): Ana (maior Peer ID, aceita `owner`), o tombstone de um device de `owner` (`revoked`,
+    /// ainda NÃO gravado) e um 2º device vivo da mesma identidade (`live`). Os dois são menores que Ana e ficam
+    /// listados (sem conversa) em `household` ou em `contact_devices`, conforme `contact`.
+    fn ana_with_listed_devices(contact: bool) -> (Chat, DeviceRevocation, (PeerId, PeerId)) {
+        let (id_a, owner) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let mut keys = [
+            DeviceKey::generate(),
+            DeviceKey::generate(),
+            DeviceKey::generate(),
+        ];
+        keys.sort_by_key(|key| key.peer_id());
+        let [dev_revoked, dev_live, dev_a] = keys;
+        let mut ana = chat(&id_a, &dev_a);
+        ana.set_require_invite(true);
+        ana.trust(owner.id()).unwrap();
+        let mut listed = Vec::new();
+        for key in [&dev_revoked, &dev_live] {
+            let device =
+                CryptoDevice::new(&owner, &key.public_key(), &key.nostr_public_key(), 1).unwrap();
+            let certificate =
+                DeviceCertificate::from_bytes(&device.certificate().to_bytes()).unwrap();
+            let invite = Invite::new(
+                certificate,
+                vec!["/ip4/203.0.113.1/tcp/1".parse::<Multiaddr>().unwrap()],
+            );
+            listed.push((key.peer_id(), invite));
+        }
+        let revocation = {
+            let device = CryptoDevice::new(
+                &owner,
+                &dev_revoked.public_key(),
+                &dev_revoked.nostr_public_key(),
+                1,
+            )
+            .unwrap();
+            owner.revoke_device(device.certificate(), 2).unwrap()
+        };
+        let peers = (listed[0].0, listed[1].0);
+        for (peer, invite) in listed {
+            if contact {
+                ana.contact_devices.insert(peer, invite);
+            } else {
+                ana.household.insert(peer, invite);
+            }
+            assert!(ana.knows(&peer), "premissa: o device listado é conhecido");
+        }
+        (ana, revocation, peers)
+    }
+
+    fn is_listed(ana: &Chat, contact: bool, peer: &PeerId) -> bool {
+        if contact {
+            ana.contact_devices.contains_key(peer)
+        } else {
+            ana.household.contains_key(peer)
+        }
+    }
+
+    /// P31 (au5 c, d): o `/revoke` local (`broadcast_revocation`) esquece o device revogado que só estava
+    /// listado (sem conversa), e deixa o vivo da mesma identidade.
+    #[tokio::test]
+    async fn a_local_revocation_forgets_the_listed_device_in_the_household() {
+        let (mut ana, revocation, (revoked, live)) = ana_with_listed_devices(false);
+
+        ana.broadcast_revocation(&revocation).unwrap();
+
+        assert!(!is_listed(&ana, false, &revoked));
+        assert!(is_listed(&ana, false, &live));
+    }
+
+    #[tokio::test]
+    async fn a_local_revocation_forgets_the_listed_device_in_the_contact_devices() {
+        let (mut ana, revocation, (revoked, live)) = ana_with_listed_devices(true);
+
+        ana.broadcast_revocation(&revocation).unwrap();
+
+        assert!(!is_listed(&ana, true, &revoked));
+        assert!(is_listed(&ana, true, &live));
+    }
+
+    /// P31 (au5 c): o mesmo, com o tombstone recebido de outro peer (`on_revocation`).
+    #[tokio::test]
+    async fn a_received_revocation_forgets_the_listed_device_in_the_household() {
+        let (mut ana, revocation, (revoked, live)) = ana_with_listed_devices(false);
+
+        ana.on_revocation(PeerId::random(), &revocation).unwrap();
+
+        assert!(!is_listed(&ana, false, &revoked));
+        assert!(is_listed(&ana, false, &live));
+    }
+
+    #[tokio::test]
+    async fn a_received_revocation_forgets_the_listed_device_in_the_contact_devices() {
+        let (mut ana, revocation, (revoked, live)) = ana_with_listed_devices(true);
+
+        ana.on_revocation(PeerId::random(), &revocation).unwrap();
+
+        assert!(!is_listed(&ana, true, &revoked));
+        assert!(is_listed(&ana, true, &live));
+    }
+
+    /// P31 (au5 c): depois do tombstone, um `Hello` sem certificado do device revogado só listado não recebe
+    /// `KeyPackage` (hoje `knows` o admite), e o do device vivo da mesma identidade recebe (controle).
+    #[tokio::test]
+    async fn a_hello_from_a_revoked_listed_device_gets_no_key_package() {
+        let (mut ana, revocation, (revoked, live)) = ana_with_listed_devices(false);
+        ana.on_revocation(PeerId::random(), &revocation).unwrap();
+
+        ana.on_hello(revoked, None, None, None).unwrap();
+        ana.on_hello(live, None, None, None).unwrap();
+
+        assert_eq!(key_packages_sent_to(&ana, revoked), 0);
+        assert_eq!(key_packages_sent_to(&ana, live), 1);
+    }
+
     /// P31 (au): o contador é por conexão: depois de cair e reconectar, o peer volta a receber `KeyPackage`.
     #[tokio::test]
     async fn the_count_starts_over_after_the_peer_reconnects() {
