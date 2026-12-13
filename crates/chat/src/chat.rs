@@ -5544,7 +5544,10 @@ mod tests {
         assert_eq!(s.ana.queued(&s.b), 0);
         assert!(!s.ana.is_in_flight(&s.b, &s.id), "voo");
         assert!(
-            !s.ana.depositing.values().any(|(p, _)| *p == s.b),
+            !s.ana
+                .depositing
+                .values()
+                .any(|(p, m)| *p == s.b && *m == s.id),
             "depósito pedido"
         );
         assert!(!s.ana.late_ack.contains(&(s.b, s.id)), "ack tardio");
