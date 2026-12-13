@@ -2423,7 +2423,7 @@ impl Chat {
         if let Some(certificate) = certificate {
             // P31 (au3): device com tombstone é ignorado em silêncio, sem `KeyPackage` nem identidade
             // guardada (o portão admitiria o device pela identidade, que continua aceita).
-            if !self.note_hello_identity(peer, &certificate)? {
+            if !self.note_hello_identity(peer, &certificate)? && peer == self.peer_id() {
                 return Ok(());
             }
             introduced = true;
