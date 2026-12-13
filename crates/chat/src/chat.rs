@@ -2421,7 +2421,11 @@ impl Chat {
         // Um certificado inválido, ou de outro Peer ID, é recusado inteiro (nem o token vale): quem o manda
         // está forjando ou com defeito.
         if let Some(certificate) = certificate {
-            self.note_hello_identity(peer, &certificate)?;
+            // P31 (au3): device com tombstone é ignorado em silêncio, sem `KeyPackage` nem identidade
+            // guardada (o portão admitiria o device pela identidade, que continua aceita).
+            if !self.note_hello_identity(peer, &certificate)? {
+                return Ok(());
+            }
             introduced = true;
         }
         if let Some(token) = token {
@@ -2521,18 +2525,24 @@ impl Chat {
 
     /// O `Hello` de `peer` trouxe `certificate`. Só vale se a cadeia confere (`verify`) e o Peer ID de rede
     /// certificado é o da conexão, que o libp2p já autenticou: sem isso, qualquer um repetiria o certificado
-    /// de uma identidade confiável. Guarda a identidade para o portão (`admits`). Não confere revogação:
-    /// isso é do `Conversation::invite`/`join`, que vêm depois do portão.
-    fn note_hello_identity(&mut self, peer: PeerId, certificate: &[u8]) -> Result<(), Error> {
+    /// de uma identidade confiável. Guarda a identidade para o portão (`admits`).
+    ///
+    /// Devolve `false` se o certificado tem tombstone (P31 au3): nada é guardado e o chamador ignora o
+    /// `Hello`. Erro de leitura do store falha fechado (`Err`). A revogação também é conferida depois, no
+    /// `Conversation::invite`/`join`.
+    fn note_hello_identity(&mut self, peer: PeerId, certificate: &[u8]) -> Result<bool, Error> {
         let certificate =
             DeviceCertificate::from_bytes(certificate).map_err(|_| Error::Malformed)?;
         if certificate.verify().is_err() || certificate.network_peer_id() != peer {
             return Err(Error::Malformed);
         }
+        if self.device.is_revoked(&certificate)? {
+            return Ok(false);
+        }
         // Com pedido pendente ou aprovado, a identidade que o dono viu é a que vale: um 2º `Hello` com outro
         // certificado do mesmo Peer ID não a troca (P18 d, auditoria, baixo 1).
         if self.pending_approval.contains_key(&peer) || self.approved.contains(&peer) {
-            return Ok(());
+            return Ok(true);
         }
         if self.hello_identity.contains_key(&peer)
             || self.hello_identity.len() < MAX_HELD_KEY_PACKAGES
@@ -2540,7 +2550,7 @@ impl Chat {
             self.hello_identity
                 .insert(peer, certificate.identity().clone());
         }
-        Ok(())
+        Ok(true)
     }
 
     /// O `Hello` de `peer` trouxe `token`. Se é de um convite meu ainda vivo: quem **já é contato** (já tem
@@ -6415,6 +6425,66 @@ mod tests {
         send_hellos(&mut ana, peers[0], 1);
 
         assert_eq!(key_packages_sent_to(&ana, peers[0]), 1);
+    }
+
+    /// Ana (maior Peer ID, aceita a identidade `owner`) e o `Hello` do device menor `peer`, com o certificado
+    /// de `owner` (em bytes). Com `revoked`, Ana já tem o tombstone desse certificado (premissa conferida).
+    fn ana_and_hello_certificate(require_invite: bool, revoked: bool) -> (Chat, PeerId, Vec<u8>) {
+        let (id_a, owner) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let mut keys = [DeviceKey::generate(), DeviceKey::generate()];
+        keys.sort_by_key(|key| key.peer_id());
+        let [dev_b, dev_a] = keys;
+        let mut ana = chat(&id_a, &dev_a);
+        ana.set_require_invite(require_invite);
+        ana.trust(owner.id()).unwrap();
+        let device =
+            CryptoDevice::new(&owner, &dev_b.public_key(), &dev_b.nostr_public_key(), 1).unwrap();
+        let certificate = device.certificate();
+        assert_eq!(certificate.network_peer_id(), dev_b.peer_id());
+        if revoked {
+            let revocation = owner.revoke_device(certificate, 2).unwrap();
+            ana.device.store_revocation(&revocation).unwrap();
+        }
+        assert_eq!(ana.is_revoked(certificate).unwrap(), revoked, "premissa");
+        (ana, dev_b.peer_id(), certificate.to_bytes())
+    }
+
+    /// P31 (au3): um `Hello` com o certificado de um device revogado (de uma identidade aceita, com o portão
+    /// ligado) não faz Ana gerar `KeyPackage` nenhum.
+    #[tokio::test]
+    async fn a_hello_from_a_revoked_device_gets_no_key_package() {
+        let (mut ana, peer, certificate) = ana_and_hello_certificate(true, true);
+
+        ana.on_hello(peer, None, Some(certificate), None).unwrap();
+
+        assert_eq!(key_packages_sent_to(&ana, peer), 0);
+    }
+
+    /// P31 (au3), controle: o mesmo `Hello` com o certificado ainda vivo recebe o `KeyPackage`.
+    #[tokio::test]
+    async fn a_hello_from_a_live_device_of_the_same_identity_gets_a_key_package() {
+        let (mut ana, peer, certificate) = ana_and_hello_certificate(true, false);
+
+        ana.on_hello(peer, None, Some(certificate), None).unwrap();
+
+        assert_eq!(key_packages_sent_to(&ana, peer), 1);
+    }
+
+    /// P31 (au3): a recusa do `Hello` COM certificado revogado não depende do portão. Com `require_invite`
+    /// desligado (o portão não recusaria por "sem identidade"), o device revogado também não recebe
+    /// `KeyPackage`. Limites abertos, sem teste (PENDING P31 au5): um `Hello` SEM certificado ainda recebe
+    /// (não dá para saber qual device é) com o portão desligado, ou ligado e o device em `knows`, ou com a
+    /// identidade deixada por um `Hello` vivo anterior ao tombstone.
+    #[tokio::test]
+    async fn a_hello_from_a_revoked_device_gets_no_key_package_with_the_gate_off() {
+        let (mut ana, peer, certificate) = ana_and_hello_certificate(false, true);
+
+        ana.on_hello(peer, None, Some(certificate), None).unwrap();
+
+        assert_eq!(key_packages_sent_to(&ana, peer), 0);
     }
 
     /// P31 (au): o contador é por conexão: depois de cair e reconectar, o peer volta a receber `KeyPackage`.
