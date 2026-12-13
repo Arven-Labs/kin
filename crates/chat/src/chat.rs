@@ -3848,8 +3848,9 @@ impl Chat {
     }
 
     /// P31 (au5 c, d): o device revogado que só está listado (`household`, `contact_devices`), sem conversa,
-    /// sai das duas listas: senão `knows` o admite e ele recebe `KeyPackage`. A varredura acima só alcança
-    /// `conversations`. Um erro de leitura do store **não** esquece (não sei) e vira `Dropped`; a próxima
+    /// sai das duas listas e de `expected` (se for da identidade do convite): senão `knows` o admite e ele
+    /// recebe `KeyPackage`. A varredura acima só alcança `conversations`. Fica de fora, como limite escrito no
+    /// PENDING, o `dialed`. Um erro de leitura do store **não** esquece (não sei) e vira `Dropped`; a próxima
     /// varredura repete.
     fn forget_revoked_listed_devices(&mut self) {
         let mut revoked = Vec::new();
@@ -3868,8 +3869,11 @@ impl Chat {
             self.household.remove(&peer);
             self.contact_devices.remove(&peer);
             // `on_device_list` também deixa o device listado em `expected`, e `knows` o admite por aí. Só sai
-            // o que é desta identidade e sem conversa (com conversa, `drop_peer` já cuidou).
+            // o que é desta identidade e sem conversa (com conversa, `knows` já admite por ela e `drop_peer`
+            // limpa o `expected` quando a conversa é a do revogado). Em recuperação (P9 c) a identidade fixada
+            // fica, como em `release_expected`: sem o pino, outra identidade com a mesma chave de rede entraria.
             if !self.conversations.contains_key(&peer)
+                && !self.recovering.contains_key(&peer)
                 && self.expected.get(&peer) == Some(&identity)
             {
                 self.expected.remove(&peer);
@@ -6507,8 +6511,9 @@ mod tests {
     /// P31 (au3): a recusa do `Hello` COM certificado revogado não depende do portão. Com `require_invite`
     /// desligado (o portão não recusaria por "sem identidade"), o device revogado também não recebe
     /// `KeyPackage`. Limites abertos, sem teste (PENDING P31 au5): um `Hello` SEM certificado ainda recebe
-    /// (não dá para saber qual device é) com o portão desligado, ou ligado e o device em `knows`, ou com a
-    /// identidade deixada por um `Hello` vivo anterior ao tombstone.
+    /// (não dá para saber qual device é) com o portão desligado, ou ligado e o device em `knows` só por
+    /// `dialed`, ou com a identidade deixada por um `Hello` vivo anterior ao tombstone. Listado e `expected`
+    /// estão fechados (P31 au5 c, d).
     #[tokio::test]
     async fn a_hello_from_a_revoked_device_gets_no_key_package_with_the_gate_off() {
         let (mut ana, peer, certificate) = ana_and_hello_certificate(false, true);
