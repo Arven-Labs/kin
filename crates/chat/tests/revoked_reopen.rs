@@ -5,8 +5,8 @@
 
 mod common;
 
-use common::{Person, WAIT, assert_open_error_names_the_peer, connect, wait_for};
-use kin_chat::{Chat, ChatEvent};
+use common::{Person, WAIT, assert_open_error_names_the_peer, connect, listen, settle, wait_for};
+use kin_chat::{Chat, ChatEvent, Error};
 use kin_crypto::CryptoDevice;
 use kin_identity::{DeviceCertificate, IdentityProvider};
 use tokio::time::timeout;
@@ -188,6 +188,60 @@ async fn the_reopen_error_names_the_peer_whose_revocation_store_cannot_be_read()
     drop(conn);
 
     assert_open_error_names_the_peer(&open_error(&b), &a.peer_id());
+}
+
+/// Eventos de A e de B depois de B aceitar o convite de A e os dois serem dirigidos por 4 s.
+/// Devolve o resultado do `accept` e se algum dos lados chegou a conectar ou a abrir conversa.
+async fn accept_and_drive(a: &Person, b: &Person, break_store: bool) -> (Result<(), Error>, bool) {
+    let (mut chat_a, mut chat_b) = (a.open(), b.open());
+    let addr = listen(&mut chat_a).await;
+    let invite = chat_a.invite(vec![addr]);
+    if break_store {
+        // Com o `Chat` de B já aberto: a tabela existe mas sem as colunas, então `is_revoked` falha.
+        let conn = rusqlite::Connection::open(&b.db).unwrap();
+        conn.execute_batch(
+            "DROP TABLE kin_revocations; CREATE TABLE kin_revocations (broken INTEGER);",
+        )
+        .unwrap();
+    }
+
+    let result = chat_b.accept(&invite);
+    let (seen_a, seen_b) =
+        settle(&mut chat_a, &mut chat_b, std::time::Duration::from_secs(4)).await;
+    let connected = seen_a.iter().chain(seen_b.iter()).any(|e| {
+        matches!(
+            e,
+            ChatEvent::PeerConnected(_) | ChatEvent::ConversationReady { .. }
+        )
+    });
+    (result, connected)
+}
+
+/// P31 (aceite com o store ilegível): se o store de tombstones não pode ser lido, `accept` não sabe se o
+/// device do convite está revogado e recusa (falha fechada) com o erro do store, sem discar. **Caracterização,
+/// verde de primeira:** o código já existe; a prova é a mutação que troca o `?` por `unwrap_or(false)`.
+#[tokio::test(flavor = "multi_thread")]
+async fn accept_refuses_when_the_revocation_store_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (Person::new(dir.path(), "a"), Person::new(dir.path(), "b"));
+
+    let (result, connected) = accept_and_drive(&a, &b, true).await;
+
+    assert!(matches!(result, Err(Error::Crypto(_))), "{result:?}");
+    assert!(!connected, "B discou A apesar do erro do store");
+}
+
+/// P31 (controle): o mesmo fluxo com o store íntegro aceita e os dois conectam, então a ausência de conexão
+/// do teste acima é efeito da recusa e não do cenário.
+#[tokio::test(flavor = "multi_thread")]
+async fn accept_connects_when_the_revocation_store_is_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (Person::new(dir.path(), "a"), Person::new(dir.path(), "b"));
+
+    let (result, connected) = accept_and_drive(&a, &b, false).await;
+
+    assert!(result.is_ok(), "{result:?}");
+    assert!(connected, "o controle não conectou");
 }
 
 /// P31 (ay): a derrubada que falha na reabertura diz de qual peer.
