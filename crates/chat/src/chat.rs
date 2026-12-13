@@ -2421,7 +2421,11 @@ impl Chat {
         // Um certificado inválido, ou de outro Peer ID, é recusado inteiro (nem o token vale): quem o manda
         // está forjando ou com defeito.
         if let Some(certificate) = certificate {
-            self.note_hello_identity(peer, &certificate)?;
+            // P31 (au3): device com tombstone é ignorado em silêncio, sem `KeyPackage` nem identidade
+            // guardada (o portão admitiria o device pela identidade, que continua aceita).
+            if !self.note_hello_identity(peer, &certificate)? {
+                return Ok(());
+            }
             introduced = true;
         }
         if let Some(token) = token {
@@ -2521,18 +2525,24 @@ impl Chat {
 
     /// O `Hello` de `peer` trouxe `certificate`. Só vale se a cadeia confere (`verify`) e o Peer ID de rede
     /// certificado é o da conexão, que o libp2p já autenticou: sem isso, qualquer um repetiria o certificado
-    /// de uma identidade confiável. Guarda a identidade para o portão (`admits`). Não confere revogação:
-    /// isso é do `Conversation::invite`/`join`, que vêm depois do portão.
-    fn note_hello_identity(&mut self, peer: PeerId, certificate: &[u8]) -> Result<(), Error> {
+    /// de uma identidade confiável. Guarda a identidade para o portão (`admits`).
+    ///
+    /// Devolve `false` se o certificado tem tombstone (P31 au3): nada é guardado e o chamador ignora o
+    /// `Hello`. Erro de leitura do store falha fechado (`Err`). A revogação também é conferida depois, no
+    /// `Conversation::invite`/`join`.
+    fn note_hello_identity(&mut self, peer: PeerId, certificate: &[u8]) -> Result<bool, Error> {
         let certificate =
             DeviceCertificate::from_bytes(certificate).map_err(|_| Error::Malformed)?;
         if certificate.verify().is_err() || certificate.network_peer_id() != peer {
             return Err(Error::Malformed);
         }
+        if self.device.is_revoked(&certificate)? {
+            return Ok(false);
+        }
         // Com pedido pendente ou aprovado, a identidade que o dono viu é a que vale: um 2º `Hello` com outro
         // certificado do mesmo Peer ID não a troca (P18 d, auditoria, baixo 1).
         if self.pending_approval.contains_key(&peer) || self.approved.contains(&peer) {
-            return Ok(());
+            return Ok(true);
         }
         if self.hello_identity.contains_key(&peer)
             || self.hello_identity.len() < MAX_HELD_KEY_PACKAGES
@@ -2540,7 +2550,7 @@ impl Chat {
             self.hello_identity
                 .insert(peer, certificate.identity().clone());
         }
-        Ok(())
+        Ok(true)
     }
 
     /// O `Hello` de `peer` trouxe `token`. Se é de um convite meu ainda vivo: quem **já é contato** (já tem
