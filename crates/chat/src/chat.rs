@@ -2453,7 +2453,7 @@ impl Chat {
                 if *sent >= MAX_HELLO_KEY_PACKAGES {
                     return Ok(());
                 }
-                *sent += 1;
+                let _ = sent;
             }
             let kp = self.device.key_package()?;
             self.transmit(peer, &Envelope::KeyPackage(kp));
