@@ -283,9 +283,10 @@ const STALE_RECOVERY_WINDOW: Duration = Duration::from_secs(600);
 const RECOVERING_TTL: Duration = Duration::from_secs(24 * 3600);
 
 /// P31 (furo da fila): o texto do `SendFailed` quando a mensagem da fila foi escrita para uma identidade e a
-/// conversa com o device agora não é só com ela (outra identidade, ou mais de uma).
-const QUEUE_DESTINATION_CHANGED: &str =
-    "A conversa com este device agora é de outra identidade; a mensagem não foi enviada";
+/// conversa com o device agora não é só com ela (outra identidade, mais de uma, ou nenhum outro membro). A fila
+/// guarda "sem ack", não "não enviada": uma mensagem depositada na caixa postal, ou transmitida com o ack perdido,
+/// também chega aqui, então o texto não afirma que ela não foi entregue.
+const QUEUE_DESTINATION_CHANGED: &str = "A conversa com este device não é mais só com o destinatário original; a mensagem saiu da fila e pode já ter sido entregue";
 
 /// Quantas mensagens da outbox podem estar em voo (sem ack) por peer. É 1 de propósito: envios em
 /// paralelo seguem por substreams diferentes e a rede não garante qual chega primeiro, então o
@@ -1657,7 +1658,8 @@ impl Chat {
     /// Põe `text` na outbox do peer e tenta enviar; `parent` faz a mensagem responder a outra
     /// (thread). A mensagem só é cifrada na hora de sair. Se o peer está offline, a janela está cheia
     /// ou o envio falha, chega [`ChatEvent::Queued`] e ela sai sozinha quando der; a entrega chega
-    /// depois como [`ChatEvent::Delivered`].
+    /// depois como [`ChatEvent::Delivered`]. Se a conversa com o device passar a ser de outra identidade antes
+    /// de ela sair (P31), ela é descartada da fila e chega [`ChatEvent::SendFailed`].
     pub fn send(
         &mut self,
         peer: PeerId,
@@ -1970,9 +1972,11 @@ impl Chat {
 
     /// O que se cifra para `peer` por esta entrada da outbox: a mensagem comum ou, se a entrada for
     /// um espelho (3.5), o `Payload::Sent` com a identidade de destino. `Ok(None)` = não há o que
-    /// enviar e quem chama segue para a próxima entrada: a entrada já sumiu, ou o destino gravado está
+    /// enviar e quem chama segue para a próxima entrada: a entrada já sumiu; o destino gravado está
     /// corrompido (nunca será enviável: é apagada e avisada com `Dropped`, para não travar a fila
-    /// inteira do peer). `Err` só para falha do banco.
+    /// inteira do peer); ou a mensagem foi escrita para uma identidade e a conversa de agora não é só com ela
+    /// (P31: descartada com `SendFailed`). `Err` é falha do banco ou da leitura dos membros da conversa
+    /// (`peers()`): falha fechada, a fila do peer não anda até o erro passar e a entrada não é apagada.
     fn outgoing_plaintext(
         &mut self,
         peer: &PeerId,
@@ -2030,14 +2034,16 @@ impl Chat {
         Ok(conversation.peers()?.as_slice() != std::slice::from_ref(&written_for))
     }
 
-    /// Tira a entrada `(peer, id)` da fila e de todo o estado que a referencia (voo, depósito pedido, ack
-    /// pendente, ack tardio, reenvio do P36), para um ack ou depósito tardio não a reviver nem emitir `Delivered`.
+    /// Tira a entrada `(peer, id)` da fila e do estado por peer que a referencia (voo, depósito pedido, ack
+    /// tardio, reenvio do P36), para um depósito tardio não a reviver. **Não toca `pending`**: ele é por `SendId`
+    /// e não guarda o peer, e o `send_to` põe o mesmo `MessageId` na fila de cada device; limpar por id apagaria o
+    /// envio em voo de outro device (e prenderia a janela dele). Quem chega aqui pelo envio direto nunca tem a
+    /// mensagem em voo para este peer (o envio a pula antes); o ack tardio que sobrar só encontra a linha ausente.
     fn discard_queued(&mut self, peer: &PeerId, id: &MessageId) -> Result<(), Error> {
         self.outbox.remove(peer, id)?;
         self.leave_flight(*peer, id);
         self.depositing
             .retain(|_, (p, m)| !(*p == *peer && *m == *id));
-        self.pending.retain(|_, m| m.as_ref() != Some(id));
         self.late_ack.remove(&(*peer, *id));
         self.replayed.remove(&(*peer, *id));
         Ok(())
