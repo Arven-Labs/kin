@@ -251,7 +251,7 @@ impl Outbox {
         // Só acrescenta; as linhas antigas ficam nulas (sem conferência). `ADD COLUMN` só se a coluna ainda não
         // existe: quem sobe da v0 passa pelo recriar acima, que não a traz, mas um banco que já a tem (um
         // esquema atual com o `user_version` baixado) não pode repeti-la ("duplicate column name").
-        if has_old && version < 11 {
+        if has_old && version == 10 {
             let has_column: bool = tx
                 .query_row(
                     "SELECT COUNT(*) > 0 FROM pragma_table_info('kin_outbox') WHERE name = 'dest_identity'",
