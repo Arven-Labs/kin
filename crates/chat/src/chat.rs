@@ -3731,7 +3731,6 @@ impl Chat {
             // Novo: repasso a quem devo avisar, menos a quem me enviou. O repetido não repassa: é o que
             // corta o eco e o loop (cada device grava uma vez, então a cascata termina).
             Ok(true) => {
-                self.forget_hello_identity_of(revocation);
                 // Derrubo antes de repassar: o revogado deixa de ter conversa e sai dos destinos.
                 self.drop_revoked_peers();
                 for target in self.revocation_targets(revocation.identity(), Some(peer)) {
@@ -3744,7 +3743,6 @@ impl Chat {
             }
             // Já estava no store, mas a conversa pode ter sobrado de uma derrubada que falhou no meio.
             Ok(false) => {
-                self.forget_hello_identity_of(revocation);
                 self.drop_revoked_peers();
                 Ok(())
             }
@@ -3756,14 +3754,6 @@ impl Chat {
                 Err(error)
             }
         }
-    }
-
-    /// P31 (au3 b): a identidade que um `Hello` vivo deixou para o portão (`admits`) vale por Peer ID, não por
-    /// certificado. Com o tombstone gravado, o device revogado não pode mais ser admitido por ela num `Hello`
-    /// sem certificado. A conexão não é fechada e as outras identidades não mudam.
-    fn forget_hello_identity_of(&mut self, revocation: &DeviceRevocation) {
-        self.hello_identity
-            .remove(&revocation.network_key.to_peer_id());
     }
 
     /// Uma prova de frescor chegou de `peer`, cujo device pertence à identidade `sender` (a da credencial MLS,
