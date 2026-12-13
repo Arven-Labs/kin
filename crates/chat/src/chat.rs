@@ -6189,7 +6189,7 @@ mod tests {
                 break keys;
             }
         };
-        let mut ana = chat(&id_a, &dev_a);
+        let ana = chat(&id_a, &dev_a);
         let bia =
             CryptoDevice::new(&id_b, &dev_b.public_key(), &dev_b.nostr_public_key(), 1).unwrap();
         let tombstone = id_b.revoke_device(bia.certificate(), 2).unwrap();
