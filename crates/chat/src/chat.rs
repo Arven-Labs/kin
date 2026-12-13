@@ -3863,7 +3863,7 @@ impl Chat {
             }
         }
         for (peer, error) in failures {
-            self.drop_message(peer, error);
+            let _ = (peer, error);
         }
         for (peer, identity) in revoked {
             self.household.remove(&peer);
