@@ -3876,7 +3876,6 @@ impl Chat {
             // o portão desligado, outra identidade com a mesma chave de rede entraria. Custo: até
             // `RECOVERING_TTL` o peer segue em `knows` e recebe `KeyPackage` (a conversa é recusada no `verify`).
             if !self.conversations.contains_key(&peer)
-                && !self.recovering.contains_key(&peer)
                 && self.expected.get(&peer) == Some(&identity)
             {
                 self.expected.remove(&peer);
