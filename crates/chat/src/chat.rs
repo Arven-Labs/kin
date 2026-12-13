@@ -282,6 +282,12 @@ const STALE_RECOVERY_WINDOW: Duration = Duration::from_secs(600);
 /// conhecido para sempre.
 const RECOVERING_TTL: Duration = Duration::from_secs(24 * 3600);
 
+/// P31 (furo da fila): o texto do `SendFailed` quando a mensagem da fila foi escrita para uma identidade e a
+/// conversa com o device agora é de outra. ESQUELETO: ainda sem uso.
+#[allow(dead_code)]
+const QUEUE_DESTINATION_CHANGED: &str =
+    "A conversa com este device agora é de outra identidade; a mensagem não foi enviada";
+
 /// Quantas mensagens da outbox podem estar em voo (sem ack) por peer. É 1 de propósito: envios em
 /// paralelo seguem por substreams diferentes e a rede não garante qual chega primeiro, então o
 /// destinatário veria "dois" antes de "um". Um por vez garante a ordem (custo: uma ida e volta por
@@ -1801,7 +1807,10 @@ impl Chat {
         for (peer, mirror_to) in targets {
             match mirror_to {
                 Some(to) => self.outbox.enqueue_mirror(peer, message, to)?,
-                None => self.outbox.enqueue(peer, message)?,
+                None => match self.sole_identity(peer) {
+                    Some(identity) => self.outbox.enqueue_for(peer, message, &identity)?,
+                    None => self.outbox.enqueue(peer, message)?,
+                },
             }
         }
         for &(peer, _) in targets {
@@ -5129,6 +5138,253 @@ mod tests {
             );
         }
         eprintln!("{table}");
+    }
+
+    /// O `KeyPackage` do device `dev` com a identidade `identity` (o mesmo Peer ID, outra identidade).
+    fn key_package_for(dev: &DeviceKey, identity: &StandaloneIdentity) -> Vec<u8> {
+        CryptoDevice::new(identity, &dev.public_key(), &dev.nostr_public_key(), 1)
+            .unwrap()
+            .key_package()
+            .unwrap()
+    }
+
+    /// P31 (furo da fila): Ana (o device de menor Peer ID, que convida) conversou com `b` na identidade `x` e
+    /// deixou uma mensagem na fila. Depois a conversa sumiu como no `recover_from_stale` (conversa, estado e
+    /// grupo apagados; a fila fica) e o pino `expected`/`recovering` já venceu: nada segura a identidade.
+    struct QueueLeftBehind {
+        ana: Chat,
+        b: PeerId,
+        dev_b: DeviceKey,
+        x: StandaloneIdentity,
+        z: StandaloneIdentity,
+        id: MessageId,
+    }
+
+    fn ana_with_a_queue_for_x_and_no_conversation() -> QueueLeftBehind {
+        let (id_a, x, z) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let (dev_a, dev_b) = loop {
+            let keys = (DeviceKey::generate(), DeviceKey::generate());
+            if keys.0.peer_id() < keys.1.peer_id() {
+                break keys;
+            }
+        };
+        let b = dev_b.peer_id();
+        let mut ana = chat(&id_a, &dev_a);
+        ana.on_key_package(b, &key_package_for(&dev_b, &x)).unwrap();
+        assert_eq!(
+            ana.old_identity(&b),
+            Some(x.id()),
+            "premissa: a conversa é com X"
+        );
+        let id = ana.send(b, "para o X", None).unwrap();
+        assert_eq!(ana.queued(&b), 1, "premissa: a mensagem está na fila");
+        let conversation = ana.conversations.remove(&b).unwrap();
+        ana.forget_conversation_state(b);
+        conversation.delete().unwrap();
+        ana.recovering.remove(&b);
+        ana.expected.remove(&b);
+        events(&mut ana);
+        assert!(
+            !ana.conversations.contains_key(&b),
+            "premissa: sem conversa"
+        );
+        QueueLeftBehind {
+            ana,
+            b,
+            dev_b,
+            x,
+            z,
+            id,
+        }
+    }
+
+    fn send_failed_for(seen: &[ChatEvent], peer: PeerId, id: MessageId) -> Vec<String> {
+        seen.iter()
+            .filter_map(|event| match event {
+                ChatEvent::SendFailed {
+                    peer: p,
+                    message: Some(m),
+                    reason,
+                } if *p == peer && *m == id => Some(reason.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// P31 (furo da fila): a mensagem escrita para X não sai pela conversa que o mesmo Peer ID tiver depois com
+    /// Z. Ela é descartada da fila e a aplicação recebe `SendFailed` com o texto fixo. O envio direto é o
+    /// caminho aqui; o depósito tem teste próprio.
+    #[tokio::test]
+    async fn a_message_queued_for_x_is_not_sent_through_a_new_conversation_with_z() {
+        let mut s = ana_with_a_queue_for_x_and_no_conversation();
+        s.ana
+            .on_key_package(s.b, &key_package_for(&s.dev_b, &s.z))
+            .unwrap();
+        assert_eq!(
+            s.ana.old_identity(&s.b),
+            Some(s.z.id()),
+            "premissa: agora é Z"
+        );
+        assert_eq!(s.ana.queued(&s.b), 1, "premissa: a fila ainda tem a de X");
+        events(&mut s.ana);
+
+        connect_peer(&mut s.ana, s.b);
+
+        let seen = events(&mut s.ana);
+        assert!(
+            !s.ana.is_in_flight(&s.b, &s.id),
+            "a mensagem de X foi cifrada para Z"
+        );
+        assert_eq!(s.ana.queued(&s.b), 0, "descartada da fila");
+        assert_eq!(
+            send_failed_for(&seen, s.b, s.id),
+            vec![QUEUE_DESTINATION_CHANGED.to_string()],
+            "{seen:?}"
+        );
+    }
+
+    /// Controle: a conversa nova é com a MESMA identidade X (o P16, ou a identidade que voltou): sai normal.
+    #[tokio::test]
+    async fn a_message_queued_for_x_is_sent_through_a_new_conversation_with_x() {
+        let mut s = ana_with_a_queue_for_x_and_no_conversation();
+        s.ana
+            .on_key_package(s.b, &key_package_for(&s.dev_b, &s.x))
+            .unwrap();
+        assert_eq!(
+            s.ana.old_identity(&s.b),
+            Some(s.x.id()),
+            "premissa: de novo X"
+        );
+        events(&mut s.ana);
+
+        connect_peer(&mut s.ana, s.b);
+
+        let seen = events(&mut s.ana);
+        assert!(s.ana.is_in_flight(&s.b, &s.id), "{seen:?}");
+        assert!(send_failed_for(&seen, s.b, s.id).is_empty(), "{seen:?}");
+    }
+
+    /// Limite escrito: a linha sem destino (anterior ao esquema 11, ou escrita sem conversa de uma só identidade)
+    /// segue como antes, sem conferência.
+    #[tokio::test]
+    async fn a_queued_message_without_a_destination_is_sent_as_before() {
+        let mut s = ana_with_a_queue_for_x_and_no_conversation();
+        s.ana.outbox.remove(&s.b, &s.id).unwrap();
+        let old = Message::new("antiga".into(), None);
+        s.ana.outbox.enqueue(&s.b, &old).unwrap();
+        assert_eq!(s.ana.outbox.destination(&s.b, &old.id).unwrap(), None);
+        s.ana
+            .on_key_package(s.b, &key_package_for(&s.dev_b, &s.z))
+            .unwrap();
+        events(&mut s.ana);
+
+        connect_peer(&mut s.ana, s.b);
+
+        let seen = events(&mut s.ana);
+        assert!(s.ana.is_in_flight(&s.b, &old.id), "{seen:?}");
+        assert!(send_failed_for(&seen, s.b, old.id).is_empty(), "{seen:?}");
+    }
+
+    /// Sem conversa a fila fica intacta: `sole_identity` é `None` e isso NÃO é divergência (o P9 c mantém a fila
+    /// de propósito, e o P16 a entrega pela conversa refeita). Verde de primeira: guarda contra a conferência
+    /// que apaga a fila quando não há conversa.
+    #[tokio::test]
+    async fn a_queue_without_a_conversation_is_left_alone() {
+        let mut s = ana_with_a_queue_for_x_and_no_conversation();
+
+        connect_peer(&mut s.ana, s.b);
+        s.ana.handle(NodeEvent::PeerDisconnected(s.b));
+        connect_peer(&mut s.ana, s.b);
+
+        let seen = events(&mut s.ana);
+        assert_eq!(s.ana.queued(&s.b), 1, "a fila não é tocada");
+        assert!(send_failed_for(&seen, s.b, s.id).is_empty(), "{seen:?}");
+        assert!(!s.ana.is_in_flight(&s.b, &s.id));
+    }
+
+    /// Um destino gravado que não decodifica nunca será conferível: a entrada é apagada e avisada com `Dropped`,
+    /// como o espelho corrompido, em vez de travar a fila do peer.
+    #[tokio::test]
+    async fn a_queued_message_with_an_unreadable_destination_is_dropped() {
+        let mut s = ana_with_a_queue_for_x_and_no_conversation();
+        // Só esta linha está na fila (a premissa do cenário): o destino nela não decodifica.
+        s.ana
+            .outbox
+            .run_sql("UPDATE kin_outbox SET dest_identity = X'00FF'");
+        s.ana
+            .on_key_package(s.b, &key_package_for(&s.dev_b, &s.x))
+            .unwrap();
+        events(&mut s.ana);
+
+        connect_peer(&mut s.ana, s.b);
+
+        let seen = events(&mut s.ana);
+        assert_eq!(s.ana.queued(&s.b), 0, "{seen:?}");
+        assert!(!s.ana.is_in_flight(&s.b, &s.id));
+        assert!(
+            seen.iter()
+                .any(|e| matches!(e, ChatEvent::Dropped { peer, .. } if *peer == s.b)),
+            "{seen:?}"
+        );
+    }
+
+    /// O caminho do depósito na caixa postal confere igual ao do envio direto: com o peer desconectado e uma
+    /// caixa postal, a mensagem de X não é depositada para Z.
+    #[tokio::test]
+    async fn a_message_queued_for_x_is_not_deposited_for_a_new_conversation_with_z() {
+        let mut s = ana_with_a_queue_for_x_and_no_conversation();
+        let relay = MemoryRelay::default();
+        let own = s.ana.peer_id();
+        s.ana.set_mailbox(MemoryMailbox::new(&relay, own));
+        s.ana
+            .on_key_package(s.b, &key_package_for(&s.dev_b, &s.z))
+            .unwrap();
+        events(&mut s.ana);
+
+        s.ana.flush(s.b);
+
+        let seen = events(&mut s.ana);
+        assert_eq!(s.ana.queued(&s.b), 0, "{seen:?}");
+        assert!(
+            !s.ana
+                .depositing
+                .values()
+                .any(|(p, m)| *p == s.b && *m == s.id),
+            "a mensagem de X foi cifrada para Z e pedida à caixa postal"
+        );
+        assert_eq!(
+            send_failed_for(&seen, s.b, s.id),
+            vec![QUEUE_DESTINATION_CHANGED.to_string()],
+            "{seen:?}"
+        );
+    }
+
+    /// P36 (I2 do auditor): o reenvio da janela da conexão extra recoloca a mensagem na fila ANTES de a conversa
+    /// nova estar pronta; a linha recolocada leva o destino que a original tinha, senão o P36 geraria linhas sem
+    /// destino (sem conferência) indefinidamente.
+    #[tokio::test]
+    async fn a_message_put_back_by_the_replay_keeps_the_identity_it_was_written_for() {
+        let mut s = ana_with_a_queue_for_x_and_no_conversation();
+        assert_eq!(
+            s.ana.outbox.destination(&s.b, &s.id).unwrap(),
+            Some(s.x.id()),
+            "premissa: a original foi escrita para X"
+        );
+
+        s.ana.keep_for_replay(s.b, &s.id);
+        s.ana.outbox.remove(&s.b, &s.id).unwrap();
+        assert_eq!(s.ana.queued(&s.b), 0, "premissa: o ack tirou da fila");
+        s.ana.requeue_kept(s.b, true);
+
+        assert_eq!(s.ana.queued(&s.b), 1, "premissa: voltou à fila");
+        assert_eq!(
+            s.ana.outbox.destination(&s.b, &s.id).unwrap(),
+            Some(s.x.id())
+        );
     }
 
     /// Estoura o teto do buffer com mensagens de época futura (o commit nunca chega): devolve o `Stale`.

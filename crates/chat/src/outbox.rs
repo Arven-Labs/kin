@@ -25,9 +25,10 @@ pub(crate) const SEEN_LIMIT: usize = 1024;
 /// onde já recebi do histórico de cada irmão, também aditiva); 8 = P32 a (tabela `kin_peer_addrs`, os
 /// endereços que cada contato informou, para rediscar depois de reiniciar, também aditiva); 9 = P18 (tabela
 /// `kin_invite_tokens`, os tokens de convite ainda vivos, também aditiva); 10 = P36 (tabela
-/// `kin_peer_state`, o `state_id` que cada contato apresentou ao formar a conversa, também aditiva). Um
-/// build antigo recusa o banco v10 (ver `migrate`): não há downgrade.
-const SCHEMA_VERSION: i64 = 10;
+/// `kin_peer_state`, o `state_id` que cada contato apresentou ao formar a conversa, também aditiva); 11 = P31
+/// (coluna `dest_identity` de `kin_outbox`, para quem a mensagem comum foi escrita, também aditiva). Um
+/// build antigo recusa o banco v11 (ver `migrate`): não há downgrade.
+const SCHEMA_VERSION: i64 = 11;
 
 /// Teto de convites vivos por device (P18, ADR 0039): cada link emitido é uma linha, e o vencido sai
 /// sozinho, então o teto só aperta quem emite sem parar.
@@ -116,6 +117,7 @@ impl Outbox {
                  sent_at_ms INTEGER NOT NULL,
                  text TEXT NOT NULL,
                  to_identity BLOB,
+                 dest_identity BLOB,
                  UNIQUE (peer, id));
              CREATE INDEX IF NOT EXISTS kin_outbox_peer ON kin_outbox (peer, seq);
              CREATE TABLE IF NOT EXISTS kin_deposited (
@@ -245,6 +247,23 @@ impl Outbox {
             tx.execute_batch("ALTER TABLE kin_outbox ADD COLUMN to_identity BLOB")
                 .map_err(Error::storage)?;
         }
+        // Versão 11 (P31, furo da fila): coluna nula `dest_identity`, para quem a mensagem comum foi escrita.
+        // Só acrescenta; as linhas antigas ficam nulas (sem conferência). `ADD COLUMN` só se a coluna ainda não
+        // existe: quem sobe da v0 passa pelo recriar acima, que não a traz, mas um banco que já a tem (um
+        // esquema atual com o `user_version` baixado) não pode repeti-la ("duplicate column name").
+        if has_old && version < 11 {
+            let has_column: bool = tx
+                .query_row(
+                    "SELECT COUNT(*) > 0 FROM pragma_table_info('kin_outbox') WHERE name = 'dest_identity'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(Error::storage)?;
+            if !has_column {
+                tx.execute_batch("ALTER TABLE kin_outbox ADD COLUMN dest_identity BLOB")
+                    .map_err(Error::storage)?;
+            }
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
             .map_err(Error::storage)?;
         tx.commit().map_err(Error::storage)
@@ -265,6 +284,30 @@ impl Outbox {
             )
             .map_err(Error::storage)?;
         Ok(())
+    }
+
+    /// Como [`Self::enqueue`], mas grava para quem a mensagem foi escrita (a identidade da conversa na hora do
+    /// envio). ESQUELETO (P31, furo da fila): ainda não grava nada.
+    pub(crate) fn enqueue_for(
+        &self,
+        peer: &PeerId,
+        message: &Message,
+        destination: &IdentityId,
+    ) -> Result<(), Error> {
+        let _ = destination;
+        self.enqueue(peer, message)
+    }
+
+    /// A identidade para a qual a entrada comum `id` de `peer` foi escrita; `None` = entrada sem destino
+    /// (anterior ao esquema 11, ou escrita sem conversa de uma só identidade). ESQUELETO: sempre `None`.
+    #[allow(dead_code)]
+    pub(crate) fn destination(
+        &self,
+        peer: &PeerId,
+        id: &MessageId,
+    ) -> Result<Option<IdentityId>, Error> {
+        let _ = (peer, id);
+        Ok(None)
     }
 
     /// Como [`Self::enqueue`], mas a entrada é um espelho (3.5): `peer` é um device meu e a mensagem
@@ -1326,6 +1369,65 @@ mod tests {
         StandaloneIdentity::generate().id()
     }
 
+    /// P31 (furo da fila): a entrada comum lembra para QUEM foi escrita (a identidade da conversa na hora do
+    /// envio); a escrita sem destino, não. Por peer e por id, e o espelho segue sem `dest_identity`.
+    #[test]
+    fn a_queued_message_remembers_the_identity_it_was_written_for() {
+        let (outbox, one, other) = (Outbox::memory().unwrap(), peer(), peer());
+        let (kept, legacy, mirror) = (
+            Message::new("para x".into(), None),
+            Message::new("sem destino".into(), None),
+            Message::new("espelho".into(), None),
+        );
+        let (x, sibling_to) = (identity(), identity());
+
+        outbox.enqueue_for(&one, &kept, &x).unwrap();
+        outbox.enqueue(&one, &legacy).unwrap();
+        outbox.enqueue_mirror(&other, &mirror, &sibling_to).unwrap();
+
+        assert_eq!(outbox.destination(&one, &kept.id).unwrap(), Some(x));
+        assert_eq!(outbox.destination(&one, &legacy.id).unwrap(), None);
+        assert_eq!(outbox.destination(&other, &mirror.id).unwrap(), None);
+        assert_eq!(outbox.destination(&other, &kept.id).unwrap(), None);
+        assert_eq!(outbox.entry_kind(&one, &kept.id).unwrap(), EntryKind::Plain);
+    }
+
+    /// P31: um banco v10 (sem a coluna) abre, ganha `dest_identity` nula e mantém a fila; a escrita com destino
+    /// funciona depois. Verde de primeira (a migração entra junto com o esqueleto).
+    #[test]
+    fn a_version_10_database_gains_the_destination_column_and_keeps_its_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("o.db");
+        let (peer, old) = (peer(), Message::new("antes".into(), None));
+        {
+            let outbox = Outbox::open(&path, None).unwrap();
+            outbox.enqueue(&peer, &old).unwrap();
+            outbox
+                .conn
+                .execute_batch(
+                    "ALTER TABLE kin_outbox DROP COLUMN dest_identity; PRAGMA user_version = 10;",
+                )
+                .unwrap();
+        }
+
+        let outbox = Outbox::open(&path, None).unwrap();
+        let new = Message::new("depois".into(), None);
+        let who = identity();
+        outbox.enqueue_for(&peer, &new, &who).unwrap();
+
+        assert_eq!(
+            outbox.entries(&peer).unwrap(),
+            vec![old.clone(), new.clone()]
+        );
+        assert_eq!(outbox.destination(&peer, &old.id).unwrap(), None);
+        assert_eq!(outbox.destination(&peer, &new.id).unwrap(), Some(who));
+        let version: i64 = outbox
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 11);
+    }
+
     // 12
     #[test]
     fn a_mirror_entry_remembers_who_the_message_was_sent_to_and_a_plain_one_does_not() {
@@ -2221,7 +2323,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
     }
 
     /// P36: o `state_id` do peer sobrevive ao reabrir o banco, a última gravação vale, é por peer, e
