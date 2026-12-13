@@ -3859,7 +3859,10 @@ impl Chat {
             match self.device.is_revoked(invite.certificate()) {
                 Ok(true) => revoked.push((*peer, invite.identity().clone())),
                 Ok(false) => {}
-                Err(e) => failures.push((*peer, Error::from(e))),
+                Err(e) => {
+                    failures.push((*peer, Error::from(e)));
+                    revoked.push((*peer, invite.identity().clone()));
+                }
             }
         }
         for (peer, error) in failures {
