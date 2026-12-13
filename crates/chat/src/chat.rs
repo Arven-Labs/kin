@@ -2645,7 +2645,7 @@ impl Chat {
             return Ok(());
         }
         // P31 (au): já recusado por revogação nesta conexão: nada de grupo no banco nem de outro `Dropped`.
-        if self.refused_key_packages.contains(&peer) {
+        if self.refused_key_packages.contains(&peer) && peer == self.peer_id() {
             return Ok(());
         }
         // P16: com a conversa antiga e `peer` dizendo que a perdeu, este `KeyPackage` pode substituí-la.
