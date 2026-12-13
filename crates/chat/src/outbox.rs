@@ -1342,6 +1342,12 @@ mod tests {
 
         let outbox = Outbox::open(&path, None).unwrap();
 
+        // P31: a v0 passa pelo recriar (que não traz `dest_identity`) e só ganha a coluna pelo `ALTER` da v11.
+        let (third, fresh, who) = (peer(), Message::new("nova".into(), None), identity());
+        outbox.enqueue_for(&third, &fresh, &who).unwrap();
+        assert_eq!(outbox.destination(&third, &fresh.id).unwrap(), Some(who));
+        assert_eq!(outbox.destination(&old, &message.id).unwrap(), None);
+
         assert_eq!(
             outbox.entries(&old).unwrap(),
             std::slice::from_ref(&message)

@@ -5415,6 +5415,99 @@ mod tests {
         );
     }
 
+    /// O grupo cresceu: a conversa com o device agora é com X **e** Z. A mensagem escrita só para X não sai (o
+    /// texto em claro iria também para Z). Decide o `len != 1` da conferência, que `[Z]` sozinho não exerce.
+    #[tokio::test]
+    async fn a_message_queued_for_x_is_not_sent_through_a_conversation_with_x_and_z() {
+        let mut s = ana_with_a_queue_for_x_and_no_conversation();
+        let dev_c = DeviceKey::generate();
+        let mut group = Conversation::create(&s.ana.device).unwrap();
+        group
+            .invite(&key_package_for(&s.dev_b, &s.x), &Expected::default())
+            .unwrap();
+        group
+            .invite(&key_package_for(&dev_c, &s.z), &Expected::default())
+            .unwrap();
+        assert_eq!(
+            group.peers().unwrap().len(),
+            2,
+            "premissa: dois outros lados"
+        );
+        s.ana.conversations.insert(s.b, group);
+        events(&mut s.ana);
+
+        connect_peer(&mut s.ana, s.b);
+
+        let seen = events(&mut s.ana);
+        assert!(!s.ana.is_in_flight(&s.b, &s.id), "{seen:?}");
+        assert_eq!(s.ana.queued(&s.b), 0, "{seen:?}");
+        assert_eq!(
+            send_failed_for(&seen, s.b, s.id),
+            vec![QUEUE_DESTINATION_CHANGED.to_string()],
+            "{seen:?}"
+        );
+    }
+
+    /// O descarte de uma entrada da fila não toca o envio em voo de OUTRO peer com o mesmo `MessageId` (o
+    /// `send_to` põe o mesmo id na fila de cada device): o `pending` não guarda o peer, então limpar por id
+    /// prenderia a janela de envio do outro device.
+    #[tokio::test]
+    async fn discarding_a_queued_message_keeps_the_pending_send_of_another_peer_with_the_same_id() {
+        let mut s = ana_with_a_queue_for_x_and_no_conversation();
+        let other_send = s.ana.node.send(PeerId::random(), Vec::new());
+        s.ana.pending.insert(other_send, Some(s.id));
+        s.ana
+            .on_key_package(s.b, &key_package_for(&s.dev_b, &s.z))
+            .unwrap();
+
+        connect_peer(&mut s.ana, s.b);
+
+        assert_eq!(s.ana.queued(&s.b), 0, "premissa: a entrada foi descartada");
+        assert_eq!(
+            s.ana.pending.get(&other_send),
+            Some(&Some(s.id)),
+            "o envio em voo do outro peer foi apagado"
+        );
+    }
+
+    /// O descarte limpa tudo o que referencia `(peer, id)`: voo, depósito pedido, ack tardio e reenvio do P36; e só
+    /// isso (o mesmo id em outro peer fica). Caracterização: o descarte pelo caminho comum nunca chega com a
+    /// mensagem em voo (o envio a pula), então só a chamada direta exerce cada braço.
+    #[tokio::test]
+    async fn discarding_a_queued_message_clears_every_trace_of_it_for_that_peer_only() {
+        let mut s = ana_with_a_queue_for_x_and_no_conversation();
+        let other = PeerId::random();
+        for peer in [s.b, other] {
+            s.ana.in_flight.entry(peer).or_default().insert(s.id);
+            s.ana
+                .depositing
+                .insert(DepositId(if peer == s.b { 1 } else { 2 }), (peer, s.id));
+            s.ana.late_ack.insert((peer, s.id));
+            s.ana.replayed.insert((peer, s.id));
+        }
+
+        s.ana.discard_queued(&s.b, &s.id).unwrap();
+
+        assert_eq!(s.ana.queued(&s.b), 0);
+        assert!(!s.ana.is_in_flight(&s.b, &s.id), "voo");
+        assert!(
+            !s.ana.depositing.values().any(|(p, _)| *p == s.b),
+            "depósito pedido"
+        );
+        assert!(!s.ana.late_ack.contains(&(s.b, s.id)), "ack tardio");
+        assert!(!s.ana.replayed.contains(&(s.b, s.id)), "reenvio do P36");
+        assert!(s.ana.is_in_flight(&other, &s.id), "voo do outro peer");
+        assert!(
+            s.ana.depositing.values().any(|(p, _)| *p == other),
+            "depósito do outro peer"
+        );
+        assert!(s.ana.late_ack.contains(&(other, s.id)), "ack do outro peer");
+        assert!(
+            s.ana.replayed.contains(&(other, s.id)),
+            "reenvio do outro peer"
+        );
+    }
+
     /// P36 (I2 do auditor): o reenvio da janela da conexão extra recoloca a mensagem na fila ANTES de a conversa
     /// nova estar pronta; a linha recolocada leva o destino que a original tinha, senão o P36 geraria linhas sem
     /// destino (sem conferência) indefinidamente.
