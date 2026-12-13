@@ -6176,6 +6176,124 @@ mod tests {
         assert!(ana.is_ready(&dev_b.peer_id()));
     }
 
+    /// Ana (menor Peer ID, então é ela quem roda `on_key_package`), o device de Bia e o `KeyPackage` dele,
+    /// com o tombstone do device de Bia já gravado em Ana.
+    fn ana_with_a_revoked_bia() -> (Chat, PeerId, Vec<u8>) {
+        let (id_a, id_b) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let (dev_a, dev_b) = loop {
+            let keys = (DeviceKey::generate(), DeviceKey::generate());
+            if keys.0.peer_id() < keys.1.peer_id() {
+                break keys;
+            }
+        };
+        let mut ana = chat(&id_a, &dev_a);
+        let bia =
+            CryptoDevice::new(&id_b, &dev_b.public_key(), &dev_b.nostr_public_key(), 1).unwrap();
+        let tombstone = id_b.revoke_device(bia.certificate(), 2).unwrap();
+        ana.device.store_revocation(&tombstone).unwrap();
+        (ana, dev_b.peer_id(), bia.key_package().unwrap())
+    }
+
+    /// P31 (au): um device revogado e ainda conectado reenvia o `KeyPackage`. A 1ª recusa é a de sempre
+    /// (`Revoked`); as repetições na mesma conexão não refazem `create` + `invite` + `delete`.
+    #[tokio::test]
+    async fn a_revoked_peers_repeated_key_package_is_not_processed_again() {
+        let (mut ana, bia_peer, key_package) = ana_with_a_revoked_bia();
+
+        let first = ana.on_key_package(bia_peer, &key_package).unwrap_err();
+        assert!(
+            matches!(first, Error::Crypto(CryptoError::Revoked)),
+            "premissa: a 1ª recusa é por revogação: {first:?}"
+        );
+        let repeats: Vec<_> = (0..4)
+            .map(|_| ana.on_key_package(bia_peer, &key_package))
+            .collect();
+
+        let reprocessed = repeats.iter().filter(|r| r.is_err()).count();
+        assert_eq!(
+            reprocessed, 0,
+            "{reprocessed} de 4 repetições refizeram o trabalho: {repeats:?}"
+        );
+        assert!(!ana.is_ready(&bia_peer));
+    }
+
+    /// P31 (au): pelo caminho real (`on_envelope`), 5 `KeyPackage` do revogado geram **um** `Dropped`.
+    #[tokio::test]
+    async fn five_key_packages_from_a_revoked_peer_raise_one_dropped() {
+        let (mut ana, bia_peer, key_package) = ana_with_a_revoked_bia();
+
+        for _ in 0..5 {
+            ana.on_envelope(bia_peer, Envelope::KeyPackage(key_package.clone()));
+        }
+
+        let dropped = events(&mut ana)
+            .iter()
+            .filter(|e| matches!(e, ChatEvent::Dropped { peer, .. } if *peer == bia_peer))
+            .count();
+        assert_eq!(dropped, 1, "Dropped por KeyPackage repetido");
+    }
+
+    /// P31 (au): o silêncio vale por conexão. Depois de desconectar, o revogado é avaliado de novo (e recusado).
+    #[tokio::test]
+    async fn a_revoked_peer_is_evaluated_again_after_it_reconnects() {
+        let (mut ana, bia_peer, key_package) = ana_with_a_revoked_bia();
+        assert!(ana.on_key_package(bia_peer, &key_package).is_err());
+        assert!(
+            ana.on_key_package(bia_peer, &key_package).is_ok(),
+            "premissa: dentro da conexão, a repetição fica muda"
+        );
+
+        ana.handle(NodeEvent::PeerDisconnected(bia_peer));
+
+        let again = ana.on_key_package(bia_peer, &key_package).unwrap_err();
+        assert!(
+            matches!(again, Error::Crypto(CryptoError::Revoked)),
+            "{again:?}"
+        );
+    }
+
+    /// P31 (au): só a recusa por **revogação** silencia. Uma recusa por identidade errada pode ser retentativa
+    /// legítima: o 2º envio é avaliado e recusado pelo mesmo motivo, não engolido.
+    #[tokio::test]
+    async fn a_wrong_identity_key_package_is_evaluated_every_time() {
+        let (id_a, id_t, id_x) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let (dev_a, dev_b) = loop {
+            let keys = (DeviceKey::generate(), DeviceKey::generate());
+            if keys.0.peer_id() < keys.1.peer_id() {
+                break keys;
+            }
+        };
+        let device_of = |identity: &StandaloneIdentity| {
+            CryptoDevice::new(identity, &dev_b.public_key(), &dev_b.nostr_public_key(), 1).unwrap()
+        };
+        let mut ana = chat(&id_a, &dev_a);
+        ana.set_require_invite(true);
+        ana.trust(id_t.id()).unwrap();
+        ana.on_hello(
+            dev_b.peer_id(),
+            None,
+            Some(device_of(&id_t).certificate().to_bytes()),
+            None,
+        )
+        .unwrap();
+        let wrong = device_of(&id_x).key_package().unwrap();
+
+        for round in 1..=2 {
+            let err = ana.on_key_package(dev_b.peer_id(), &wrong).unwrap_err();
+            assert!(
+                matches!(err, Error::Crypto(CryptoError::UnexpectedIdentity)),
+                "envio {round}: {err:?}"
+            );
+        }
+    }
+
     /// O certificado que o `Hello` leva a `peer` (`None` se foi sem), lido do envelope em voo.
     fn hello_certificate_sent_to(chat: &mut Chat, peer: PeerId) -> Option<Option<Vec<u8>>> {
         chat.handshake.clear();
