@@ -6417,6 +6417,63 @@ mod tests {
         assert_eq!(key_packages_sent_to(&ana, peers[0]), 1);
     }
 
+    /// Ana (maior Peer ID, aceita a identidade `owner`) e o `Hello` do device menor `peer`, com o certificado
+    /// de `owner` (em bytes). Com `revoked`, Ana já tem o tombstone desse certificado (premissa conferida).
+    fn ana_and_hello_certificate(require_invite: bool, revoked: bool) -> (Chat, PeerId, Vec<u8>) {
+        let (id_a, owner) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let mut keys = [DeviceKey::generate(), DeviceKey::generate()];
+        keys.sort_by_key(|key| key.peer_id());
+        let [dev_b, dev_a] = keys;
+        let mut ana = chat(&id_a, &dev_a);
+        ana.set_require_invite(require_invite);
+        ana.trust(owner.id()).unwrap();
+        let device =
+            CryptoDevice::new(&owner, &dev_b.public_key(), &dev_b.nostr_public_key(), 1).unwrap();
+        let certificate = device.certificate();
+        assert_eq!(certificate.network_peer_id(), dev_b.peer_id());
+        if revoked {
+            let revocation = owner.revoke_device(certificate, 2).unwrap();
+            ana.device.store_revocation(&revocation).unwrap();
+        }
+        assert_eq!(ana.is_revoked(certificate).unwrap(), revoked, "premissa");
+        (ana, dev_b.peer_id(), certificate.to_bytes())
+    }
+
+    /// P31 (au3): um `Hello` com o certificado de um device revogado (de uma identidade aceita, com o portão
+    /// ligado) não faz Ana gerar `KeyPackage` nenhum.
+    #[tokio::test]
+    async fn a_hello_from_a_revoked_device_gets_no_key_package() {
+        let (mut ana, peer, certificate) = ana_and_hello_certificate(true, true);
+
+        ana.on_hello(peer, None, Some(certificate), None).unwrap();
+
+        assert_eq!(key_packages_sent_to(&ana, peer), 0);
+    }
+
+    /// P31 (au3), controle: o mesmo `Hello` com o certificado ainda vivo recebe o `KeyPackage`.
+    #[tokio::test]
+    async fn a_hello_from_a_live_device_of_the_same_identity_gets_a_key_package() {
+        let (mut ana, peer, certificate) = ana_and_hello_certificate(true, false);
+
+        ana.on_hello(peer, None, Some(certificate), None).unwrap();
+
+        assert_eq!(key_packages_sent_to(&ana, peer), 1);
+    }
+
+    /// P31 (au3): a recusa não depende do portão. Com `require_invite` desligado (o portão não recusaria por
+    /// "sem identidade"), o device revogado também não recebe `KeyPackage`.
+    #[tokio::test]
+    async fn a_hello_from_a_revoked_device_gets_no_key_package_with_the_gate_off() {
+        let (mut ana, peer, certificate) = ana_and_hello_certificate(false, true);
+
+        ana.on_hello(peer, None, Some(certificate), None).unwrap();
+
+        assert_eq!(key_packages_sent_to(&ana, peer), 0);
+    }
+
     /// P31 (au): o contador é por conexão: depois de cair e reconectar, o peer volta a receber `KeyPackage`.
     #[tokio::test]
     async fn the_count_starts_over_after_the_peer_reconnects() {
