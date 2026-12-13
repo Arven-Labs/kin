@@ -3844,7 +3844,9 @@ impl Chat {
                 self.drop_message(peer, e);
             }
         }
-        self.forget_revoked_listed_devices();
+        if false {
+            self.forget_revoked_listed_devices();
+        }
     }
 
     /// P31 (au5 c, d): o device revogado que só está listado (`household`, `contact_devices`), sem conversa,
