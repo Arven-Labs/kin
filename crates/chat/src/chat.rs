@@ -6717,6 +6717,41 @@ mod tests {
         ana.on_revocation(PeerId::random(), &revocation).unwrap();
 
         assert_eq!(ana.expected.get(&revoked), Some(&other));
+        assert!(
+            !is_listed(&ana, false, &revoked),
+            "a lista sai pelo certificado, mesmo com `expected` de outra identidade"
+        );
+    }
+
+    /// P31 (au5 c): o device listado SEM `expected` (só endereço privado: não é discado) também sai das duas
+    /// listas. Sem este caso, mover a remoção das listas para dentro do `if` do `expected` passaria.
+    #[tokio::test]
+    async fn a_revocation_forgets_a_listed_device_that_is_not_expected() {
+        for contact in [false, true] {
+            let (mut ana, revocation, (revoked, live)) = ana_with_listed_devices(contact);
+            ana.expected.clear();
+
+            ana.on_revocation(PeerId::random(), &revocation).unwrap();
+
+            assert!(!is_listed(&ana, contact, &revoked), "contact={contact}");
+            assert!(is_listed(&ana, contact, &live), "contact={contact}: vivo");
+        }
+    }
+
+    /// P31 (au5 c), P9 c: peer em recuperação (`recovering`) mantém a identidade fixada em `expected`, mesmo
+    /// com o tombstone do certificado listado: sem o pino, uma identidade nova com a mesma chave de rede
+    /// entraria no lugar (a regra de `release_expected`).
+    #[tokio::test]
+    async fn a_revocation_keeps_the_pin_of_a_peer_that_is_recovering() {
+        let (mut ana, revocation, (revoked, _)) = ana_with_listed_devices(true);
+        let pinned = ana.expected.get(&revoked).cloned().unwrap();
+        ana.recovering.insert(revoked, (pinned.clone(), now_secs()));
+
+        ana.on_revocation(PeerId::random(), &revocation).unwrap();
+
+        assert_eq!(ana.expected.get(&revoked), Some(&pinned));
+        assert!(ana.recovering.contains_key(&revoked));
+        assert!(!is_listed(&ana, true, &revoked), "a lista sai mesmo assim");
     }
 
     /// P31 (au): o contador é por conexão: depois de cair e reconectar, o peer volta a receber `KeyPackage`.
