@@ -339,6 +339,7 @@ impl Outbox {
                     .map_err(|_| Error::Malformed)
             })
             .transpose()
+            .or(Ok(None))
     }
 
     /// Como [`Self::enqueue`], mas a entrada é um espelho (3.5): `peer` é um device meu e a mensagem
