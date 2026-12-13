@@ -2691,9 +2691,7 @@ impl Chat {
                 // Recusado, a conversa antiga fica intacta e a suspeita de perda acaba aqui (uma por vez).
                 self.lost_state.remove(&peer);
                 // P31 (au): só a revogação silencia as repetições; identidade errada pode ser retentativa.
-                if matches!(e, CryptoError::Revoked)
-                    && self.refused_key_packages.len() < MAX_HELD_KEY_PACKAGES
-                {
+                if matches!(e, CryptoError::Revoked) {
                     self.refused_key_packages.insert(peer);
                 }
                 return Err(e.into());
