@@ -2047,7 +2047,6 @@ impl Chat {
     /// o ramo `Malformed` já fazia o mesmo antes do P31. Um ack que chegasse emitiria `Delivered` (verdadeiro).
     fn discard_queued(&mut self, peer: &PeerId, id: &MessageId) -> Result<(), Error> {
         self.outbox.remove(peer, id)?;
-        self.leave_flight(*peer, id);
         self.depositing
             .retain(|_, (p, m)| !(*p == *peer && *m == *id));
         self.late_ack.remove(&(*peer, *id));
