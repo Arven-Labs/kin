@@ -2051,7 +2051,6 @@ impl Chat {
         self.depositing
             .retain(|_, (p, m)| !(*p == *peer && *m == *id));
         self.late_ack.remove(&(*peer, *id));
-        self.replayed.remove(&(*peer, *id));
         Ok(())
     }
 
