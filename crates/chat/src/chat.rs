@@ -1486,10 +1486,21 @@ impl Chat {
     ///
     /// **Não confere validade**: ela vive só no link, e quem confere é `Invite::from_link`. Quem
     /// guardar um `Invite` e chamar `accept` depois aceita um convite que já pode ter vencido (ADR 0033).
+    ///
+    /// Confere o certificado (`Invite::new` não o confere) e recusa com `Error::RevokedInvite`, antes de
+    /// gravar qualquer coisa, o convite de um device que tem tombstone neste device (P31 B1). Erro de
+    /// leitura do store também recusa (falha fechado): nada foi gravado e a pessoa pode repetir.
     pub fn accept(&mut self, invite: &Invite) -> Result<(), Error> {
         let peer = invite.peer_id();
         if peer == self.peer_id() {
             return Err(Error::InvalidInvite);
+        }
+        invite
+            .certificate()
+            .verify()
+            .map_err(|_| Error::InvalidInvite)?;
+        if self.device.is_revoked(invite.certificate())? {
+            return Err(Error::RevokedInvite);
         }
         self.trust(invite.identity().clone())?;
         self.expected.insert(peer, invite.identity().clone());
@@ -9046,6 +9057,64 @@ mod tests {
 
         assert!(!bia.contact_devices.contains_key(&revoked.peer_id()));
         assert!(!bia.expected.contains_key(&revoked.peer_id()));
+        assert!(!bia.is_trusted(&dani.id()));
+    }
+
+    /// P31 B1: `accept` de um convite de device com tombstone é recusado e não grava nada: nem confiança
+    /// na identidade, nem identidade esperada, nem endereços. Começa pelo tombstone existir.
+    #[tokio::test]
+    async fn accepting_an_invite_of_a_revoked_device_is_refused_and_records_nothing() {
+        let Household { mut bia, .. } = household();
+        let dani = StandaloneIdentity::generate();
+        let revoked = revoked_invite_in(&mut bia, &dani);
+
+        let result = bia.accept(&revoked);
+
+        assert!(matches!(result, Err(Error::RevokedInvite)), "{result:?}");
+        assert!(!bia.is_trusted(&dani.id()), "não confiou na identidade");
+        assert!(!bia.expected.contains_key(&revoked.peer_id()));
+        assert!(!bia.invite_addrs.contains_key(&revoked.peer_id()));
+        assert!(!bia.hello_tokens.contains_key(&revoked.peer_id()));
+    }
+
+    /// P31 B1 (controle): o convite de um device SEM tombstone da mesma identidade é aceito e grava o que a
+    /// recusa acima não gravou (as asserções de ausência não são vazias).
+    #[tokio::test]
+    async fn accepting_an_invite_of_a_device_without_tombstone_records_it() {
+        let Household { mut bia, .. } = household();
+        let dani = StandaloneIdentity::generate();
+        let _revoked = revoked_invite_in(&mut bia, &dani);
+        let genuine = Invite::new(
+            certificate_for(&dani),
+            vec!["/ip4/203.0.113.9/tcp/1".parse::<Multiaddr>().unwrap()],
+        );
+
+        bia.accept(&genuine).unwrap();
+
+        assert!(bia.is_trusted(&dani.id()));
+        assert_eq!(bia.expected.get(&genuine.peer_id()), Some(&dani.id()));
+        assert!(bia.invite_addrs.contains_key(&genuine.peer_id()));
+    }
+
+    /// P31 B1: um `Invite::new` com o certificado adulterado (assinatura trocada) é `InvalidInvite`: `accept`
+    /// confere o certificado antes de consultar o store (`is_revoked` só vale para certificado verificado).
+    #[tokio::test]
+    async fn accepting_an_invite_with_a_tampered_certificate_is_invalid() {
+        let Household { mut bia, .. } = household();
+        let dani = StandaloneIdentity::generate();
+        let mut bytes = certificate_for(&dani).to_bytes();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        let tampered = DeviceCertificate::from_bytes(&bytes).unwrap();
+        assert!(tampered.verify().is_err(), "a adulteração é real");
+        let invite = Invite::new(
+            tampered,
+            vec!["/ip4/203.0.113.9/tcp/1".parse::<Multiaddr>().unwrap()],
+        );
+
+        let result = bia.accept(&invite);
+
+        assert!(matches!(result, Err(Error::InvalidInvite)), "{result:?}");
         assert!(!bia.is_trusted(&dani.id()));
     }
 
