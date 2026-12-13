@@ -2028,7 +2028,7 @@ impl Chat {
     /// esquema 11) não é conferida.
     fn queued_for_another_identity(&self, peer: &PeerId, id: &MessageId) -> Result<bool, Error> {
         let Some(conversation) = self.conversations.get(peer) else {
-            return Ok(false);
+            return Ok(true);
         };
         let Some(written_for) = self.outbox.destination(peer, id)? else {
             return Ok(false);
