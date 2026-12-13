@@ -2450,7 +2450,7 @@ impl Chat {
                 || self.key_packages_sent.len() < MAX_HELD_KEY_PACKAGES
             {
                 let sent = self.key_packages_sent.entry(peer).or_insert(0);
-                if *sent >= MAX_HELLO_KEY_PACKAGES {
+                if *sent > MAX_HELLO_KEY_PACKAGES {
                     return Ok(());
                 }
                 *sent += 1;
