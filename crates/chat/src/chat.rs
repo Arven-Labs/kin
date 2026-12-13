@@ -747,6 +747,9 @@ pub struct Chat {
     /// P31 (au): peers cujo `KeyPackage` já foi recusado por **revogação** nesta conexão. Os seguintes são
     /// ignorados antes de criar o grupo (sem `create` + `invite` + `delete` nem `Dropped`). Em memória, com
     /// teto ([`MAX_HELD_KEY_PACKAGES`], cheio = reprocessa, como antes); sai em `PeerDisconnected`.
+    /// Limites (auditoria): vale por Peer ID, não por certificado (um certificado novo do mesmo `device.key`
+    /// só é avaliado depois da queda de todas as conexões); e o retorno mudo não limpa o `lost_state`, que a
+    /// recusa comum limpava (só o próprio peer o remarca, e a fila vai à caixa postal na desconexão).
     refused_key_packages: HashSet<PeerId>,
     /// Mensagens MLS de época futura por peer, à espera do commit que falta (P9). Só em memória.
     future: HashMap<PeerId, Vec<Vec<u8>>>,
@@ -6269,6 +6272,39 @@ mod tests {
             matches!(again, Error::Crypto(CryptoError::Revoked)),
             "{again:?}"
         );
+    }
+
+    /// P31 (au), teto: com 65 peers revogados, 64 ficam mudos na repetição e o 65º é reavaliado (recusado de
+    /// novo por `Revoked`), como antes do conjunto.
+    #[tokio::test]
+    async fn the_set_of_refused_peers_stops_growing_at_its_cap() {
+        let cap = MAX_HELD_KEY_PACKAGES;
+        let id_a = StandaloneIdentity::generate();
+        let id_b = StandaloneIdentity::generate();
+        let mut keys: Vec<DeviceKey> = (0..=cap + 1).map(|_| DeviceKey::generate()).collect();
+        keys.sort_by_key(|key| key.peer_id());
+        let (dev_a, others) = keys.split_first().unwrap();
+        let mut ana = chat(&id_a, dev_a);
+        let mut sent = Vec::new();
+        for key in others {
+            let bia =
+                CryptoDevice::new(&id_b, &key.public_key(), &key.nostr_public_key(), 1).unwrap();
+            let tombstone = id_b.revoke_device(bia.certificate(), 2).unwrap();
+            ana.device.store_revocation(&tombstone).unwrap();
+            sent.push((key.peer_id(), bia.key_package().unwrap()));
+        }
+        assert_eq!(sent.len(), cap + 1, "premissa: um peer a mais que o teto");
+
+        for (peer, key_package) in &sent {
+            let first = ana.on_key_package(*peer, key_package).unwrap_err();
+            assert!(matches!(first, Error::Crypto(CryptoError::Revoked)));
+        }
+        let silent = sent
+            .iter()
+            .filter(|(peer, key_package)| ana.on_key_package(*peer, key_package).is_ok())
+            .count();
+
+        assert_eq!(silent, cap, "peers mudos na repetição");
     }
 
     /// P31 (au): só a recusa por **revogação** silencia. Uma recusa por identidade errada pode ser retentativa
