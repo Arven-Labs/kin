@@ -6346,6 +6346,81 @@ mod tests {
         }
     }
 
+    /// Ana com o MAIOR Peer ID (é ela quem responde `Hello` com `KeyPackage`) e `n` peers menores que ela.
+    fn ana_above(n: usize) -> (Chat, Vec<PeerId>) {
+        let mut keys: Vec<DeviceKey> = (0..=n).map(|_| DeviceKey::generate()).collect();
+        keys.sort_by_key(|key| key.peer_id());
+        let dev_a = keys.pop().unwrap();
+        let peers = keys.iter().map(|key| key.peer_id()).collect();
+        (chat(&StandaloneIdentity::generate(), &dev_a), peers)
+    }
+
+    /// Quantos `KeyPackage` a Ana enviou a `peer` (lidos do que o `transmit` registrou).
+    fn key_packages_sent_to(ana: &Chat, peer: PeerId) -> usize {
+        ana.transmitted
+            .iter()
+            .filter(|(to, data)| {
+                *to == peer && matches!(Envelope::decode(data), Ok(Envelope::KeyPackage(_)))
+            })
+            .count()
+    }
+
+    fn send_hellos(ana: &mut Chat, peer: PeerId, times: usize) {
+        for _ in 0..times {
+            ana.on_hello(peer, None, None, None).unwrap();
+        }
+    }
+
+    /// P31 (au), lado `Hello`: um peer sem conversa que repete o `Hello` não faz Ana gerar (e gravar no banco)
+    /// um `KeyPackage` por `Hello`. Saem os 8 primeiros (o pior caso legítimo é ~4) e o resto é ignorado.
+    #[tokio::test]
+    async fn twenty_hellos_make_exactly_eight_key_packages() {
+        let (mut ana, peers) = ana_above(1);
+
+        send_hellos(&mut ana, peers[0], 20);
+
+        assert_eq!(key_packages_sent_to(&ana, peers[0]), 8);
+    }
+
+    /// P31 (au), controle: o 1º `Hello` recebe o `KeyPackage` (o teto não corta o caminho normal).
+    #[tokio::test]
+    async fn the_first_hello_gets_a_key_package() {
+        let (mut ana, peers) = ana_above(1);
+
+        send_hellos(&mut ana, peers[0], 1);
+
+        assert_eq!(key_packages_sent_to(&ana, peers[0]), 1);
+    }
+
+    /// P31 (au): o contador é por conexão: depois de cair e reconectar, o peer volta a receber `KeyPackage`.
+    #[tokio::test]
+    async fn the_count_starts_over_after_the_peer_reconnects() {
+        let (mut ana, peers) = ana_above(1);
+        send_hellos(&mut ana, peers[0], 20);
+        assert_eq!(
+            key_packages_sent_to(&ana, peers[0]),
+            8,
+            "premissa: o teto vale"
+        );
+
+        ana.handle(NodeEvent::PeerDisconnected(peers[0]));
+        send_hellos(&mut ana, peers[0], 1);
+
+        assert_eq!(key_packages_sent_to(&ana, peers[0]), 9);
+    }
+
+    /// P31 (au): o contador é por peer: quem estourou o teto não tira o `KeyPackage` de outro peer.
+    #[tokio::test]
+    async fn one_peer_over_the_cap_does_not_starve_another() {
+        let (mut ana, peers) = ana_above(2);
+        send_hellos(&mut ana, peers[0], 20);
+
+        send_hellos(&mut ana, peers[1], 1);
+
+        assert_eq!(key_packages_sent_to(&ana, peers[0]), 8);
+        assert_eq!(key_packages_sent_to(&ana, peers[1]), 1);
+    }
+
     /// O certificado que o `Hello` leva a `peer` (`None` se foi sem), lido do envelope em voo.
     fn hello_certificate_sent_to(chat: &mut Chat, peer: PeerId) -> Option<Option<Vec<u8>>> {
         chat.handshake.clear();
