@@ -2050,6 +2050,7 @@ impl Chat {
         self.leave_flight(*peer, id);
         self.depositing
             .retain(|_, (p, m)| !(*p == *peer && *m == *id));
+        self.pending.retain(|_, m| m.as_ref() != Some(id));
         self.late_ack.remove(&(*peer, *id));
         self.replayed.remove(&(*peer, *id));
         Ok(())
