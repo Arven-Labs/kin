@@ -283,7 +283,8 @@ const STALE_RECOVERY_WINDOW: Duration = Duration::from_secs(600);
 const RECOVERING_TTL: Duration = Duration::from_secs(24 * 3600);
 
 /// P31 (furo da fila): o texto do `SendFailed` quando a mensagem da fila foi escrita para uma identidade e a
-/// conversa com o device agora não é só com ela (outra identidade, mais de uma, ou nenhum outro membro). A fila
+/// conversa com o device agora não é só com ela (hoje, só a troca por outra identidade é alcançável; mais de uma
+/// identidade ou nenhum outro membro são defesa em profundidade, cobertos pelo mesmo texto). A fila
 /// guarda "sem ack", não "não enviada": uma mensagem depositada na caixa postal, ou transmitida com o ack perdido,
 /// também chega aqui, então o texto não afirma que ela não foi entregue.
 const QUEUE_DESTINATION_CHANGED: &str = "A conversa com este device não é mais só com o destinatário original; a mensagem saiu da fila e pode já ter sido entregue";
@@ -1658,8 +1659,9 @@ impl Chat {
     /// Põe `text` na outbox do peer e tenta enviar; `parent` faz a mensagem responder a outra
     /// (thread). A mensagem só é cifrada na hora de sair. Se o peer está offline, a janela está cheia
     /// ou o envio falha, chega [`ChatEvent::Queued`] e ela sai sozinha quando der; a entrega chega
-    /// depois como [`ChatEvent::Delivered`]. Se a conversa com o device passar a ser de outra identidade antes
-    /// de ela sair (P31), ela é descartada da fila e chega [`ChatEvent::SendFailed`].
+    /// depois como [`ChatEvent::Delivered`]. Se, enquanto ela espera na fila (sem ack, mesmo depositada), a
+    /// conversa com o device deixar de ser só com o destinatário (P31), ela é descartada e chega
+    /// [`ChatEvent::SendFailed`].
     pub fn send(
         &mut self,
         peer: PeerId,
@@ -2037,8 +2039,12 @@ impl Chat {
     /// Tira a entrada `(peer, id)` da fila e do estado por peer que a referencia (voo, depósito pedido, ack
     /// tardio, reenvio do P36), para um depósito tardio não a reviver. **Não toca `pending`**: ele é por `SendId`
     /// e não guarda o peer, e o `send_to` põe o mesmo `MessageId` na fila de cada device; limpar por id apagaria o
-    /// envio em voo de outro device (e prenderia a janela dele). Quem chega aqui pelo envio direto nunca tem a
-    /// mensagem em voo para este peer (o envio a pula antes); o ack tardio que sobrar só encontra a linha ausente.
+    /// envio em voo de outro device (e prenderia a janela dele). Pelo envio direto a mensagem nunca está em voo
+    /// para este peer (o envio a pula antes). **Pelo depósito pode estar** (`undeposited` não filtra o voo): com o
+    /// peer recém-desconectado, o `SendFailed` do transporte que chega depois emite `Queued` de uma linha que já
+    /// saiu da fila. Não é alcançável pela troca de identidade (a conversa que muda tem de passar por uma
+    /// desconexão, e sem conversa a conferência não descarta), só por entrada corrompida com a mensagem em voo, e
+    /// o ramo `Malformed` já fazia o mesmo antes do P31. Um ack que chegasse emitiria `Delivered` (verdadeiro).
     fn discard_queued(&mut self, peer: &PeerId, id: &MessageId) -> Result<(), Error> {
         self.outbox.remove(peer, id)?;
         self.leave_flight(*peer, id);
@@ -5421,23 +5427,28 @@ mod tests {
         );
     }
 
-    /// O grupo cresceu: a conversa com o device agora é com X **e** Z. A mensagem escrita só para X não sai (o
-    /// texto em claro iria também para Z). Decide o `len != 1` da conferência, que `[Z]` sozinho não exerce.
-    #[tokio::test]
-    async fn a_message_queued_for_x_is_not_sent_through_a_conversation_with_x_and_z() {
+    /// Defesa em profundidade, não um caso alcançável hoje (`MAX_MEMBERS` é 2 e o chat convida uma vez por
+    /// `create`): a conversa com o device passa a ter X **e** Z. A mensagem escrita só para X não sai (o texto
+    /// em claro iria também para Z). A conferência é a igualdade de `peers()` com `[X]`; `[Z]` sozinho não exerce
+    /// o ramo de dois membros, e `peers()` vem na ordem das folhas, então os dois pedidos de convite entram.
+    async fn a_queue_for_x_meets_a_group_of(z_first: bool) {
         let mut s = ana_with_a_queue_for_x_and_no_conversation();
         let dev_c = DeviceKey::generate();
         let mut group = Conversation::create(&s.ana.device).unwrap();
-        group
-            .invite(&key_package_for(&s.dev_b, &s.x), &Expected::default())
-            .unwrap();
-        group
-            .invite(&key_package_for(&dev_c, &s.z), &Expected::default())
-            .unwrap();
+        let packages = [
+            key_package_for(&s.dev_b, &s.x),
+            key_package_for(&dev_c, &s.z),
+        ];
+        let order: [usize; 2] = if z_first { [1, 0] } else { [0, 1] };
+        for i in order {
+            group.invite(&packages[i], &Expected::default()).unwrap();
+        }
+        let members = group.peers().unwrap();
+        assert_eq!(members.len(), 2, "premissa: dois outros lados");
         assert_eq!(
-            group.peers().unwrap().len(),
-            2,
-            "premissa: dois outros lados"
+            members.first() == Some(&s.x.id()),
+            !z_first,
+            "premissa: a ordem das folhas é a dos convites"
         );
         s.ana.conversations.insert(s.b, group);
         events(&mut s.ana);
@@ -5452,6 +5463,16 @@ mod tests {
             vec![QUEUE_DESTINATION_CHANGED.to_string()],
             "{seen:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_message_queued_for_x_is_not_sent_through_a_conversation_with_x_then_z() {
+        a_queue_for_x_meets_a_group_of(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_message_queued_for_x_is_not_sent_through_a_conversation_with_z_then_x() {
+        a_queue_for_x_meets_a_group_of(true).await;
     }
 
     /// O descarte de uma entrada da fila não toca o envio em voo de OUTRO peer com o mesmo `MessageId` (o
@@ -5477,12 +5498,15 @@ mod tests {
     }
 
     /// O descarte limpa tudo o que referencia `(peer, id)`: voo, depósito pedido, ack tardio e reenvio do P36; e só
-    /// isso (o mesmo id em outro peer fica). Caracterização: o descarte pelo caminho comum nunca chega com a
-    /// mensagem em voo (o envio a pula), então só a chamada direta exerce cada braço.
+    /// isso (o mesmo id em outro peer fica, e outro id do mesmo peer também). Caracterização: o descarte pelo
+    /// caminho comum nunca chega com a mensagem em voo (o envio a pula), então só a chamada direta exerce cada
+    /// braço. **Limite: a fiação (`plaintext_of` chama `discard_queued`, e não só `outbox.remove`) não é provada
+    /// por este teste**, porque nenhum caminho alcançável monta esse estado antes do descarte.
     #[tokio::test]
     async fn discarding_a_queued_message_clears_every_trace_of_it_for_that_peer_only() {
         let mut s = ana_with_a_queue_for_x_and_no_conversation();
         let other = PeerId::random();
+        let keep = Message::new("outra do mesmo peer".into(), None).id;
         for peer in [s.b, other] {
             s.ana.in_flight.entry(peer).or_default().insert(s.id);
             s.ana
@@ -5491,9 +5515,32 @@ mod tests {
             s.ana.late_ack.insert((peer, s.id));
             s.ana.replayed.insert((peer, s.id));
         }
+        s.ana.in_flight.entry(s.b).or_default().insert(keep);
+        s.ana.depositing.insert(DepositId(3), (s.b, keep));
+        s.ana.late_ack.insert((s.b, keep));
+        s.ana.replayed.insert((s.b, keep));
 
         s.ana.discard_queued(&s.b, &s.id).unwrap();
 
+        assert!(
+            s.ana.is_in_flight(&s.b, &keep),
+            "outro id do mesmo peer: voo"
+        );
+        assert!(
+            s.ana
+                .depositing
+                .values()
+                .any(|(p, m)| *p == s.b && *m == keep),
+            "outro id do mesmo peer: depósito"
+        );
+        assert!(
+            s.ana.late_ack.contains(&(s.b, keep)),
+            "outro id do mesmo peer: ack tardio"
+        );
+        assert!(
+            s.ana.replayed.contains(&(s.b, keep)),
+            "outro id do mesmo peer: reenvio"
+        );
         assert_eq!(s.ana.queued(&s.b), 0);
         assert!(!s.ana.is_in_flight(&s.b, &s.id), "voo");
         assert!(
