@@ -2536,7 +2536,7 @@ impl Chat {
         if certificate.verify().is_err() || certificate.network_peer_id() != peer {
             return Err(Error::Malformed);
         }
-        if self.device.is_revoked(&certificate)? {
+        if self.device.is_revoked(&certificate)? && peer == self.peer_id() {
             return Ok(false);
         }
         // Com pedido pendente ou aprovado, a identidade que o dono viu é a que vale: um 2º `Hello` com outro
