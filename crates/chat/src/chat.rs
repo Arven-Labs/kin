@@ -2048,8 +2048,6 @@ impl Chat {
     fn discard_queued(&mut self, peer: &PeerId, id: &MessageId) -> Result<(), Error> {
         self.outbox.remove(peer, id)?;
         self.leave_flight(*peer, id);
-        self.depositing
-            .retain(|_, (p, m)| !(*p == *peer && *m == *id));
         self.late_ack.remove(&(*peer, *id));
         self.replayed.remove(&(*peer, *id));
         Ok(())
