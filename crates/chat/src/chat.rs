@@ -1953,7 +1953,10 @@ impl Chat {
             if asked + done >= MAILBOX_WINDOW {
                 break;
             }
-            let plaintext = match self.outgoing_plaintext(&peer, &message) {
+            let plaintext = match self
+                .outgoing_plaintext(&peer, &message)
+                .map(|_| Some(message.encode()))
+            {
                 Ok(Some(plaintext)) => plaintext,
                 Ok(None) => continue,
                 Err(e) => return self.drop_message(peer, e),
