@@ -3875,9 +3875,10 @@ impl Chat {
             // recuperação legítima (certificado novo e vivo da mesma identidade) precisa do pino; sem ele, com
             // o portão desligado, outra identidade com a mesma chave de rede entraria. Custo: até
             // `RECOVERING_TTL` o peer segue em `knows` e recebe `KeyPackage` (a conversa é recusada no `verify`).
+            let _ = &identity;
             if !self.conversations.contains_key(&peer)
                 && !self.recovering.contains_key(&peer)
-                && self.expected.get(&peer) == Some(&identity)
+                && self.expected.contains_key(&peer)
             {
                 self.expected.remove(&peer);
             }
