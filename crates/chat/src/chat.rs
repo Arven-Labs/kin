@@ -501,6 +501,10 @@ const MAX_HELD_KEY_PACKAGES: usize = 64;
 /// Quantas vezes por conexão um peer pode marcar `lost_state` pelo caminho do `state_id` (P36, auditoria,
 /// baixo 1): o `reset_done` só vale para a troca que dá certo, e uma tentativa que falha limpa a suspeita.
 const MAX_STATE_ID_MARKS: u8 = 2;
+/// Quantos `KeyPackage` novos (cada um grava no banco do MLS) respondo a `Hello`s de um mesmo peer numa
+/// conexão (P31 au). O pior caso legítimo são ~4 `Hello` (o da conexão, até [`MAX_STATE_ID_MARKS`] pelo
+/// `state_id` e o do `accept`); 8 é o dobro.
+const MAX_HELLO_KEY_PACKAGES: u8 = 8;
 /// Quantas mensagens com ack na janela da conexão extra se guardam por peer para o reenvio (P36, ADR 0044): o
 /// mesmo teto de [`MAILBOX_WINDOW`], que já limita o quanto fica sem confirmação.
 const MAX_REPLAY: usize = MAILBOX_WINDOW;
@@ -751,6 +755,10 @@ pub struct Chat {
     /// só é avaliado depois da queda de todas as conexões); e o retorno mudo não limpa o `lost_state`, que a
     /// recusa comum limpava (só o próprio peer o remarca, e a fila vai à caixa postal na desconexão).
     refused_key_packages: HashSet<PeerId>,
+    /// P31 (au, lado `Hello`): quantos `KeyPackage` gerei em resposta a `Hello` de cada peer nesta conexão, até
+    /// [`MAX_HELLO_KEY_PACKAGES`]; o excedente é ignorado em silêncio. Em memória, com `has_room` (cheio e peer
+    /// ausente = não conta, como antes); sai em `PeerDisconnected` (não em `drop_peer`: a conexão segue aberta).
+    key_packages_sent: HashMap<PeerId, u8>,
     /// Mensagens MLS de época futura por peer, à espera do commit que falta (P9). Só em memória.
     future: HashMap<PeerId, Vec<Vec<u8>>>,
     /// P9 (c, ADR 0041): quando (segundos Unix) a conversa com o peer foi abandonada por `Stale` pela última
@@ -1090,6 +1098,7 @@ impl Chat {
             dialed: HashSet::new(),
             held_key_packages: HashMap::new(),
             refused_key_packages: HashSet::new(),
+            key_packages_sent: HashMap::new(),
             future: HashMap::new(),
             stale_recovered: HashMap::new(),
             from_mailbox: false,
@@ -2180,6 +2189,7 @@ impl Chat {
                 self.dialed.remove(&peer);
                 self.held_key_packages.remove(&peer);
                 self.refused_key_packages.remove(&peer);
+                self.key_packages_sent.remove(&peer);
                 self.handshake_retries.retain(|(p, _), _| *p != peer);
                 self.announced.remove(&peer);
                 self.devices_announced.remove(&peer);
@@ -2429,6 +2439,14 @@ impl Chat {
         if needs_handshake && self.peer_id() > peer {
             if !self.admits(&peer)? {
                 return Ok(());
+            }
+            // P31 (au): `Hello` repetido não gera um `KeyPackage` (e uma escrita no banco) a cada vez.
+            if has_room(&self.key_packages_sent, &peer) {
+                let sent = self.key_packages_sent.entry(peer).or_insert(0);
+                if *sent >= MAX_HELLO_KEY_PACKAGES {
+                    return Ok(());
+                }
+                *sent += 1;
             }
             let kp = self.device.key_package()?;
             self.transmit(peer, &Envelope::KeyPackage(kp));
