@@ -1877,7 +1877,10 @@ impl Chat {
                 continue;
             }
             let requeued = match &destination {
-                Some(identity) => self.outbox.enqueue_for(&peer, &message, identity),
+                Some(identity) => {
+                    let _ = identity;
+                    self.outbox.enqueue(&peer, &message)
+                }
                 None => self.outbox.enqueue(&peer, &message),
             };
             if let Err(e) = requeued {
