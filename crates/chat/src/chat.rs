@@ -6473,8 +6473,11 @@ mod tests {
         assert_eq!(key_packages_sent_to(&ana, peer), 1);
     }
 
-    /// P31 (au3): a recusa não depende do portão. Com `require_invite` desligado (o portão não recusaria por
-    /// "sem identidade"), o device revogado também não recebe `KeyPackage`.
+    /// P31 (au3): a recusa do `Hello` COM certificado revogado não depende do portão. Com `require_invite`
+    /// desligado (o portão não recusaria por "sem identidade"), o device revogado também não recebe
+    /// `KeyPackage`. Limites abertos, sem teste (PENDING P31 au5): um `Hello` SEM certificado ainda recebe
+    /// (não dá para saber qual device é) com o portão desligado, ou ligado e o device em `knows`, ou com a
+    /// identidade deixada por um `Hello` vivo anterior ao tombstone.
     #[tokio::test]
     async fn a_hello_from_a_revoked_device_gets_no_key_package_with_the_gate_off() {
         let (mut ana, peer, certificate) = ana_and_hello_certificate(false, true);
