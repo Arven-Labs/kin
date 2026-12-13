@@ -3871,7 +3871,10 @@ impl Chat {
             // `on_device_list` também deixa o device listado em `expected`, e `knows` o admite por aí. Só sai
             // o que é desta identidade e sem conversa (com conversa, `knows` já admite por ela e `drop_peer`
             // limpa o `expected` quando a conversa é a do revogado). Em recuperação (P9 c) a identidade fixada
-            // fica, como em `release_expected`: sem o pino, outra identidade com a mesma chave de rede entraria.
+            // fica, como em `release_expected`: o certificado revogado do convite pode ser um velho, e a
+            // recuperação legítima (certificado novo e vivo da mesma identidade) precisa do pino; sem ele, com
+            // o portão desligado, outra identidade com a mesma chave de rede entraria. Custo: até
+            // `RECOVERING_TTL` o peer segue em `knows` e recebe `KeyPackage` (a conversa é recusada no `verify`).
             if !self.conversations.contains_key(&peer)
                 && !self.recovering.contains_key(&peer)
                 && self.expected.get(&peer) == Some(&identity)
@@ -6513,7 +6516,8 @@ mod tests {
     /// `KeyPackage`. Limites abertos, sem teste (PENDING P31 au5): um `Hello` SEM certificado ainda recebe
     /// (não dá para saber qual device é) com o portão desligado, ou ligado e o device em `knows` só por
     /// `dialed`, ou com a identidade deixada por um `Hello` vivo anterior ao tombstone. Listado e `expected`
-    /// estão fechados (P31 au5 c, d).
+    /// estão fechados (P31 au5 c, d), exceto o peer em recuperação (P9 c), que mantém o pino até
+    /// `RECOVERING_TTL`.
     #[tokio::test]
     async fn a_hello_from_a_revoked_device_gets_no_key_package_with_the_gate_off() {
         let (mut ana, peer, certificate) = ana_and_hello_certificate(false, true);
