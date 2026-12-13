@@ -3844,6 +3844,44 @@ impl Chat {
                 self.drop_message(peer, e);
             }
         }
+        self.forget_revoked_listed_devices();
+    }
+
+    /// P31 (au5 c, d): o device revogado que só está listado (`household`, `contact_devices`), sem conversa,
+    /// sai das duas listas e de `expected` (se for da identidade do convite): senão `knows` o admite e ele
+    /// recebe `KeyPackage`. A varredura acima só alcança `conversations`. Fica de fora, como limite escrito no
+    /// PENDING, o `dialed`. Um erro de leitura do store **não** esquece (não sei) e vira `Dropped`; a próxima
+    /// varredura repete.
+    fn forget_revoked_listed_devices(&mut self) {
+        let mut revoked = Vec::new();
+        let mut failures = Vec::new();
+        for (peer, invite) in self.household.iter().chain(self.contact_devices.iter()) {
+            match self.device.is_revoked(invite.certificate()) {
+                Ok(true) => revoked.push((*peer, invite.identity().clone())),
+                Ok(false) => {}
+                Err(e) => failures.push((*peer, Error::from(e))),
+            }
+        }
+        for (peer, error) in failures {
+            self.drop_message(peer, error);
+        }
+        for (peer, identity) in revoked {
+            self.household.remove(&peer);
+            self.contact_devices.remove(&peer);
+            // `on_device_list` também deixa o device listado em `expected`, e `knows` o admite por aí. Só sai
+            // o que é desta identidade e sem conversa (com conversa, `knows` já admite por ela e `drop_peer`
+            // limpa o `expected` quando a conversa é a do revogado). Em recuperação (P9 c) a identidade fixada
+            // fica, como em `release_expected`: o certificado revogado do convite pode ser um velho, e a
+            // recuperação legítima (certificado novo e vivo da mesma identidade) precisa do pino; sem ele, com
+            // o portão desligado, outra identidade com a mesma chave de rede entraria. Custo: até
+            // `RECOVERING_TTL` o peer segue em `knows` e recebe `KeyPackage` (a conversa é recusada no `verify`).
+            if !self.conversations.contains_key(&peer)
+                && !self.recovering.contains_key(&peer)
+                && self.expected.get(&peer) == Some(&identity)
+            {
+                self.expected.remove(&peer);
+            }
+        }
     }
 
     /// Consulta o store para cada conversa: os peers com certificado revogado ou v3 de identidade em v4 (com a
@@ -6476,8 +6514,10 @@ mod tests {
     /// P31 (au3): a recusa do `Hello` COM certificado revogado não depende do portão. Com `require_invite`
     /// desligado (o portão não recusaria por "sem identidade"), o device revogado também não recebe
     /// `KeyPackage`. Limites abertos, sem teste (PENDING P31 au5): um `Hello` SEM certificado ainda recebe
-    /// (não dá para saber qual device é) com o portão desligado, ou ligado e o device em `knows`, ou com a
-    /// identidade deixada por um `Hello` vivo anterior ao tombstone.
+    /// (não dá para saber qual device é) com o portão desligado, ou ligado e o device em `knows` só por
+    /// `dialed`, ou com a identidade deixada por um `Hello` vivo anterior ao tombstone. Listado e `expected`
+    /// estão fechados (P31 au5 c, d), exceto o peer em recuperação (P9 c), que mantém o pino até
+    /// `RECOVERING_TTL`.
     #[tokio::test]
     async fn a_hello_from_a_revoked_device_gets_no_key_package_with_the_gate_off() {
         let (mut ana, peer, certificate) = ana_and_hello_certificate(false, true);
@@ -6485,6 +6525,242 @@ mod tests {
         ana.on_hello(peer, None, Some(certificate), None).unwrap();
 
         assert_eq!(key_packages_sent_to(&ana, peer), 0);
+    }
+
+    /// P31 (au5 c, d): Ana (maior Peer ID, aceita `owner`), o tombstone de um device de `owner` (`revoked`,
+    /// ainda NÃO gravado) e um 2º device vivo da mesma identidade (`live`). Os dois são menores que Ana e ficam
+    /// listados (sem conversa) em `household` ou em `contact_devices`, conforme `contact`.
+    fn ana_with_listed_devices(contact: bool) -> (Chat, DeviceRevocation, (PeerId, PeerId)) {
+        ana_with_listed_devices_at(contact, None)
+    }
+
+    /// Como `ana_with_listed_devices`; com `db`, o `Chat` é aberto nesse arquivo (para o teste quebrar o store).
+    fn ana_with_listed_devices_at(
+        contact: bool,
+        db: Option<&Path>,
+    ) -> (Chat, DeviceRevocation, (PeerId, PeerId)) {
+        let (id_a, owner) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let mut keys = [
+            DeviceKey::generate(),
+            DeviceKey::generate(),
+            DeviceKey::generate(),
+        ];
+        keys.sort_by_key(|key| key.peer_id());
+        let [dev_revoked, dev_live, dev_a] = keys;
+        let mut ana = match db {
+            None => chat(&id_a, &dev_a),
+            Some(db) => Chat::open(
+                &id_a,
+                &dev_a,
+                NodeConfig {
+                    mdns: false,
+                    ..Default::default()
+                },
+                db,
+                None,
+            )
+            .unwrap(),
+        };
+        ana.set_require_invite(true);
+        ana.trust(owner.id()).unwrap();
+        let mut listed = Vec::new();
+        for key in [&dev_revoked, &dev_live] {
+            let device =
+                CryptoDevice::new(&owner, &key.public_key(), &key.nostr_public_key(), 1).unwrap();
+            let certificate =
+                DeviceCertificate::from_bytes(&device.certificate().to_bytes()).unwrap();
+            let invite = Invite::new(
+                certificate,
+                vec!["/ip4/203.0.113.1/tcp/1".parse::<Multiaddr>().unwrap()],
+            );
+            listed.push((key.peer_id(), invite));
+        }
+        // O tombstone é do MESMO certificado que o convite listado carrega.
+        let revocation = owner.revoke_device(listed[0].1.certificate(), 2).unwrap();
+        let peers = (listed[0].0, listed[1].0);
+        for (peer, invite) in listed {
+            // Como `on_device_list` (`expected.insert(device, owner)`): o device listado e discável também fica
+            // esperado, e `knows` o admite por aí mesmo depois de sair das listas.
+            ana.expected.insert(peer, invite.identity().clone());
+            if contact {
+                ana.contact_devices.insert(peer, invite);
+            } else {
+                ana.household.insert(peer, invite);
+            }
+            assert!(ana.knows(&peer), "premissa: o device listado é conhecido");
+        }
+        (ana, revocation, peers)
+    }
+
+    fn is_listed(ana: &Chat, contact: bool, peer: &PeerId) -> bool {
+        if contact {
+            ana.contact_devices.contains_key(peer)
+        } else {
+            ana.household.contains_key(peer)
+        }
+    }
+
+    /// P31 (au5 c, d): o `/revoke` local (`broadcast_revocation`) esquece o device revogado que só estava
+    /// listado (sem conversa), e deixa o vivo da mesma identidade.
+    #[tokio::test]
+    async fn a_local_revocation_forgets_the_listed_device_in_the_household() {
+        let (mut ana, revocation, (revoked, live)) = ana_with_listed_devices(false);
+
+        ana.broadcast_revocation(&revocation).unwrap();
+
+        assert!(!is_listed(&ana, false, &revoked));
+        assert!(is_listed(&ana, false, &live));
+    }
+
+    #[tokio::test]
+    async fn a_local_revocation_forgets_the_listed_device_in_the_contact_devices() {
+        let (mut ana, revocation, (revoked, live)) = ana_with_listed_devices(true);
+
+        ana.broadcast_revocation(&revocation).unwrap();
+
+        assert!(!is_listed(&ana, true, &revoked));
+        assert!(is_listed(&ana, true, &live));
+    }
+
+    /// P31 (au5 c): o mesmo, com o tombstone recebido de outro peer (`on_revocation`).
+    #[tokio::test]
+    async fn a_received_revocation_forgets_the_listed_device_in_the_household() {
+        let (mut ana, revocation, (revoked, live)) = ana_with_listed_devices(false);
+
+        ana.on_revocation(PeerId::random(), &revocation).unwrap();
+
+        assert!(!is_listed(&ana, false, &revoked));
+        assert!(is_listed(&ana, false, &live));
+    }
+
+    #[tokio::test]
+    async fn a_received_revocation_forgets_the_listed_device_in_the_contact_devices() {
+        let (mut ana, revocation, (revoked, live)) = ana_with_listed_devices(true);
+
+        ana.on_revocation(PeerId::random(), &revocation).unwrap();
+
+        assert!(!is_listed(&ana, true, &revoked));
+        assert!(is_listed(&ana, true, &live));
+    }
+
+    /// P31 (au5 c): depois do tombstone, um `Hello` sem certificado do device revogado só listado não recebe
+    /// `KeyPackage` (hoje `knows` o admite), e o do device vivo da mesma identidade recebe (controle).
+    #[tokio::test]
+    async fn a_hello_from_a_revoked_listed_device_gets_no_key_package() {
+        let (mut ana, revocation, (revoked, live)) = ana_with_listed_devices(false);
+        ana.on_revocation(PeerId::random(), &revocation).unwrap();
+
+        ana.on_hello(revoked, None, None, None).unwrap();
+        ana.on_hello(live, None, None, None).unwrap();
+
+        assert_eq!(key_packages_sent_to(&ana, revoked), 0);
+        assert_eq!(key_packages_sent_to(&ana, live), 1);
+    }
+
+    /// P31 (au5 c): com o device também em `expected` (como `on_device_list` o deixa), o tombstone o tira de
+    /// `knows`; o vivo da mesma identidade continua conhecido. Os dois caminhos e as duas listas.
+    #[tokio::test]
+    async fn a_revocation_makes_ana_stop_knowing_the_listed_expected_device() {
+        for (contact, local) in [(false, true), (true, true), (false, false), (true, false)] {
+            let (mut ana, revocation, (revoked, live)) = ana_with_listed_devices(contact);
+            assert!(ana.expected.contains_key(&revoked), "premissa");
+
+            if local {
+                ana.broadcast_revocation(&revocation).unwrap();
+            } else {
+                ana.on_revocation(PeerId::random(), &revocation).unwrap();
+            }
+
+            assert!(
+                !ana.knows(&revoked),
+                "contact={contact} local={local}: ainda conhecido"
+            );
+            assert!(ana.knows(&live), "contact={contact} local={local}: vivo");
+        }
+    }
+
+    /// P31 (au5 c, d), falha fechada na leitura: com o store de tombstones ilegível não sei quem está
+    /// revogado, então a varredura **não** esquece ninguém (nem das listas, nem de `expected`) e avisa com um
+    /// `Dropped` por device listado (os dois, o revogado e o vivo). Técnica de `tests/revoked_reopen.rs`.
+    #[tokio::test]
+    async fn an_unreadable_revocation_store_forgets_no_listed_device_and_reports_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ana.db");
+        let (mut ana, _revocation, (revoked, live)) = ana_with_listed_devices_at(false, Some(&db));
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP TABLE kin_revocations; CREATE TABLE kin_revocations (broken INTEGER);",
+        )
+        .unwrap();
+        drop(conn);
+
+        ana.drop_revoked_peers();
+
+        assert!(is_listed(&ana, false, &revoked) && is_listed(&ana, false, &live));
+        assert!(ana.expected.contains_key(&revoked) && ana.expected.contains_key(&live));
+        let dropped: Vec<PeerId> = ana
+            .queue
+            .iter()
+            .filter_map(|event| match event {
+                ChatEvent::Dropped { peer, .. } => Some(*peer),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            dropped.contains(&revoked) && dropped.contains(&live),
+            "{dropped:?}"
+        );
+    }
+
+    /// P31 (au5 c): `expected` guarda a identidade que o dono esperava; se é de OUTRA identidade que a do
+    /// certificado revogado, o tombstone não o toca.
+    #[tokio::test]
+    async fn a_revocation_keeps_an_expected_entry_of_another_identity() {
+        let (mut ana, revocation, (revoked, _)) = ana_with_listed_devices(false);
+        let other = StandaloneIdentity::generate().id();
+        ana.expected.insert(revoked, other.clone());
+
+        ana.on_revocation(PeerId::random(), &revocation).unwrap();
+
+        assert_eq!(ana.expected.get(&revoked), Some(&other));
+        assert!(
+            !is_listed(&ana, false, &revoked),
+            "a lista sai pelo certificado, mesmo com `expected` de outra identidade"
+        );
+    }
+
+    /// P31 (au5 c): o device listado SEM `expected` (só endereço privado: não é discado) também sai das duas
+    /// listas. Sem este caso, mover a remoção das listas para dentro do `if` do `expected` passaria.
+    #[tokio::test]
+    async fn a_revocation_forgets_a_listed_device_that_is_not_expected() {
+        for contact in [false, true] {
+            let (mut ana, revocation, (revoked, live)) = ana_with_listed_devices(contact);
+            ana.expected.clear();
+
+            ana.on_revocation(PeerId::random(), &revocation).unwrap();
+
+            assert!(!is_listed(&ana, contact, &revoked), "contact={contact}");
+            assert!(is_listed(&ana, contact, &live), "contact={contact}: vivo");
+        }
+    }
+
+    /// P31 (au5 c), P9 c: peer em recuperação (`recovering`) mantém a identidade fixada em `expected`, mesmo
+    /// com o tombstone do certificado listado: sem o pino, uma identidade nova com a mesma chave de rede
+    /// entraria no lugar (a regra de `release_expected`).
+    #[tokio::test]
+    async fn a_revocation_keeps_the_pin_of_a_peer_that_is_recovering() {
+        let (mut ana, revocation, (revoked, _)) = ana_with_listed_devices(true);
+        let pinned = ana.expected.get(&revoked).cloned().unwrap();
+        ana.recovering.insert(revoked, (pinned.clone(), now_secs()));
+
+        ana.on_revocation(PeerId::random(), &revocation).unwrap();
+
+        assert_eq!(ana.expected.get(&revoked), Some(&pinned));
+        assert!(ana.recovering.contains_key(&revoked));
+        assert!(!is_listed(&ana, true, &revoked), "a lista sai mesmo assim");
     }
 
     /// P31 (au): o contador é por conexão: depois de cair e reconectar, o peer volta a receber `KeyPackage`.
