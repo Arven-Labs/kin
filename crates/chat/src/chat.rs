@@ -283,8 +283,7 @@ const STALE_RECOVERY_WINDOW: Duration = Duration::from_secs(600);
 const RECOVERING_TTL: Duration = Duration::from_secs(24 * 3600);
 
 /// P31 (furo da fila): o texto do `SendFailed` quando a mensagem da fila foi escrita para uma identidade e a
-/// conversa com o device agora é de outra. ESQUELETO: ainda sem uso.
-#[allow(dead_code)]
+/// conversa com o device agora não é só com ela (outra identidade, ou mais de uma).
 const QUEUE_DESTINATION_CHANGED: &str =
     "A conversa com este device agora é de outra identidade; a mensagem não foi enviada";
 
@@ -724,7 +723,8 @@ pub struct Chat {
     extra_connection: HashSet<PeerId>,
     /// Mensagens com ack recebido **dentro** da janela (`extra_connection`), por peer, com a hora do ack (P36,
     /// ADR 0044): se a conversa for refeita, voltam à outbox. Teto [`MAX_REPLAY`] por peer e [`REPLAY_MAX_AGE`].
-    replay: HashMap<PeerId, VecDeque<(Message, Instant)>>,
+    /// Cada item leva o destino que a linha tinha (`dest_identity`), para a recolocada continuar conferível (P31).
+    replay: HashMap<PeerId, VecDeque<(Message, Option<IdentityId>, Instant)>>,
     /// Mensagens recolocadas na outbox pelo reenvio: o ack delas não emite `Delivered` de novo (a aplicação já viu).
     replayed: HashSet<(PeerId, MessageId)>,
     /// Mensagens que estavam em voo para o peer quando a conversa foi refeita (P36, auditoria, médio 2): o ack
@@ -1835,10 +1835,14 @@ impl Chat {
         let Some(message) = entries.into_iter().find(|m| m.id == *id) else {
             return;
         };
+        // O destino também é lido do banco: erro de leitura não guarda (um destino ilegível não pode virar "sem destino").
+        let Ok(destination) = self.outbox.destination(&peer, id) else {
+            return;
+        };
         let kept = self.replay.entry(peer).or_default();
         // Poda por idade a cada entrada: numa conexão longa com a janela aberta o buffer não guarda texto velho.
-        kept.retain(|(_, acked_at)| acked_at.elapsed() <= REPLAY_MAX_AGE);
-        kept.push_back((message, Instant::now()));
+        kept.retain(|(_, _, acked_at)| acked_at.elapsed() <= REPLAY_MAX_AGE);
+        kept.push_back((message, destination, Instant::now()));
         while kept.len() > MAX_REPLAY {
             kept.pop_front();
         }
@@ -1864,11 +1868,15 @@ impl Chat {
         let Some(kept) = self.replay.remove(&peer) else {
             return;
         };
-        for (message, acked_at) in kept {
+        for (message, destination, acked_at) in kept {
             if acked_at.elapsed() > REPLAY_MAX_AGE {
                 continue;
             }
-            if let Err(e) = self.outbox.enqueue(&peer, &message) {
+            let requeued = match &destination {
+                Some(identity) => self.outbox.enqueue_for(&peer, &message, identity),
+                None => self.outbox.enqueue(&peer, &message),
+            };
+            if let Err(e) = requeued {
                 self.drop_message(peer, e);
                 continue;
             }
@@ -1970,23 +1978,69 @@ impl Chat {
         peer: &PeerId,
         message: &Message,
     ) -> Result<Option<Vec<u8>>, Error> {
-        match self.outbox.entry_kind(peer, &message.id) {
-            Ok(EntryKind::Plain) => Ok(Some(message.encode())),
-            Ok(EntryKind::Mirror(to)) => Ok(Some(
+        match self.plaintext_of(peer, message) {
+            Err(Error::Malformed) => {
+                self.discard_queued(peer, &message.id)?;
+                self.drop_message(*peer, Error::Malformed);
+                Ok(None)
+            }
+            other => other,
+        }
+    }
+
+    /// O miolo de [`Self::outgoing_plaintext`]: `Err(Malformed)` é a entrada (tipo ou destino) ilegível, que quem
+    /// chama apaga.
+    fn plaintext_of(&mut self, peer: &PeerId, message: &Message) -> Result<Option<Vec<u8>>, Error> {
+        match self.outbox.entry_kind(peer, &message.id)? {
+            EntryKind::Plain => {
+                // P31: a mensagem foi escrita para uma identidade e a conversa de agora é de outra: não sai.
+                if self.queued_for_another_identity(peer, &message.id)? {
+                    self.discard_queued(peer, &message.id)?;
+                    self.queue.push_back(ChatEvent::SendFailed {
+                        peer: *peer,
+                        message: Some(message.id),
+                        reason: QUEUE_DESTINATION_CHANGED.into(),
+                    });
+                    return Ok(None);
+                }
+                Ok(Some(message.encode()))
+            }
+            EntryKind::Mirror(to) => Ok(Some(
                 Payload::Sent {
                     to,
                     message: message.clone(),
                 }
                 .encode(),
             )),
-            Ok(EntryKind::Missing) => Ok(None),
-            Err(Error::Malformed) => {
-                self.outbox.remove(peer, &message.id)?;
-                self.drop_message(*peer, Error::Malformed);
-                Ok(None)
-            }
-            Err(e) => Err(e),
+            EntryKind::Missing => Ok(None),
         }
+    }
+
+    /// P31 (furo da fila): a entrada comum `id` foi escrita para uma identidade e a conversa que existe agora com
+    /// `peer` não é só com ela. **Só confere com conversa**: sem ela (o `recover_from_stale` a tira e mantém a fila
+    /// de propósito, e o P16 a refaz) não há divergência, e a fila fica como está. Entrada sem destino (anterior ao
+    /// esquema 11) não é conferida.
+    fn queued_for_another_identity(&self, peer: &PeerId, id: &MessageId) -> Result<bool, Error> {
+        let Some(conversation) = self.conversations.get(peer) else {
+            return Ok(false);
+        };
+        let Some(written_for) = self.outbox.destination(peer, id)? else {
+            return Ok(false);
+        };
+        Ok(conversation.peers()?.as_slice() != std::slice::from_ref(&written_for))
+    }
+
+    /// Tira a entrada `(peer, id)` da fila e de todo o estado que a referencia (voo, depósito pedido, ack
+    /// pendente, ack tardio, reenvio do P36), para um ack ou depósito tardio não a reviver nem emitir `Delivered`.
+    fn discard_queued(&mut self, peer: &PeerId, id: &MessageId) -> Result<(), Error> {
+        self.outbox.remove(peer, id)?;
+        self.leave_flight(*peer, id);
+        self.depositing
+            .retain(|_, (p, m)| !(*p == *peer && *m == *id));
+        self.pending.retain(|_, m| m.as_ref() != Some(id));
+        self.late_ack.remove(&(*peer, *id));
+        self.replayed.remove(&(*peer, *id));
+        Ok(())
     }
 
     /// Envia o que está na outbox do peer, do mais antigo ao mais novo, até encher a janela

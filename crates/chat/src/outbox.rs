@@ -287,27 +287,58 @@ impl Outbox {
     }
 
     /// Como [`Self::enqueue`], mas grava para quem a mensagem foi escrita (a identidade da conversa na hora do
-    /// envio). ESQUELETO (P31, furo da fila): ainda não grava nada.
+    /// envio).
     pub(crate) fn enqueue_for(
         &self,
         peer: &PeerId,
         message: &Message,
         destination: &IdentityId,
     ) -> Result<(), Error> {
-        let _ = destination;
-        self.enqueue(peer, message)
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO kin_outbox (peer, id, parent, sent_at_ms, text, dest_identity)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    peer.to_string(),
+                    &message.id.as_bytes()[..],
+                    message.parent.as_ref().map(|p| p.as_bytes().to_vec()),
+                    message.sent_at_ms as i64,
+                    message.text,
+                    destination.public_key().encode_protobuf(),
+                ],
+            )
+            .map_err(Error::storage)?;
+        Ok(())
     }
 
     /// A identidade para a qual a entrada comum `id` de `peer` foi escrita; `None` = entrada sem destino
-    /// (anterior ao esquema 11, ou escrita sem conversa de uma só identidade). ESQUELETO: sempre `None`.
-    #[allow(dead_code)]
+    /// (anterior ao esquema 11, ou escrita sem conversa de uma só identidade), ou sem a entrada. Um destino
+    /// gravado que não decodifica é erro (`Malformed`), nunca `None`: virar "sem destino" desligaria a conferência.
     pub(crate) fn destination(
         &self,
         peer: &PeerId,
         id: &MessageId,
     ) -> Result<Option<IdentityId>, Error> {
-        let _ = (peer, id);
-        Ok(None)
+        let row: Option<Option<Vec<u8>>> = self
+            .conn
+            .query_row(
+                "SELECT dest_identity FROM kin_outbox WHERE peer = ?1 AND id = ?2",
+                params![peer.to_string(), &id.as_bytes()[..]],
+                |row| row.get(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+            .map_err(Error::storage)?;
+        row.flatten()
+            .map(|bytes| {
+                PublicKey::try_decode_protobuf(&bytes)
+                    .map(IdentityId::new)
+                    .map_err(|_| Error::Malformed)
+            })
+            .transpose()
     }
 
     /// Como [`Self::enqueue`], mas a entrada é um espelho (3.5): `peer` é um device meu e a mensagem
