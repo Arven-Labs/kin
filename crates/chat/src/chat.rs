@@ -3866,8 +3866,6 @@ impl Chat {
             self.drop_message(peer, error);
         }
         for (peer, identity) in revoked {
-            self.household.remove(&peer);
-            self.contact_devices.remove(&peer);
             // `on_device_list` também deixa o device listado em `expected`, e `knows` o admite por aí. Só sai
             // o que é desta identidade e sem conversa (com conversa, `knows` já admite por ela e `drop_peer`
             // limpa o `expected` quando a conversa é a do revogado). Em recuperação (P9 c) a identidade fixada
@@ -3879,6 +3877,8 @@ impl Chat {
                 && !self.recovering.contains_key(&peer)
                 && self.expected.get(&peer) == Some(&identity)
             {
+                self.household.remove(&peer);
+                self.contact_devices.remove(&peer);
                 self.expected.remove(&peer);
             }
         }
