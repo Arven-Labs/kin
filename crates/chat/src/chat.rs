@@ -1846,7 +1846,7 @@ impl Chat {
         let kept = self.replay.entry(peer).or_default();
         // Poda por idade a cada entrada: numa conexão longa com a janela aberta o buffer não guarda texto velho.
         kept.retain(|(_, _, acked_at)| acked_at.elapsed() <= REPLAY_MAX_AGE);
-        kept.push_back((message, destination, Instant::now()));
+        kept.push_back((message, destination.filter(|_| false), Instant::now()));
         while kept.len() > MAX_REPLAY {
             kept.pop_front();
         }
