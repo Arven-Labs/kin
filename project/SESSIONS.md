@@ -3158,3 +3158,12 @@ Pedido: "oq fazemos agora?" e "sim" à recomendação (provar a falha fechada qu
 - **Limite escrito:** o ramo `Err` de `on_device_list` (`chat.rs:~2878`) **continua sem prova e não é alcançável por teste público**: `on_mls` roda `scan_one` antes do `decrypt` (`chat.rs:3570-3576`) e devolve `Err` com o mesmo store quebrado, então a lista nem é decifrada. Só um store "ruim para um certificado e bom para o outro" (ou `NotEd25519`, inalcançável) o dispara. Um teste exigiria um gancho novo no `crypto`.
 - **Não verificado:** só `cargo fmt` e `cargo check` rodaram local.
 - **Aprendizado:** "sem costura" é afirmação de ausência: antes de escrever, `grep` por uma técnica já usada no mesmo repo (`DROP TABLE`, `execute_batch`) nos testes de integração.
+
+### 2026-12-13 — Sessão 86: P31 (aw), teste do grupo órfão em `on_key_package` (1 PR de teste + 2 mutações; individual)
+
+Pedido: "segue a recomendação" na abertura. **Quem usa:** ninguém; endurecimento, não aproxima o produto da vez do 1º usuário pagante.
+
+- **PR #749** (`p31-aw-grupo-orfao`): só `crates/chat/tests/revoked_reopen.rs` (+ o comentário de `chat.rs:2674`), 2 testes: controle `an_accepted_key_package_leaves_the_group_in_the_database` e `a_refused_key_package_leaves_no_group_in_the_database` (o `lower` já guarda o tombstone do device do `higher`; conta `openmls_group_data` por uma 2ª conexão). **Caracterização, verde de primeira** (nenhum caiu antes: o código já existe). Rodada 1 (`b8e576b`) falhou por erro meu de premissa do teste: usei `PeerConnected`, que é do transporte e dispara com a conversa recusada; só `ConversationReady` vale (`490c036`, CI verde, os dois `... ok` lidos no log).
+- **Mutações** (base `490c036`): M1 (`if false { delete }`) e M2 (`if replacing { delete }`) caíram no Clippy (`collapsible_if`), sem teste rodar, e foram refeitas: M1b (`drop(conversation)`, #752) e M2b (`delete` só se `replacing`, #753) caíram no passo Tests, só em `a_refused_key_package_leaves_no_group_in_the_database`, como previsto. Todas fechadas.
+- **Limite escrito:** só a recusa por tombstone foi montada; a por identidade errada (`expected`) não. Só `cargo fmt` e `cargo check` rodaram local. `security-auditor` dispensado (sem código de produto), decisão minha.
+- **Aprendizado:** evento de conexão do transporte não prova conversa aberta; o predicado de "conectou" de um teste de recusa tem de ser o evento da camada que recusa.

@@ -2671,7 +2671,7 @@ impl Chat {
             Ok(invite) => invite,
             Err(e) => {
                 // O grupo já está no banco: sem isto, um `KeyPackage` recusado (revogado, identidade errada)
-                // deixaria um grupo órfão por tentativa (P31 am). Sem teste no `chat`: não há como ver grupos.
+                // deixaria um grupo órfão por tentativa (P31 am). Provado por `revoked_reopen.rs` (P31 aw): conta `openmls_group_data`.
                 if let Err(delete) = conversation.delete() {
                     self.drop_message(peer, delete.into());
                 }
