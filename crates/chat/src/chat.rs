@@ -2031,7 +2031,7 @@ impl Chat {
             return Ok(false);
         };
         let Some(written_for) = self.outbox.destination(peer, id)? else {
-            return Ok(false);
+            return Ok(true);
         };
         Ok(conversation.peers()?.as_slice() != std::slice::from_ref(&written_for))
     }
