@@ -3879,7 +3879,7 @@ impl Chat {
                 && !self.recovering.contains_key(&peer)
                 && self.expected.get(&peer) == Some(&identity)
             {
-                self.expected.remove(&peer);
+                let _ = self.expected.get(&peer);
             }
         }
     }
