@@ -6429,7 +6429,11 @@ mod tests {
 
     /// Ana (maior Peer ID, aceita a identidade `owner`) e o `Hello` do device menor `peer`, com o certificado
     /// de `owner` (em bytes). Com `revoked`, Ana já tem o tombstone desse certificado (premissa conferida).
-    fn ana_and_hello_certificate(require_invite: bool, revoked: bool) -> (Chat, PeerId, Vec<u8>) {
+    /// O 4º valor é o tombstone desse certificado (só gravado em Ana com `revoked`).
+    fn ana_and_hello_certificate(
+        require_invite: bool,
+        revoked: bool,
+    ) -> (Chat, PeerId, Vec<u8>, DeviceRevocation) {
         let (id_a, owner) = (
             StandaloneIdentity::generate(),
             StandaloneIdentity::generate(),
@@ -6444,19 +6448,19 @@ mod tests {
             CryptoDevice::new(&owner, &dev_b.public_key(), &dev_b.nostr_public_key(), 1).unwrap();
         let certificate = device.certificate();
         assert_eq!(certificate.network_peer_id(), dev_b.peer_id());
+        let revocation = owner.revoke_device(certificate, 2).unwrap();
         if revoked {
-            let revocation = owner.revoke_device(certificate, 2).unwrap();
             ana.device.store_revocation(&revocation).unwrap();
         }
         assert_eq!(ana.is_revoked(certificate).unwrap(), revoked, "premissa");
-        (ana, dev_b.peer_id(), certificate.to_bytes())
+        (ana, dev_b.peer_id(), certificate.to_bytes(), revocation)
     }
 
     /// P31 (au3): um `Hello` com o certificado de um device revogado (de uma identidade aceita, com o portão
     /// ligado) não faz Ana gerar `KeyPackage` nenhum.
     #[tokio::test]
     async fn a_hello_from_a_revoked_device_gets_no_key_package() {
-        let (mut ana, peer, certificate) = ana_and_hello_certificate(true, true);
+        let (mut ana, peer, certificate, _) = ana_and_hello_certificate(true, true);
 
         ana.on_hello(peer, None, Some(certificate), None).unwrap();
 
@@ -6466,18 +6470,35 @@ mod tests {
     /// P31 (au3), controle: o mesmo `Hello` com o certificado ainda vivo recebe o `KeyPackage`.
     #[tokio::test]
     async fn a_hello_from_a_live_device_of_the_same_identity_gets_a_key_package() {
-        let (mut ana, peer, certificate) = ana_and_hello_certificate(true, false);
+        let (mut ana, peer, certificate, _) = ana_and_hello_certificate(true, false);
 
         ana.on_hello(peer, None, Some(certificate), None).unwrap();
 
         assert_eq!(key_packages_sent_to(&ana, peer), 1);
     }
 
-    /// P31 (au3): a recusa não depende do portão. Com `require_invite` desligado (o portão não recusaria por
-    /// "sem identidade"), o device revogado também não recebe `KeyPackage`.
+    /// P31 (au3), caso (b) do auditor: o device mandou um `Hello` vivo (a identidade fica guardada para o
+    /// portão) e o tombstone chega depois. Um `Hello` sem certificado não pode mais admiti-lo por aquela
+    /// identidade: só o 1º `KeyPackage`, o de antes do tombstone, saiu.
+    #[tokio::test]
+    async fn a_tombstone_forgets_the_identity_a_live_hello_had_left_for_the_gate() {
+        let (mut ana, peer, certificate, revocation) = ana_and_hello_certificate(true, false);
+        ana.on_hello(peer, None, Some(certificate), None).unwrap();
+        assert_eq!(key_packages_sent_to(&ana, peer), 1, "premissa");
+
+        ana.on_revocation(PeerId::random(), &revocation).unwrap();
+        ana.on_hello(peer, None, None, None).unwrap();
+
+        assert_eq!(key_packages_sent_to(&ana, peer), 1);
+    }
+
+    /// P31 (au3): a recusa do `Hello` COM certificado revogado não depende do portão. Com `require_invite`
+    /// desligado (o portão não recusaria por "sem identidade"), o device revogado também não recebe
+    /// `KeyPackage`. Limite: um `Hello` SEM certificado, com o portão desligado, ainda recebe (não dá para
+    /// saber qual device é).
     #[tokio::test]
     async fn a_hello_from_a_revoked_device_gets_no_key_package_with_the_gate_off() {
-        let (mut ana, peer, certificate) = ana_and_hello_certificate(false, true);
+        let (mut ana, peer, certificate, _) = ana_and_hello_certificate(false, true);
 
         ana.on_hello(peer, None, Some(certificate), None).unwrap();
 
