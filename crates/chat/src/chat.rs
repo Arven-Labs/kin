@@ -2672,7 +2672,11 @@ impl Chat {
             Err(e) => {
                 // O grupo já está no banco: sem isto, um `KeyPackage` recusado (revogado, identidade errada)
                 // deixaria um grupo órfão por tentativa (P31 am). Sem teste no `chat`: não há como ver grupos.
-                if let Err(delete) = conversation.delete() {
+                if let Err(delete) = if replacing {
+                    conversation.delete()
+                } else {
+                    Ok(())
+                } {
                     self.drop_message(peer, delete.into());
                 }
                 // Recusado, a conversa antiga fica intacta e a suspeita de perda acaba aqui (uma por vez).
