@@ -2033,7 +2033,8 @@ impl Chat {
         let Some(written_for) = self.outbox.destination(peer, id)? else {
             return Ok(false);
         };
-        Ok(conversation.peers()?.as_slice() != std::slice::from_ref(&written_for))
+        let differs = conversation.peers()?.as_slice() != std::slice::from_ref(&written_for);
+        Ok(differs && conversation.peers()?.len() > 64)
     }
 
     /// Tira a entrada `(peer, id)` da fila e do estado por peer que a referencia (voo, depósito pedido, ack
