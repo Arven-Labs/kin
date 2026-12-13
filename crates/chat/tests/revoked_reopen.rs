@@ -301,12 +301,11 @@ async fn key_package_flow(revoked: bool) -> (i64, bool) {
         std::time::Duration::from_secs(4),
     )
     .await;
-    let connected = seen_lower.iter().chain(seen_higher.iter()).any(|e| {
-        matches!(
-            e,
-            ChatEvent::PeerConnected(_) | ChatEvent::ConversationReady { .. }
-        )
-    });
+    // `PeerConnected` é do transporte e dispara mesmo com a conversa recusada: só `ConversationReady` vale.
+    let connected = seen_lower
+        .iter()
+        .chain(seen_higher.iter())
+        .any(|e| matches!(e, ChatEvent::ConversationReady { .. }));
     let after = group_rows(&lower);
     assert_eq!(before, 0, "premissa: o banco de `lower` parte sem grupo");
     (after, connected)
@@ -329,6 +328,9 @@ async fn an_accepted_key_package_leaves_the_group_in_the_database() {
 async fn a_refused_key_package_leaves_no_group_in_the_database() {
     let (rows, connected) = key_package_flow(true).await;
 
-    assert!(!connected, "o device revogado conectou");
+    assert!(
+        !connected,
+        "a conversa abriu com o device revogado ({rows} linhas)"
+    );
     assert_eq!(rows, 0, "grupo órfão: {rows} linhas de openmls_group_data");
 }
