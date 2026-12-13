@@ -501,6 +501,10 @@ const MAX_HELD_KEY_PACKAGES: usize = 64;
 /// Quantas vezes por conexão um peer pode marcar `lost_state` pelo caminho do `state_id` (P36, auditoria,
 /// baixo 1): o `reset_done` só vale para a troca que dá certo, e uma tentativa que falha limpa a suspeita.
 const MAX_STATE_ID_MARKS: u8 = 2;
+/// Quantos `KeyPackage` novos (cada um grava no banco do MLS) respondo a `Hello`s de um mesmo peer numa
+/// conexão (P31 au). Caso típico legítimo: 1 a 3 (o `Hello` da conexão, até 3 reenvios por falha de envio
+/// e 1 por `accept` com o peer conectado, que só conta se o peer é admitido); 8 deixa folga e ainda limita.
+const MAX_HELLO_KEY_PACKAGES: u8 = 8;
 /// Quantas mensagens com ack na janela da conexão extra se guardam por peer para o reenvio (P36, ADR 0044): o
 /// mesmo teto de [`MAILBOX_WINDOW`], que já limita o quanto fica sem confirmação.
 const MAX_REPLAY: usize = MAILBOX_WINDOW;
@@ -751,6 +755,15 @@ pub struct Chat {
     /// só é avaliado depois da queda de todas as conexões); e o retorno mudo não limpa o `lost_state`, que a
     /// recusa comum limpava (só o próprio peer o remarca, e a fila vai à caixa postal na desconexão).
     refused_key_packages: HashSet<PeerId>,
+    /// P31 (au, lado `Hello`): quantos `KeyPackage` gerei em resposta a `Hello` de cada peer nesta conexão, até
+    /// [`MAX_HELLO_KEY_PACKAGES`]; o excedente é ignorado em silêncio. Em memória, com teto de
+    /// [`MAX_HELD_KEY_PACKAGES`] peers (não `has_room`: o `MAX_KNOWN_DEVICES` é 8 e enche no uso normal); com o
+    /// mapa cheio, um peer ausente não é contado (falha aberta, como antes do P31 au). Sai em `PeerDisconnected`
+    /// (não em `drop_peer`: a conexão segue aberta) e **não** em `ready`/`replace_conversation`: a troca de
+    /// estado do P36, com a conexão antiga ainda de pé, divide o contador com o handshake inicial (limite
+    /// aceito, auditoria). O incremento vem antes de `key_package()`: contar a tentativa é de propósito, cada
+    /// uma toca o banco.
+    key_packages_sent: HashMap<PeerId, u8>,
     /// Mensagens MLS de época futura por peer, à espera do commit que falta (P9). Só em memória.
     future: HashMap<PeerId, Vec<Vec<u8>>>,
     /// P9 (c, ADR 0041): quando (segundos Unix) a conversa com o peer foi abandonada por `Stale` pela última
@@ -1090,6 +1103,7 @@ impl Chat {
             dialed: HashSet::new(),
             held_key_packages: HashMap::new(),
             refused_key_packages: HashSet::new(),
+            key_packages_sent: HashMap::new(),
             future: HashMap::new(),
             stale_recovered: HashMap::new(),
             from_mailbox: false,
@@ -2180,6 +2194,7 @@ impl Chat {
                 self.dialed.remove(&peer);
                 self.held_key_packages.remove(&peer);
                 self.refused_key_packages.remove(&peer);
+                self.key_packages_sent.remove(&peer);
                 self.handshake_retries.retain(|(p, _), _| *p != peer);
                 self.announced.remove(&peer);
                 self.devices_announced.remove(&peer);
@@ -2429,6 +2444,16 @@ impl Chat {
         if needs_handshake && self.peer_id() > peer {
             if !self.admits(&peer)? {
                 return Ok(());
+            }
+            // P31 (au): `Hello` repetido não gera um `KeyPackage` (e uma escrita no banco) a cada vez.
+            if self.key_packages_sent.contains_key(&peer)
+                || self.key_packages_sent.len() < MAX_HELD_KEY_PACKAGES
+            {
+                let sent = self.key_packages_sent.entry(peer).or_insert(0);
+                if *sent >= MAX_HELLO_KEY_PACKAGES {
+                    return Ok(());
+                }
+                *sent += 1;
             }
             let kp = self.device.key_package()?;
             self.transmit(peer, &Envelope::KeyPackage(kp));
@@ -6344,6 +6369,101 @@ mod tests {
                 "envio {round}: {err:?}"
             );
         }
+    }
+
+    /// Ana com o MAIOR Peer ID (é ela quem responde `Hello` com `KeyPackage`) e `n` peers menores que ela.
+    fn ana_above(n: usize) -> (Chat, Vec<PeerId>) {
+        let mut keys: Vec<DeviceKey> = (0..=n).map(|_| DeviceKey::generate()).collect();
+        keys.sort_by_key(|key| key.peer_id());
+        let dev_a = keys.pop().unwrap();
+        let peers = keys.iter().map(|key| key.peer_id()).collect();
+        (chat(&StandaloneIdentity::generate(), &dev_a), peers)
+    }
+
+    /// Quantos `KeyPackage` a Ana enviou a `peer` (lidos do que o `transmit` registrou).
+    fn key_packages_sent_to(ana: &Chat, peer: PeerId) -> usize {
+        ana.transmitted
+            .iter()
+            .filter(|(to, data)| {
+                *to == peer && matches!(Envelope::decode(data), Ok(Envelope::KeyPackage(_)))
+            })
+            .count()
+    }
+
+    fn send_hellos(ana: &mut Chat, peer: PeerId, times: usize) {
+        for _ in 0..times {
+            ana.on_hello(peer, None, None, None).unwrap();
+        }
+    }
+
+    /// P31 (au), lado `Hello`: um peer sem conversa que repete o `Hello` não faz Ana gerar (e gravar no banco)
+    /// um `KeyPackage` por `Hello`. Saem os 8 primeiros (o pior caso legítimo é ~4) e o resto é ignorado.
+    #[tokio::test]
+    async fn twenty_hellos_make_exactly_eight_key_packages() {
+        let (mut ana, peers) = ana_above(1);
+
+        send_hellos(&mut ana, peers[0], 20);
+
+        assert_eq!(key_packages_sent_to(&ana, peers[0]), 8);
+    }
+
+    /// P31 (au), controle: o 1º `Hello` recebe o `KeyPackage` (o teto não corta o caminho normal).
+    #[tokio::test]
+    async fn the_first_hello_gets_a_key_package() {
+        let (mut ana, peers) = ana_above(1);
+
+        send_hellos(&mut ana, peers[0], 1);
+
+        assert_eq!(key_packages_sent_to(&ana, peers[0]), 1);
+    }
+
+    /// P31 (au): o contador é por conexão: depois de cair e reconectar, o peer volta a receber `KeyPackage`.
+    #[tokio::test]
+    async fn the_count_starts_over_after_the_peer_reconnects() {
+        let (mut ana, peers) = ana_above(1);
+        send_hellos(&mut ana, peers[0], 20);
+        assert_eq!(
+            key_packages_sent_to(&ana, peers[0]),
+            8,
+            "premissa: o teto vale"
+        );
+
+        ana.handle(NodeEvent::PeerDisconnected(peers[0]));
+        send_hellos(&mut ana, peers[0], 1);
+
+        assert_eq!(key_packages_sent_to(&ana, peers[0]), 9);
+    }
+
+    /// P31 (au): com 64 peers já contados, o 65º não é contado e volta ao comportamento de antes (limite
+    /// escrito: o teto de 8 não protege além de `MAX_HELD_KEY_PACKAGES` peers conectados ao mesmo tempo).
+    #[tokio::test]
+    async fn a_peer_beyond_the_full_map_is_not_counted() {
+        let (mut ana, peers) = ana_above(MAX_HELD_KEY_PACKAGES + 1);
+        for peer in &peers[..MAX_HELD_KEY_PACKAGES] {
+            send_hellos(&mut ana, *peer, 1);
+        }
+        let outsider = peers[MAX_HELD_KEY_PACKAGES];
+
+        send_hellos(&mut ana, outsider, 20);
+
+        assert_eq!(key_packages_sent_to(&ana, outsider), 20);
+        assert_eq!(
+            key_packages_sent_to(&ana, peers[0]),
+            1,
+            "premissa: o 1º foi contado"
+        );
+    }
+
+    /// P31 (au): o contador é por peer: quem estourou o teto não tira o `KeyPackage` de outro peer.
+    #[tokio::test]
+    async fn one_peer_over_the_cap_does_not_starve_another() {
+        let (mut ana, peers) = ana_above(2);
+        send_hellos(&mut ana, peers[0], 20);
+
+        send_hellos(&mut ana, peers[1], 1);
+
+        assert_eq!(key_packages_sent_to(&ana, peers[0]), 8);
+        assert_eq!(key_packages_sent_to(&ana, peers[1]), 1);
     }
 
     /// O certificado que o `Hello` leva a `peer` (`None` se foi sem), lido do envelope em voo.
