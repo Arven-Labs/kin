@@ -3856,7 +3856,7 @@ impl Chat {
         let mut failures = Vec::new();
         for (peer, invite) in self.household.iter().chain(self.contact_devices.iter()) {
             match self.device.is_revoked(invite.certificate()) {
-                Ok(true) => revoked.push(*peer),
+                Ok(true) => revoked.push((*peer, invite.identity().clone())),
                 Ok(false) => {}
                 Err(e) => failures.push((*peer, Error::from(e))),
             }
@@ -3864,9 +3864,16 @@ impl Chat {
         for (peer, error) in failures {
             self.drop_message(peer, error);
         }
-        for peer in revoked {
+        for (peer, identity) in revoked {
             self.household.remove(&peer);
             self.contact_devices.remove(&peer);
+            // `on_device_list` também deixa o device listado em `expected`, e `knows` o admite por aí. Só sai
+            // o que é desta identidade e sem conversa (com conversa, `drop_peer` já cuidou).
+            if !self.conversations.contains_key(&peer)
+                && self.expected.get(&peer) == Some(&identity)
+            {
+                self.expected.remove(&peer);
+            }
         }
     }
 
