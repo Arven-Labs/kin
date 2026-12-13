@@ -260,3 +260,75 @@ async fn the_reopen_error_names_the_peer_that_could_not_be_dropped() {
 
     assert_open_error_names_the_peer(&open_error(&b), &a.peer_id());
 }
+
+/// Duas pessoas em que `lower` tem o menor Peer ID: é ela quem cria o grupo e roda `on_key_package`.
+fn lower_and_higher(dir: &std::path::Path) -> (Person, Person) {
+    loop {
+        let (lower, higher) = (Person::new(dir, "lower"), Person::new(dir, "higher"));
+        if lower.peer_id() < higher.peer_id() {
+            return (lower, higher);
+        }
+    }
+}
+
+/// Linhas de grupo MLS no banco de `person`, lidas por uma 2ª conexão (como o teste do store ilegível).
+fn group_rows(person: &Person) -> i64 {
+    let conn = rusqlite::Connection::open(&person.db).unwrap();
+    conn.query_row("SELECT COUNT(*) FROM openmls_group_data", [], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
+/// `higher` aceita o convite de `lower` (que tem o menor Peer ID e cria o grupo). Devolve as linhas de grupo
+/// de `lower` depois da conversa e se algum lado conectou. Com `revoked`, `lower` já guarda o tombstone do
+/// device de `higher`, então o `invite` recusa o `KeyPackage` DEPOIS de o grupo ser criado.
+async fn key_package_flow(revoked: bool) -> (i64, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let (lower, higher) = lower_and_higher(dir.path());
+    if revoked {
+        let certificate = higher.open().certificate().clone();
+        store_tombstone_while_closed(&higher, &lower, &certificate);
+    }
+    let (mut chat_lower, mut chat_higher) = (lower.open(), higher.open());
+    let addr = listen(&mut chat_lower).await;
+    let invite = chat_lower.invite(vec![addr]);
+    let before = group_rows(&lower);
+    chat_higher.accept(&invite).unwrap();
+    let (seen_lower, seen_higher) = settle(
+        &mut chat_lower,
+        &mut chat_higher,
+        std::time::Duration::from_secs(4),
+    )
+    .await;
+    let connected = seen_lower.iter().chain(seen_higher.iter()).any(|e| {
+        matches!(
+            e,
+            ChatEvent::PeerConnected(_) | ChatEvent::ConversationReady { .. }
+        )
+    });
+    let after = group_rows(&lower);
+    assert_eq!(before, 0, "premissa: o banco de `lower` parte sem grupo");
+    (after, connected)
+}
+
+/// P31 (aw), controle: sem tombstone o `KeyPackage` é aceito e o grupo fica gravado. Prova que a contagem
+/// de linhas vê um grupo vivo, para o teste da recusa não passar por não ver nada.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accepted_key_package_leaves_the_group_in_the_database() {
+    let (rows, connected) = key_package_flow(false).await;
+
+    assert!(connected, "o controle não conectou");
+    assert!(rows > 0, "o controle não gravou grupo: {rows} linhas");
+}
+
+/// P31 (aw): o `KeyPackage` de um device revogado é recusado depois de o grupo ser criado, e o grupo não
+/// fica órfão no banco. **Caracterização, verde de primeira:** o código já existe (`chat.rs:2674`); a prova
+/// é a mutação que tira o `delete`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_key_package_leaves_no_group_in_the_database() {
+    let (rows, connected) = key_package_flow(true).await;
+
+    assert!(!connected, "o device revogado conectou");
+    assert_eq!(rows, 0, "grupo órfão: {rows} linhas de openmls_group_data");
+}
