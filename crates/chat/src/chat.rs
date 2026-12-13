@@ -3857,8 +3857,8 @@ impl Chat {
         let mut failures = Vec::new();
         for (peer, invite) in self.household.iter().chain(self.contact_devices.iter()) {
             match self.device.is_revoked(invite.certificate()) {
-                Ok(true) => revoked.push((*peer, invite.identity().clone())),
-                Ok(false) => {}
+                Ok(false) => revoked.push((*peer, invite.identity().clone())),
+                Ok(true) => {}
                 Err(e) => failures.push((*peer, Error::from(e))),
             }
         }
