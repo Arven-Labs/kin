@@ -2446,10 +2446,11 @@ impl Chat {
                 return Ok(());
             }
             // P31 (au): `Hello` repetido não gera um `KeyPackage` (e uma escrita no banco) a cada vez.
-            if self.key_packages_sent.contains_key(&peer)
+            let shared = self.peer_id();
+            if self.key_packages_sent.contains_key(&shared)
                 || self.key_packages_sent.len() < MAX_HELD_KEY_PACKAGES
             {
-                let sent = self.key_packages_sent.entry(peer).or_insert(0);
+                let sent = self.key_packages_sent.entry(shared).or_insert(0);
                 if *sent >= MAX_HELLO_KEY_PACKAGES {
                     return Ok(());
                 }
