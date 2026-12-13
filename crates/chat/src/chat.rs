@@ -9383,7 +9383,7 @@ mod tests {
             .checked_sub(REPLAY_MAX_AGE + Duration::from_secs(1))
             .unwrap();
         if let Some(queue) = ana.replay.get_mut(&b) {
-            queue.front_mut().unwrap().1 = old;
+            queue.front_mut().unwrap().2 = old;
         }
         reset_conversation(&mut ana, b, &key_package);
         assert_eq!(outbox_texts(&ana, b), ["nova"]);
