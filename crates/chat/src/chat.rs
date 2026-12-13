@@ -3844,6 +3844,30 @@ impl Chat {
                 self.drop_message(peer, e);
             }
         }
+        self.forget_revoked_listed_devices();
+    }
+
+    /// P31 (au5 c, d): o device revogado que só está listado (`household`, `contact_devices`), sem conversa,
+    /// sai das duas listas: senão `knows` o admite e ele recebe `KeyPackage`. A varredura acima só alcança
+    /// `conversations`. Um erro de leitura do store **não** esquece (não sei) e vira `Dropped`; a próxima
+    /// varredura repete.
+    fn forget_revoked_listed_devices(&mut self) {
+        let mut revoked = Vec::new();
+        let mut failures = Vec::new();
+        for (peer, invite) in self.household.iter().chain(self.contact_devices.iter()) {
+            match self.device.is_revoked(invite.certificate()) {
+                Ok(true) => revoked.push(*peer),
+                Ok(false) => {}
+                Err(e) => failures.push((*peer, Error::from(e))),
+            }
+        }
+        for (peer, error) in failures {
+            self.drop_message(peer, error);
+        }
+        for peer in revoked {
+            self.household.remove(&peer);
+            self.contact_devices.remove(&peer);
+        }
     }
 
     /// Consulta o store para cada conversa: os peers com certificado revogado ou v3 de identidade em v4 (com a
