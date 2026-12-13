@@ -744,6 +744,10 @@ pub struct Chat {
     /// `KeyPackage` recusado só por falta de token: o `Hello` com o token e o `KeyPackage` vão por
     /// substreams diferentes, sem ordem garantida. Guardado até o token chegar (ou a conexão cair).
     held_key_packages: HashMap<PeerId, Vec<u8>>,
+    /// P31 (au): peers cujo `KeyPackage` já foi recusado por **revogação** nesta conexão. Os seguintes são
+    /// ignorados antes de criar o grupo (sem `create` + `invite` + `delete` nem `Dropped`). Em memória, com
+    /// teto ([`MAX_HELD_KEY_PACKAGES`], cheio = reprocessa, como antes); sai em `PeerDisconnected`.
+    refused_key_packages: HashSet<PeerId>,
     /// Mensagens MLS de época futura por peer, à espera do commit que falta (P9). Só em memória.
     future: HashMap<PeerId, Vec<Vec<u8>>>,
     /// P9 (c, ADR 0041): quando (segundos Unix) a conversa com o peer foi abandonada por `Stale` pela última
@@ -1082,6 +1086,7 @@ impl Chat {
             denied: HashSet::new(),
             dialed: HashSet::new(),
             held_key_packages: HashMap::new(),
+            refused_key_packages: HashSet::new(),
             future: HashMap::new(),
             stale_recovered: HashMap::new(),
             from_mailbox: false,
@@ -2171,6 +2176,7 @@ impl Chat {
                 // para o peer me discar depois (auditoria, baixo 3). Com conversa, `admits` já passa.
                 self.dialed.remove(&peer);
                 self.held_key_packages.remove(&peer);
+                self.refused_key_packages.remove(&peer);
                 self.handshake_retries.retain(|(p, _), _| *p != peer);
                 self.announced.remove(&peer);
                 self.devices_announced.remove(&peer);
@@ -2635,6 +2641,10 @@ impl Chat {
         if self.peer_id() > peer {
             return Ok(());
         }
+        // P31 (au): já recusado por revogação nesta conexão: nada de grupo no banco nem de outro `Dropped`.
+        if self.refused_key_packages.contains(&peer) {
+            return Ok(());
+        }
         // P16: com a conversa antiga e `peer` dizendo que a perdeu, este `KeyPackage` pode substituí-la.
         let replacing = self.lost_state.contains(&peer) && self.conversations.contains_key(&peer);
         if self.conversations.contains_key(&peer) && !replacing {
@@ -2677,6 +2687,12 @@ impl Chat {
                 }
                 // Recusado, a conversa antiga fica intacta e a suspeita de perda acaba aqui (uma por vez).
                 self.lost_state.remove(&peer);
+                // P31 (au): só a revogação silencia as repetições; identidade errada pode ser retentativa.
+                if matches!(e, CryptoError::Revoked)
+                    && self.refused_key_packages.len() < MAX_HELD_KEY_PACKAGES
+                {
+                    self.refused_key_packages.insert(peer);
+                }
                 return Err(e.into());
             }
         };
