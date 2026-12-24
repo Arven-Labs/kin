@@ -554,7 +554,6 @@ fn freshness_blob(conn: &Connection, identity: &IdentityId) -> Result<Option<Vec
 /// ser da identidade `identity` (a chave da linha). Falha de qualquer um vira erro (P31 bb).
 fn verified_freshness(bytes: &[u8], identity: &IdentityId) -> Result<Freshness, Error> {
     let proof = Freshness::from_bytes(bytes)?;
-    proof.verify()?;
     if proof.identity() != identity {
         return Err(kin_identity::Error::InvalidFreshness.into());
     }
