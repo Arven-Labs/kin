@@ -1891,7 +1891,7 @@ mod tests {
                 "network_key",
                 ed25519_bytes(&fresh.network).unwrap().to_vec(),
             ),
-            ("nostr_key", fresh.nostr.to_bytes()),
+            ("nostr_key", fresh.nostr.to_bytes().to_vec()),
         ];
         let mut problems: Vec<String> = Vec::new();
         for (column, bytes) in swapped {
