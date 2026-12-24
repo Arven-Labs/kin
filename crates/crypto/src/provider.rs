@@ -433,7 +433,7 @@ impl Provider {
         let Some(bytes) = bytes else {
             return Ok(false);
         };
-        let revocation = verified_revocation(&bytes)?;
+        let revocation = DeviceRevocation::from_bytes(&bytes)?;
         if !revocation.revokes(certificate) {
             return Err(kin_identity::Error::InvalidRevocation.into());
         }
