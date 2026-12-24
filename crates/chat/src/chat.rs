@@ -6230,7 +6230,7 @@ mod tests {
         let failing = *bia
             .pending
             .iter()
-            .find_map(|(id, message)| (*message == Some(to_sibling)).then_some(id))
+            .find_map(|(id, p)| (p.message == Some(to_sibling)).then_some(id))
             .unwrap();
         bia.handle(NodeEvent::SendFailed {
             peer: sibling,
@@ -10820,8 +10820,13 @@ mod tests {
 
         bia.transmit(ana_peer, &Envelope::Hello(None, None, None));
         let chat_id = *bia.pending.keys().next().unwrap();
-        bia.pending
-            .insert(chat_id, Some(MessageId::from_bytes([7; 16])));
+        bia.pending.insert(
+            chat_id,
+            PendingSend {
+                peer: ana_peer,
+                message: Some(MessageId::from_bytes([7; 16])),
+            },
+        );
         bia.handle(NodeEvent::SendFailed {
             peer: ana_peer,
             id: chat_id,
