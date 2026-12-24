@@ -2036,7 +2036,7 @@ impl Chat {
                 };
                 if destination_changed {
                     self.discard_queued(peer, &message.id)?;
-                    return Ok(None);
+                    return Err(Error::Malformed);
                 }
                 Ok(Some(
                     Payload::Sent {
