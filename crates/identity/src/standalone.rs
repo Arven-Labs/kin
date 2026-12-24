@@ -87,7 +87,6 @@ impl StandaloneIdentity {
         authority_key: &PublicKey,
         created_at: u64,
     ) -> Result<crate::AuthorityCertificate, Error> {
-        crate::device::ensure_strong(authority_key)?;
         let payload = crate::AuthorityCertificate::signing_payload(authority_key, created_at);
         Ok(crate::AuthorityCertificate {
             identity: self.id(),
