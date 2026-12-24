@@ -239,7 +239,8 @@ impl DeviceRevocation {
             .try_into()
             .map_err(invalid)?;
         let signing_key = decode_public_key(take(&mut cur).map_err(invalid)?).map_err(invalid)?;
-        let network_key = decode_public_key(take(&mut cur).map_err(invalid)?).map_err(invalid)?;
+        let network_key =
+            PublicKey::try_decode_protobuf(take(&mut cur).map_err(invalid)?).map_err(invalid)?;
         let nostr_key =
             NostrPublicKey::from_bytes(take(&mut cur).map_err(invalid)?).map_err(invalid)?;
         let revoked_at = u64::from_be_bytes(
