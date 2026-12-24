@@ -145,7 +145,7 @@ impl AuthorityCertificate {
             .and_then(|rest| rest.strip_prefix(&[FILE_VERSION]))
             .ok_or(Error::InvalidAuthorityCertificate)?;
         let identity = PublicKey::try_decode_protobuf(take(&mut cur).map_err(bad)?).map_err(bad)?;
-        let identity = IdentityId::new(identity).map_err(bad)?;
+        let identity = IdentityId::from_trusted(identity);
         let authority_key = decode_public_key(take(&mut cur).map_err(bad)?).map_err(bad)?;
         let created_at = u64::from_be_bytes(
             cur.get(..8)
