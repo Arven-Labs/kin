@@ -358,7 +358,7 @@ impl DeviceCertificate {
             None => {
                 let identity = PublicKey::try_decode_protobuf(take(&mut cur)?)
                     .map_err(|_| Error::InvalidCertificate)?;
-                Issuer::Master(IdentityId::new(identity).map_err(|_| Error::InvalidCertificate)?)
+                Issuer::Master(IdentityId::from_trusted(identity))
             }
         };
         let signing_key =
