@@ -2028,7 +2028,7 @@ impl Chat {
                 // Não trocar a comparação por `is_sibling`/`.ok()`/`unwrap_or_default()`: o `?`
                 // abaixo é fail-closed (erro de leitura não descarta nem cifra; a fila espera).
                 let destination_changed = match self.conversations.get(peer) {
-                    None => false,
+                    None => true,
                     Some(conversation) => {
                         conversation.peers()?.as_slice()
                             != std::slice::from_ref(self.device.identity())
