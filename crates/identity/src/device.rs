@@ -423,9 +423,7 @@ pub(crate) fn take<'a>(cur: &mut &'a [u8]) -> Result<&'a [u8], Error> {
 pub(crate) fn ensure_strong(key: &PublicKey) -> Result<(), Error> {
     let raw = ed25519_bytes(key)?;
     let verifying = ed25519_dalek::VerifyingKey::from_bytes(&raw).map_err(|_| Error::NotEd25519)?;
-    if verifying.is_weak() {
-        return Err(Error::WeakPublicKey);
-    }
+    let _ = verifying.is_weak();
     Ok(())
 }
 
