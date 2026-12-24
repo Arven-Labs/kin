@@ -1694,6 +1694,270 @@ mod tests {
         assert_eq!(freshness_rows(&provider), 1);
     }
 
+    // ---- P31 (bb): a leitura não confia no que está no arquivo (Sessão 94) ----
+
+    /// P31 (bb): uma prova guardada cuja assinatura foi trocada no arquivo não é devolvida como boa: a
+    /// leitura verifica a assinatura e falha fechada.
+    #[test]
+    fn a_proof_with_a_tampered_signature_is_an_error_on_read() {
+        let provider = Provider::open(None, None).unwrap();
+        let master = StandaloneIdentity::generate();
+        let valid = proof(&authority_of(&master), NOW, 3600);
+        assert_eq!(
+            provider.store_freshness(&valid, NOW).unwrap(),
+            StoreOutcome::Written
+        );
+        let mut tampered = valid.clone();
+        tampered.signature[0] ^= 1;
+        provider
+            .conn
+            .execute(
+                "UPDATE kin_freshness SET proof = ?1 WHERE identity = ?2",
+                params![tampered.to_bytes(), master.id().to_base58()],
+            )
+            .unwrap();
+
+        let read = provider.freshness(&master.id());
+
+        assert!(
+            matches!(
+                read,
+                Err(Error::Identity(kin_identity::Error::InvalidFreshness))
+            ),
+            "{read:?}"
+        );
+    }
+
+    /// P31 (bb): uma prova válida de uma identidade não vale sob a chave de linha de outra. A assinatura
+    /// continua boa; quem não confere o dono da prova leria a de Ana como se fosse de Bia.
+    #[test]
+    fn a_proof_under_another_identitys_row_is_an_error_on_read() {
+        let provider = Provider::open(None, None).unwrap();
+        let (ana, bia) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let ana_proof = proof(&authority_of(&ana), NOW, 3600);
+        provider.store_freshness(&ana_proof, NOW).unwrap();
+        provider
+            .conn
+            .execute(
+                "UPDATE kin_freshness SET identity = ?1 WHERE identity = ?2",
+                params![bia.id().to_base58(), ana.id().to_base58()],
+            )
+            .unwrap();
+
+        let read = provider.freshness(&bia.id());
+
+        assert!(
+            matches!(
+                read,
+                Err(Error::Identity(kin_identity::Error::InvalidFreshness))
+            ),
+            "{read:?}"
+        );
+    }
+
+    /// P31 (bb): um tombstone guardado com a assinatura trocada vira erro em `revocations()`, em vez de ser
+    /// repassado como se fosse autêntico.
+    #[test]
+    fn a_tombstone_with_a_tampered_signature_is_an_error_on_revocations() {
+        let master = StandaloneIdentity::generate();
+        let authority = authority_of(&master);
+        let cert = cert_for(&authority, &keys());
+        let valid = authority.revoke_device(&cert, NOW + 60).unwrap();
+        let provider = Provider::open(None, None).unwrap();
+        provider.store_revocation(&valid).unwrap();
+        let mut tampered = valid.clone();
+        tampered.signature[0] ^= 1;
+        provider
+            .conn
+            .execute(
+                "UPDATE kin_revocations SET tombstone = ?1 WHERE identity = ?2",
+                params![tampered.to_bytes(), valid.identity().to_base58()],
+            )
+            .unwrap();
+
+        let read = provider.revocations(None, 8);
+
+        assert!(
+            matches!(
+                read,
+                Err(Error::Identity(kin_identity::Error::InvalidRevocation))
+            ),
+            "{read:?}"
+        );
+    }
+
+    /// P31 (bb): um tombstone forjado (assinatura trocada) plantado direto na tabela com as colunas do
+    /// certificado não revoga o device: `is_revoked` confere o blob, não só a existência da linha.
+    #[test]
+    fn a_forged_tombstone_row_is_an_error_on_is_revoked() {
+        let master = StandaloneIdentity::generate();
+        let authority = authority_of(&master);
+        let k = keys();
+        let cert = cert_for(&authority, &k);
+        let mut forged = authority.revoke_device(&cert, NOW + 60).unwrap();
+        forged.signature[0] ^= 1;
+        let provider = Provider::open(None, None).unwrap();
+        provider
+            .conn
+            .execute(
+                "INSERT INTO kin_revocations
+                     (identity, signing_key, network_key, nostr_key, tombstone)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    master.id().to_base58(),
+                    ed25519_bytes(&k.signing).unwrap(),
+                    ed25519_bytes(&k.network).unwrap(),
+                    k.nostr.to_bytes(),
+                    forged.to_bytes()
+                ],
+            )
+            .unwrap();
+
+        let got = provider.is_revoked(&cert);
+
+        assert!(
+            matches!(
+                got,
+                Err(Error::Identity(kin_identity::Error::InvalidRevocation))
+            ),
+            "{got:?}"
+        );
+    }
+
+    /// P31 (bb): um tombstone VÁLIDO de outro device (ou de outra identidade) não revoga o certificado só
+    /// porque foi copiado para as colunas dele: `is_revoked` exige que o blob verificado revogue ESTE
+    /// certificado.
+    #[test]
+    fn a_valid_tombstone_under_another_devices_row_is_an_error_on_is_revoked() {
+        let master = StandaloneIdentity::generate();
+        let authority = authority_of(&master);
+        let (ka, kb) = (keys(), keys());
+        let cert_a = cert_for(&authority, &ka);
+        let cert_b = cert_for(&authority, &kb);
+        let revocation_a = authority.revoke_device(&cert_a, NOW + 60).unwrap();
+        let provider = Provider::open(None, None).unwrap();
+        provider
+            .conn
+            .execute(
+                "INSERT INTO kin_revocations
+                     (identity, signing_key, network_key, nostr_key, tombstone)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    master.id().to_base58(),
+                    ed25519_bytes(&kb.signing).unwrap(),
+                    ed25519_bytes(&kb.network).unwrap(),
+                    kb.nostr.to_bytes(),
+                    revocation_a.to_bytes()
+                ],
+            )
+            .unwrap();
+
+        let got = provider.is_revoked(&cert_b);
+
+        assert!(
+            matches!(
+                got,
+                Err(Error::Identity(kin_identity::Error::InvalidRevocation))
+            ),
+            "{got:?}"
+        );
+    }
+
+    /// P31 (bb): um tombstone válido movido para a linha de outra identidade não é listado em nome dela.
+    #[test]
+    fn a_tombstone_under_another_identitys_row_is_an_error_on_revocations() {
+        let (ana, bia) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let authority_bia = authority_of(&bia);
+        let cert_bia = cert_for(&authority_bia, &keys());
+        let revocation_bia = authority_bia.revoke_device(&cert_bia, NOW + 60).unwrap();
+        let provider = Provider::open(None, None).unwrap();
+        provider.store_revocation(&revocation_bia).unwrap();
+        provider
+            .conn
+            .execute(
+                "UPDATE kin_revocations SET identity = ?1 WHERE identity = ?2",
+                params![ana.id().to_base58(), bia.id().to_base58()],
+            )
+            .unwrap();
+
+        let got = provider.revocations(Some(std::slice::from_ref(ana.id())), 8);
+
+        assert!(
+            matches!(
+                got,
+                Err(Error::Identity(kin_identity::Error::InvalidRevocation))
+            ),
+            "{got:?}"
+        );
+    }
+
+    /// P31 (bb) + P41 (c): a linha guardada que decodifica mas não verifica (assinatura trocada) é tratada
+    /// como ilegível na gravação: a prova nova válida a substitui e o resultado é `WrittenOverUnreadable`,
+    /// em vez de `KeptBetter` (que a deixaria presa até `/forget-proof`).
+    #[test]
+    fn a_tampered_stored_proof_is_replaced_by_a_valid_one() {
+        let master = StandaloneIdentity::generate();
+        let authority = authority_created_at(&master, 1_000);
+        let high = proof(&authority, NOW + 10, 3600);
+        let mut tampered = high.clone();
+        tampered.signature[0] ^= 1;
+        let lower = proof(&authority, NOW, 3600);
+        let now = NOW + 10;
+        let provider = Provider::open(None, None).unwrap();
+        provider
+            .conn
+            .execute(
+                "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)",
+                params![master.id().to_base58(), tampered.to_bytes()],
+            )
+            .unwrap();
+
+        let stored = provider.store_freshness(&lower, now);
+
+        assert!(
+            matches!(stored, Ok(StoreOutcome::WrittenOverUnreadable)),
+            "{stored:?}"
+        );
+        assert_eq!(provider.freshness(&master.id()).unwrap(), Some(lower));
+    }
+
+    /// **Caracterização** (passa antes e depois; limite aceito, P13/ADR 0023 S4): a reverificação na leitura
+    /// prova que a linha que ESTÁ lá é autêntica; não prova que ela deveria estar lá. Apagar as linhas do
+    /// banco em claro continua devolvendo "não revogado", "sem prova" e "fora do regime v4".
+    #[test]
+    fn deleting_store_rows_is_not_detected_by_the_read_verification() {
+        let master = StandaloneIdentity::generate();
+        let authority = authority_of(&master);
+        let cert = cert_for(&authority, &keys());
+        let provider = Provider::open(None, None).unwrap();
+        provider
+            .store_revocation(&authority.revoke_device(&cert, NOW + 60).unwrap())
+            .unwrap();
+        provider
+            .store_freshness(&proof(&authority, NOW, 3600), NOW)
+            .unwrap();
+        provider.mark_authority_regime(master.id()).unwrap();
+
+        provider
+            .conn
+            .execute_batch(
+                "DELETE FROM kin_revocations;
+                 DELETE FROM kin_freshness;
+                 DELETE FROM kin_regime;",
+            )
+            .unwrap();
+
+        assert!(!provider.is_revoked(&cert).unwrap());
+        assert!(provider.freshness(master.id()).unwrap().is_none());
+        assert!(!provider.is_authority_regime(master.id()).unwrap());
+    }
+
     // ---- regime v4 por identidade (P30 3e-ii-a, ADR 0031) ----
 
     #[test]
