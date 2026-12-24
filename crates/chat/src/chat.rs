@@ -16436,7 +16436,7 @@ mod tests {
         r.bia.on_mls(r.sibling, &r.wire).unwrap();
 
         assert!(
-            r.bia.pending.get(&dropped_send).is_none(),
+            !r.bia.pending.contains_key(&dropped_send),
             "o envio do device revogado sai do pending"
         );
         assert_eq!(
