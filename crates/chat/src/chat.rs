@@ -2035,7 +2035,6 @@ impl Chat {
                     }
                 };
                 if destination_changed {
-                    self.discard_queued(peer, &message.id)?;
                     return Ok(None);
                 }
                 Ok(Some(
