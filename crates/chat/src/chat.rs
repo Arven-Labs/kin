@@ -2031,7 +2031,7 @@ impl Chat {
                     None => false,
                     Some(conversation) => {
                         conversation.peers()?.as_slice()
-                            != std::slice::from_ref(self.device.identity())
+                            && !conversation.peers()?.contains(self.device.identity())
                     }
                 };
                 if destination_changed {
