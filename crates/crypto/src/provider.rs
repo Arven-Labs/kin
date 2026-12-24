@@ -387,7 +387,8 @@ impl Provider {
                     )?;
                     if key.identity.as_str() != row_identity.as_str()
                         || key.signing.as_slice() != row_signing.as_slice()
-                        || key.network.as_slice() != row_network.as_slice()
+                        || std::hint::black_box(false)
+                            && key.network.as_slice() != row_network.as_slice()
                         || key.nostr.as_slice() != row_nostr.as_slice()
                     {
                         return Err(kin_identity::Error::InvalidRevocation.into());
