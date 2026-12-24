@@ -1985,8 +1985,9 @@ impl Chat {
     /// enviar e quem chama segue para a próxima entrada: a entrada já sumiu; o destino gravado está
     /// corrompido (nunca será enviável: é apagada e avisada com `Dropped`, para não travar a fila
     /// inteira do peer); ou a mensagem foi escrita para uma identidade e a conversa de agora não é só com ela
-    /// (P31: descartada com `SendFailed`). `Err` é falha do banco ou da leitura dos membros da conversa
-    /// (`peers()`): falha fechada, a fila do peer não anda até o erro passar e a entrada não é apagada.
+    /// (P31: descartada com `SendFailed`); ou o espelho é de um peer cuja conversa agora não é de um device da
+    /// minha identidade (P43: descartado em silêncio). `Err` é falha do banco ou da leitura dos membros da
+    /// conversa (`peers()`): falha fechada, a fila do peer não anda até o erro passar e a entrada não é apagada.
     fn outgoing_plaintext(
         &mut self,
         peer: &PeerId,
@@ -2019,13 +2020,32 @@ impl Chat {
                 }
                 Ok(Some(message.encode()))
             }
-            EntryKind::Mirror(to) => Ok(Some(
-                Payload::Sent {
-                    to,
-                    message: message.clone(),
+            EntryKind::Mirror(to) => {
+                // P43: o espelho é só para um device da minha identidade; se a conversa com `peer`
+                // agora é de outra identidade (ou de um grupo), não sai. Sem conversa a fila fica (o
+                // P16 a refaz; o Stale não abandona irmão). Descartado em silêncio: espelho não é
+                // mensagem do usuário.
+                // Não trocar a comparação por `is_sibling`/`.ok()`/`unwrap_or_default()`: o `?`
+                // abaixo é fail-closed (erro de leitura não descarta nem cifra; a fila espera).
+                let destination_changed = match self.conversations.get(peer) {
+                    None => false,
+                    Some(conversation) => {
+                        conversation.peers()?.as_slice()
+                            != std::slice::from_ref(self.device.identity())
+                    }
+                };
+                if destination_changed {
+                    self.discard_queued(peer, &message.id)?;
+                    return Ok(None);
                 }
-                .encode(),
-            )),
+                Ok(Some(
+                    Payload::Sent {
+                        to,
+                        message: message.clone(),
+                    }
+                    .encode(),
+                ))
+            }
             EntryKind::Missing => Ok(None),
         }
     }
@@ -5446,6 +5466,207 @@ mod tests {
         assert_eq!(
             send_failed_for(&seen, s.b, s.id),
             vec![QUEUE_DESTINATION_CHANGED.to_string()],
+            "{seen:?}"
+        );
+    }
+
+    /// P43: Bia com um espelho `id` na fila do irmão (`sibling`). Estado montado manualmente (defesa
+    /// em profundidade): `recover_from_stale` recusa irmão (`is_sibling`); na produção o espelho sem
+    /// conversa vem de reabertura com a conversa que não carrega (`load` devolve `None` ou `peer_ids()`
+    /// diverge do peer, P31 ax) ou de os dois SQLite não serem atômicos. A conversa foi removida com a
+    /// fila mantida, e `ana` só serve para `send_to` enfileirar o espelho.
+    struct MirrorLeftBehind {
+        bia: Chat,
+        bia_key: StandaloneIdentity,
+        z: StandaloneIdentity,
+        sibling: PeerId,
+        sibling_dev: DeviceKey,
+        id: MessageId,
+    }
+
+    fn mirror_left_behind() -> MirrorLeftBehind {
+        let (bia_key, z, ana_key) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let (dev_bia, dev_sib) = loop {
+            let keys = (DeviceKey::generate(), DeviceKey::generate());
+            if keys.0.peer_id() < keys.1.peer_id() {
+                break keys;
+            }
+        };
+        let mut bia = chat(&bia_key, &dev_bia);
+        let sibling = dev_sib.peer_id();
+        bia.on_key_package(sibling, &key_package_for(&dev_sib, &bia_key))
+            .unwrap();
+        assert_eq!(
+            bia.old_identity(&sibling),
+            Some(bia_key.id()),
+            "premissa: a conversa é com o meu outro device"
+        );
+        let _ana = add_device_of(&mut bia, &ana_key);
+        let id = bia.send_to(&ana_key.id(), "oi, ana", None).unwrap();
+        assert_eq!(
+            bia.outbox.entry_kind(&sibling, &id).unwrap(),
+            EntryKind::Mirror(ana_key.id()),
+            "premissa: o espelho está na fila do irmão"
+        );
+        let conversation = bia.conversations.remove(&sibling).unwrap();
+        bia.forget_conversation_state(sibling);
+        conversation.delete().unwrap();
+        bia.recovering.remove(&sibling);
+        bia.expected.remove(&sibling);
+        events(&mut bia);
+        assert_eq!(
+            bia.queued(&sibling),
+            1,
+            "premissa: sem conversa, a fila fica"
+        );
+        MirrorLeftBehind {
+            bia,
+            bia_key,
+            z,
+            sibling,
+            sibling_dev: dev_sib,
+            id,
+        }
+    }
+
+    /// P43: o espelho escrito para o meu irmão não sai pela conversa que o Peer ID dele tiver depois
+    /// com outra identidade Z (chave de rede reusada). Descartado da fila em silêncio (espelho não é
+    /// mensagem do usuário), sem `SendFailed` nem `Dropped`.
+    #[tokio::test]
+    async fn a_mirror_queued_for_a_sibling_is_not_sent_to_another_identity() {
+        let mut s = mirror_left_behind();
+        let package = key_package_for(&s.sibling_dev, &s.z);
+        s.bia.on_key_package(s.sibling, &package).unwrap();
+        assert_eq!(
+            s.bia.old_identity(&s.sibling),
+            Some(s.z.id()),
+            "premissa: agora é Z"
+        );
+        events(&mut s.bia);
+
+        connect_peer(&mut s.bia, s.sibling);
+
+        let seen = events(&mut s.bia);
+        assert!(
+            !s.bia.is_in_flight(&s.sibling, &s.id),
+            "o espelho foi cifrado para Z"
+        );
+        assert_eq!(s.bia.queued(&s.sibling), 0, "descartado da fila");
+        assert!(
+            !seen.iter().any(|e| matches!(
+                e,
+                ChatEvent::SendFailed { peer, message: Some(m), .. }
+                    if *peer == s.sibling && *m == s.id
+            )),
+            "{seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|e| matches!(e, ChatEvent::Dropped { peer, .. } if *peer == s.sibling)),
+            "descarte silencioso não emite Dropped: {seen:?}"
+        );
+    }
+
+    /// P43 no depósito: com caixa postal e o irmão offline, o espelho não é depositado para a
+    /// conversa nova com Z.
+    #[tokio::test]
+    async fn a_mirror_queued_for_a_sibling_is_not_deposited_to_another_identity() {
+        let mut s = mirror_left_behind();
+        let package = key_package_for(&s.sibling_dev, &s.z);
+        s.bia.on_key_package(s.sibling, &package).unwrap();
+        assert_eq!(
+            s.bia.old_identity(&s.sibling),
+            Some(s.z.id()),
+            "premissa: agora é Z"
+        );
+        let relay = MemoryRelay::default();
+        let own = s.bia.peer_id();
+        events(&mut s.bia);
+
+        s.bia.set_mailbox(MemoryMailbox::new(&relay, own));
+
+        let targets: Vec<PeerId> = relay.deposits().iter().map(|d| d.to).collect();
+        assert!(
+            !targets.contains(&s.sibling),
+            "o espelho foi depositado para a conversa com Z: {targets:?}"
+        );
+        assert_eq!(s.bia.queued(&s.sibling), 0, "descartado da fila");
+        let seen = events(&mut s.bia);
+        assert!(
+            send_failed_for(&seen, s.sibling, s.id).is_empty(),
+            "{seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|e| matches!(e, ChatEvent::Dropped { peer, .. } if *peer == s.sibling)),
+            "descarte silencioso não emite Dropped: {seen:?}"
+        );
+    }
+
+    /// P43, defesa em profundidade: um grupo com a minha identidade e Z entre os outros membros não
+    /// recebe o espelho (a comparação é a igualdade exata com `[minha identidade]`, não "contém a
+    /// minha").
+    #[tokio::test]
+    async fn a_mirror_queued_for_a_sibling_is_not_sent_to_a_group_with_my_identity() {
+        let mut s = mirror_left_behind();
+        let mut group = Conversation::create(&s.bia.device).unwrap();
+        let own_other = DeviceKey::generate();
+        let dev_z = DeviceKey::generate();
+        group
+            .invite(
+                &key_package_for(&own_other, &s.bia_key),
+                &Expected::default(),
+            )
+            .unwrap();
+        group
+            .invite(&key_package_for(&dev_z, &s.z), &Expected::default())
+            .unwrap();
+        let members = group.peers().unwrap();
+        assert_eq!(members.len(), 2, "premissa: minha identidade e Z no grupo");
+        assert!(members.contains(&s.bia_key.id()));
+        assert!(members.contains(&s.z.id()));
+        s.bia.conversations.insert(s.sibling, group);
+        events(&mut s.bia);
+
+        connect_peer(&mut s.bia, s.sibling);
+
+        let seen = events(&mut s.bia);
+        assert!(
+            !s.bia.is_in_flight(&s.sibling, &s.id),
+            "o espelho foi cifrado para o grupo"
+        );
+        assert_eq!(s.bia.queued(&s.sibling), 0, "descartado da fila");
+        assert!(
+            !seen
+                .iter()
+                .any(|e| matches!(e, ChatEvent::Dropped { peer, .. } if *peer == s.sibling)),
+            "descarte silencioso não emite Dropped: {seen:?}"
+        );
+    }
+
+    /// Controle (P43): sem conversa para o irmão, o espelho fica na fila; a conferência só age com
+    /// conversa presente (o P16 decide o resto; o Stale não abandona irmão).
+    #[tokio::test]
+    async fn a_mirror_queued_without_a_conversation_is_left_alone() {
+        let mut s = mirror_left_behind();
+
+        connect_peer(&mut s.bia, s.sibling);
+
+        let seen = events(&mut s.bia);
+        assert_eq!(
+            s.bia.queued(&s.sibling),
+            1,
+            "a fila do espelho não é tocada"
+        );
+        assert!(!s.bia.is_in_flight(&s.sibling, &s.id));
+        assert!(
+            send_failed_for(&seen, s.sibling, s.id).is_empty(),
             "{seen:?}"
         );
     }
