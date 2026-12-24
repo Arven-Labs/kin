@@ -225,7 +225,7 @@ impl DeviceRevocation {
             KIND_MASTER => {
                 let key = PublicKey::try_decode_protobuf(take(&mut cur).map_err(invalid)?)
                     .map_err(invalid)?;
-                Issuer::Master(IdentityId::new(key).map_err(invalid)?)
+                Issuer::Master(IdentityId::from_trusted(key))
             }
             KIND_AUTHORITY => {
                 let authority = AuthorityCertificate::from_bytes(take(&mut cur).map_err(invalid)?)
