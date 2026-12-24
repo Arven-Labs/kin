@@ -9,7 +9,7 @@ use std::path::Path;
 use libp2p_identity::{Keypair, PublicKey};
 use zeroize::Zeroizing;
 
-use crate::device::{put, take};
+use crate::device::{decode_public_key, put, take};
 use crate::{
     DeviceCertificate, Error, IdentityId, IdentityProvider, Issuer, KdfParams, NostrPublicKey,
     PairRequest, store,
@@ -145,8 +145,8 @@ impl AuthorityCertificate {
             .and_then(|rest| rest.strip_prefix(&[FILE_VERSION]))
             .ok_or(Error::InvalidAuthorityCertificate)?;
         let identity = PublicKey::try_decode_protobuf(take(&mut cur).map_err(bad)?).map_err(bad)?;
-        let authority_key =
-            PublicKey::try_decode_protobuf(take(&mut cur).map_err(bad)?).map_err(bad)?;
+        let identity = IdentityId::new(identity).map_err(bad)?;
+        let authority_key = decode_public_key(take(&mut cur).map_err(bad)?).map_err(bad)?;
         let created_at = u64::from_be_bytes(
             cur.get(..8)
                 .ok_or(Error::InvalidAuthorityCertificate)?
@@ -159,7 +159,7 @@ impl AuthorityCertificate {
             return Err(Error::InvalidAuthorityCertificate);
         }
         Ok(Self {
-            identity: IdentityId::new(identity).map_err(bad)?,
+            identity,
             authority_key,
             created_at,
             signature,
