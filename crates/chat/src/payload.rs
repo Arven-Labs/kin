@@ -179,7 +179,7 @@ impl Payload {
         let (identity, message) = take(bytes)?;
         let to = PublicKey::try_decode_protobuf(identity).map_err(|_| Error::Malformed)?;
         Ok(Self::Sent {
-            to: IdentityId::new(to),
+            to: IdentityId::new(to).map_err(|_| Error::Malformed)?,
             message: Message::decode(message)?,
         })
     }
@@ -205,10 +205,11 @@ impl Payload {
         for _ in 0..count {
             let (contact, tail) = take(rest)?;
             let contact = PublicKey::try_decode_protobuf(contact).map_err(|_| Error::Malformed)?;
+            let contact = IdentityId::new(contact).map_err(|_| Error::Malformed)?;
             let (&outgoing, tail) = tail.split_first().ok_or(Error::Malformed)?;
             let (message, tail) = take(tail)?;
             items.push(HistoryItem {
-                contact: IdentityId::new(contact),
+                contact,
                 outgoing: flag(outgoing)?,
                 message: Message::decode(message)?,
             });
@@ -867,5 +868,40 @@ mod tests {
         let decoded = Payload::decode(&chunk(vec![huge, small.clone()], 2, true).encode()).unwrap();
 
         assert_eq!(decoded, chunk(vec![small], 2, true));
+    }
+
+    /// Chave pública Ed25519 de ordem pequena em protobuf do libp2p (ponto identidade: 32 zeros).
+    /// O construtor cru do libp2p aceita o ponto; a guarda é a do `kin_identity`.
+    fn weak_key_protobuf() -> Vec<u8> {
+        let mut out = vec![0x08, 0x01, 0x12, 0x20];
+        out.extend_from_slice(&[0u8; 32]);
+        out
+    }
+
+    #[test]
+    fn a_sent_payload_with_a_weak_destination_identity_is_rejected() {
+        let message = Message::new("oi".into(), None);
+        let mut bytes = vec![TAG_SENT];
+        put(&mut bytes, &weak_key_protobuf());
+        bytes.extend_from_slice(&message.encode());
+
+        let error = Payload::decode(&bytes).unwrap_err();
+
+        assert!(matches!(error, Error::Malformed), "{error:?}");
+    }
+
+    #[test]
+    fn a_history_chunk_with_a_weak_contact_identity_is_rejected() {
+        let message = Message::new("oi".into(), None);
+        let mut bytes = vec![TAG_HISTORY_CHUNK, 1];
+        bytes.extend_from_slice(&7u64.to_be_bytes());
+        bytes.extend_from_slice(&1u16.to_be_bytes());
+        put(&mut bytes, &weak_key_protobuf());
+        bytes.push(1);
+        put(&mut bytes, &message.encode());
+
+        let error = Payload::decode(&bytes).unwrap_err();
+
+        assert!(matches!(error, Error::Malformed), "{error:?}");
     }
 }

@@ -120,7 +120,7 @@ impl StandaloneIdentity {
 
 impl IdentityProvider for StandaloneIdentity {
     fn id(&self) -> IdentityId {
-        IdentityId::new(self.master.public())
+        IdentityId::from_trusted(self.master.public())
     }
 
     fn authorize_device(

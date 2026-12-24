@@ -357,7 +357,7 @@ impl DeviceCertificate {
             }
             None => {
                 let identity = PublicKey::try_decode_protobuf(take(&mut cur)?)?;
-                Issuer::Master(IdentityId::new(identity))
+                Issuer::Master(IdentityId::new(identity)?)
             }
         };
         let signing_key = PublicKey::try_decode_protobuf(take(&mut cur)?)?;

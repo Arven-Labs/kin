@@ -159,7 +159,7 @@ impl AuthorityCertificate {
             return Err(Error::InvalidAuthorityCertificate);
         }
         Ok(Self {
-            identity: IdentityId::new(identity),
+            identity: IdentityId::new(identity).map_err(bad)?,
             authority_key,
             created_at,
             signature,

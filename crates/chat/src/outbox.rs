@@ -335,8 +335,8 @@ impl Outbox {
         row.flatten()
             .map(|bytes| {
                 PublicKey::try_decode_protobuf(&bytes)
-                    .map(IdentityId::new)
                     .map_err(|_| Error::Malformed)
+                    .and_then(|key| IdentityId::new(key).map_err(|_| Error::Malformed))
             })
             .transpose()
     }
@@ -387,8 +387,8 @@ impl Outbox {
             Some(None) => EntryKind::Plain,
             Some(Some(bytes)) => EntryKind::Mirror(
                 PublicKey::try_decode_protobuf(&bytes)
-                    .map(IdentityId::new)
-                    .map_err(|_| Error::Malformed)?,
+                    .map_err(|_| Error::Malformed)
+                    .and_then(|key| IdentityId::new(key).map_err(|_| Error::Malformed))?,
             ),
         })
     }
@@ -499,8 +499,10 @@ impl Outbox {
         let mut out = Vec::new();
         for row in rows {
             let bytes = row.map_err(Error::storage)?;
-            if let Ok(key) = PublicKey::try_decode_protobuf(&bytes) {
-                out.push(IdentityId::new(key));
+            if let Ok(key) = PublicKey::try_decode_protobuf(&bytes)
+                && let Ok(identity) = IdentityId::new(key)
+            {
+                out.push(identity);
             }
         }
         Ok(out)
@@ -518,8 +520,10 @@ impl Outbox {
         let mut out = Vec::new();
         for row in rows {
             let bytes = row.map_err(Error::storage)?;
-            if let Ok(key) = PublicKey::try_decode_protobuf(&bytes) {
-                out.push(IdentityId::new(key));
+            if let Ok(key) = PublicKey::try_decode_protobuf(&bytes)
+                && let Ok(identity) = IdentityId::new(key)
+            {
+                out.push(identity);
             }
         }
         Ok(out)
@@ -1058,7 +1062,8 @@ impl Outbox {
             let seq = seq as u64;
             let item = (|| {
                 Some(HistoryItem {
-                    contact: IdentityId::new(PublicKey::try_decode_protobuf(&contact).ok()?),
+                    contact: IdentityId::new(PublicKey::try_decode_protobuf(&contact).ok()?)
+                        .ok()?,
                     outgoing,
                     message: Message {
                         id: message_id(&id).ok()?,
@@ -2626,5 +2631,28 @@ mod tests {
         assert!(outbox.forget_peer(&gone).is_err());
 
         assert_eq!(rows_in(&outbox, &gone, &FIRST_SIX), before);
+    }
+
+    #[test]
+    fn weak_identity_rows_are_ignored_in_trust_and_distrust_lists() {
+        let outbox = Outbox::memory().unwrap();
+        let (trusted, distrusted) = (identity(), identity());
+        outbox.add_trusted(&trusted).unwrap();
+        outbox.add_distrusted(&distrusted).unwrap();
+        // Chave pública Ed25519 de ordem pequena (ponto identidade) em protobuf do libp2p.
+        let mut weak = vec![0x08, 0x01, 0x12, 0x20];
+        weak.extend_from_slice(&[0u8; 32]);
+        for table in ["kin_trusted", "kin_distrusted"] {
+            outbox
+                .conn
+                .execute(
+                    &format!("INSERT INTO {table} (identity) VALUES (?1)"),
+                    params![weak.clone()],
+                )
+                .unwrap();
+        }
+
+        assert_eq!(outbox.trusted_identities().unwrap(), [trusted]);
+        assert_eq!(outbox.distrusted_identities().unwrap(), [distrusted]);
     }
 }
