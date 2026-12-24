@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use kin_identity::{
     AuthorityCertificate, DeviceCertificate, DeviceKey, DeviceRevocation, Error, Freshness,
-    IdentityId, NostrPublicKey, PairRequest, PublicKey, StandaloneIdentity,
+    IdentityId, IdentityProvider, NostrPublicKey, PairRequest, PublicKey, StandaloneIdentity,
     public_key_from_ed25519,
 };
 use libp2p_identity::ed25519;
