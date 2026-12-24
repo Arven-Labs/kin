@@ -363,8 +363,8 @@ impl DeviceCertificate {
         };
         let signing_key =
             decode_public_key(take(&mut cur)?).map_err(|_| Error::InvalidCertificate)?;
-        let network_key =
-            decode_public_key(take(&mut cur)?).map_err(|_| Error::InvalidCertificate)?;
+        let network_key = PublicKey::try_decode_protobuf(take(&mut cur)?)
+            .map_err(|_| Error::InvalidCertificate)?;
         let nostr_key =
             NostrPublicKey::from_bytes(take(&mut cur)?).map_err(|_| Error::InvalidCertificate)?;
         let created_at = u64::from_be_bytes(
