@@ -1799,6 +1799,10 @@ mod tests {
         let cert = cert_for(&authority, &k);
         let mut forged = authority.revoke_device(&cert, NOW + 60).unwrap();
         forged.signature[0] ^= 1;
+        let (signing, network) = (
+            ed25519_bytes(&k.signing).unwrap(),
+            ed25519_bytes(&k.network).unwrap(),
+        );
         let provider = Provider::open(None, None).unwrap();
         provider
             .conn
@@ -1808,8 +1812,8 @@ mod tests {
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     master.id().to_base58(),
-                    ed25519_bytes(&k.signing).unwrap(),
-                    ed25519_bytes(&k.network).unwrap(),
+                    signing.as_slice(),
+                    network.as_slice(),
                     k.nostr.to_bytes(),
                     forged.to_bytes()
                 ],
@@ -1838,6 +1842,10 @@ mod tests {
         let cert_a = cert_for(&authority, &ka);
         let cert_b = cert_for(&authority, &kb);
         let revocation_a = authority.revoke_device(&cert_a, NOW + 60).unwrap();
+        let (signing, network) = (
+            ed25519_bytes(&kb.signing).unwrap(),
+            ed25519_bytes(&kb.network).unwrap(),
+        );
         let provider = Provider::open(None, None).unwrap();
         provider
             .conn
@@ -1847,8 +1855,8 @@ mod tests {
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     master.id().to_base58(),
-                    ed25519_bytes(&kb.signing).unwrap(),
-                    ed25519_bytes(&kb.network).unwrap(),
+                    signing.as_slice(),
+                    network.as_slice(),
                     kb.nostr.to_bytes(),
                     revocation_a.to_bytes()
                 ],
@@ -1886,7 +1894,7 @@ mod tests {
             )
             .unwrap();
 
-        let got = provider.revocations(Some(std::slice::from_ref(ana.id())), 8);
+        let got = provider.revocations(Some(std::slice::from_ref(&ana.id())), 8);
 
         assert!(
             matches!(
@@ -1942,7 +1950,7 @@ mod tests {
         provider
             .store_freshness(&proof(&authority, NOW, 3600), NOW)
             .unwrap();
-        provider.mark_authority_regime(master.id()).unwrap();
+        provider.mark_authority_regime(&master.id()).unwrap();
 
         provider
             .conn
@@ -1954,8 +1962,8 @@ mod tests {
             .unwrap();
 
         assert!(!provider.is_revoked(&cert).unwrap());
-        assert!(provider.freshness(master.id()).unwrap().is_none());
-        assert!(!provider.is_authority_regime(master.id()).unwrap());
+        assert!(provider.freshness(&master.id()).unwrap().is_none());
+        assert!(!provider.is_authority_regime(&master.id()).unwrap());
     }
 
     // ---- regime v4 por identidade (P30 3e-ii-a, ADR 0031) ----
