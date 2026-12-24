@@ -5471,10 +5471,10 @@ mod tests {
     }
 
     /// P43: Bia com um espelho `id` na fila do irmão (`sibling`). Estado montado manualmente (defesa
-    /// em profundidade): `recover_from_stale` recusa irmão (`is_sibling`, `chat.rs:4789`); na produção
-    /// o espelho sem conversa só aparece pela reabertura com o label cujo `load` devolve `None`
-    /// (P31 ax). A conversa foi removida com a fila mantida, e `ana` só serve para `send_to`
-    /// enfileirar o espelho.
+    /// em profundidade): `recover_from_stale` recusa irmão (`is_sibling`); na produção o espelho sem
+    /// conversa vem de reabertura com a conversa que não carrega (`load` devolve `None` ou `peer_ids()`
+    /// diverge do peer, P31 ax) ou de os dois SQLite não serem atômicos. A conversa foi removida com a
+    /// fila mantida, e `ana` só serve para `send_to` enfileirar o espelho.
     struct MirrorLeftBehind {
         bia: Chat,
         bia_key: StandaloneIdentity,
@@ -5630,6 +5630,7 @@ mod tests {
         let members = group.peers().unwrap();
         assert_eq!(members.len(), 2, "premissa: minha identidade e Z no grupo");
         assert!(members.contains(&s.bia_key.id()));
+        assert!(members.contains(&s.z.id()));
         s.bia.conversations.insert(s.sibling, group);
         events(&mut s.bia);
 
