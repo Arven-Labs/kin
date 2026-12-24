@@ -184,7 +184,8 @@ impl PairRequest {
             .and_then(|rest| rest.strip_prefix(&[VERSION]))
             .ok_or(Error::InvalidPairRequest)?;
         let signing_key = decode_public_key(take(&mut cur).map_err(invalid)?).map_err(invalid)?;
-        let network_key = decode_public_key(take(&mut cur).map_err(invalid)?).map_err(invalid)?;
+        let network_key =
+            PublicKey::try_decode_protobuf(take(&mut cur).map_err(invalid)?).map_err(invalid)?;
         let nostr_key =
             NostrPublicKey::from_bytes(take(&mut cur).map_err(invalid)?).map_err(invalid)?;
         let nonce: [u8; PAIR_NONCE_LEN] = cur
