@@ -442,7 +442,6 @@ pub fn public_key_from_ed25519(bytes: &[u8]) -> Result<PublicKey, Error> {
     let key = libp2p_identity::ed25519::PublicKey::try_from_bytes(bytes)
         .map_err(|_| Error::NotEd25519)?;
     let key = libp2p_identity::PublicKey::from(key);
-    ensure_strong(&key)?;
     Ok(key)
 }
 
