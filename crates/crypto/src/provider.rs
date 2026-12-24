@@ -1738,7 +1738,10 @@ mod tests {
             StandaloneIdentity::generate(),
         );
         let ana_proof = proof(&authority_of(&ana), NOW, 3600);
-        provider.store_freshness(&ana_proof, NOW).unwrap();
+        assert_eq!(
+            provider.store_freshness(&ana_proof, NOW).unwrap(),
+            StoreOutcome::Written
+        );
         provider
             .conn
             .execute(
@@ -1947,9 +1950,12 @@ mod tests {
         provider
             .store_revocation(&authority.revoke_device(&cert, NOW + 60).unwrap())
             .unwrap();
-        provider
-            .store_freshness(&proof(&authority, NOW, 3600), NOW)
-            .unwrap();
+        assert_eq!(
+            provider
+                .store_freshness(&proof(&authority, NOW, 3600), NOW)
+                .unwrap(),
+            StoreOutcome::Written
+        );
         provider.mark_authority_regime(&master.id()).unwrap();
 
         provider
