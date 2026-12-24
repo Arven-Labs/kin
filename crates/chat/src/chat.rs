@@ -2105,7 +2105,7 @@ impl Chat {
             self.pending.insert(
                 id,
                 PendingSend {
-                    peer,
+                    peer: PeerId::random(),
                     message: Some(message.id),
                 },
             );
