@@ -2029,10 +2029,7 @@ impl Chat {
                 // abaixo é fail-closed (erro de leitura não descarta nem cifra; a fila espera).
                 let destination_changed = match self.conversations.get(peer) {
                     None => false,
-                    Some(conversation) => {
-                        conversation.peers()?.as_slice()
-                            != std::slice::from_ref(self.device.identity())
-                    }
+                    Some(conversation) => !conversation.peers()?.contains(self.device.identity()),
                 };
                 if destination_changed {
                     self.discard_queued(peer, &message.id)?;
