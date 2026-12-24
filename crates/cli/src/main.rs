@@ -184,7 +184,7 @@ fn freshness_not_kept_notice(peer: &str, identity: &str) -> String {
 /// passa em `verify()`/no dono, P31 bb). Diz o limite: não deu para confiar no que havia.
 fn freshness_row_replaced_notice(peer: &str, identity: &str) -> String {
     format!(
-        "(prova de frescor de {identity} recebida de {peer} gravada por cima de uma linha inválida ou ilegível do banco; \
+        "(prova de frescor de {identity} recebida de {peer} gravada por cima de uma linha ilegível do banco; \
          não dá para saber se a anterior era mais nova)"
     )
 }
