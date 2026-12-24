@@ -669,6 +669,14 @@ enum Next {
     Tick,
 }
 
+/// Um envio em voo: o peer de destino (para `drop_peer` filtrar pelo peer, não só pelo id) e o
+/// `MessageId` quando é mensagem de chat (controle fica `None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingSend {
+    peer: PeerId,
+    message: Option<MessageId>,
+}
+
 /// Chat 1:1: liga o transporte (`kin-transport`) à conversa cifrada (`kin-crypto`).
 ///
 /// Uma conversa por peer; persistente com [`Chat::open`], em memória com [`Chat::new`]. O
@@ -680,7 +688,7 @@ pub struct Chat {
     /// Só a chave de rede do device, para assinar links de convite (`invite_link`); sem a chave Nostr.
     signer: InviteSigner,
     conversations: HashMap<PeerId, Conversation>,
-    pending: HashMap<SendId, Option<MessageId>>,
+    pending: HashMap<SendId, PendingSend>,
     /// Envios em voo que são handshake (`Hello`, `KeyPackage`, `Welcome`), com o envelope: só estes são
     /// reenviados quando falham, com os mesmos bytes (P25). Em memória: reiniciar refaz pelo `Hello`.
     handshake: HashMap<SendId, Envelope>,
@@ -2037,9 +2045,10 @@ impl Chat {
     }
 
     /// Tira a entrada `(peer, id)` da fila e do estado por peer que a referencia (voo, depósito pedido, ack
-    /// tardio, reenvio do P36), para um depósito tardio não a reviver. **Não toca `pending`**: ele é por `SendId`
-    /// e não guarda o peer, e o `send_to` põe o mesmo `MessageId` na fila de cada device; limpar por id apagaria o
-    /// envio em voo de outro device (e prenderia a janela dele). Pelo envio direto a mensagem nunca está em voo
+    /// tardio, reenvio do P36), para um depósito tardio não a reviver. **Não toca `pending`** (decisão do P31):
+    /// o voo deste peer já sai de `leave_flight`, e o `send_to` põe o mesmo `MessageId` na fila de cada device;
+    /// limpar por id apagaria o envio em voo de outro device, e o ack de um envio que ficou emite `Delivered`
+    /// (verdadeiro). Pelo envio direto a mensagem nunca está em voo
     /// para este peer (o envio a pula antes). **Pelo depósito pode estar** (`undeposited` não filtra o voo): com o
     /// peer recém-desconectado, o `SendFailed` do transporte que chega depois emite `Queued` de uma linha que já
     /// saiu da fila. Não é alcançável pela troca de identidade (a conversa que muda tem de passar por uma
@@ -2093,7 +2102,13 @@ impl Chat {
                 Err(e) => return self.drop_message(peer, e.into()),
             };
             let id = self.node.send(peer, Envelope::Mls(wire).encode());
-            self.pending.insert(id, Some(message.id));
+            self.pending.insert(
+                id,
+                PendingSend {
+                    peer,
+                    message: Some(message.id),
+                },
+            );
             self.in_flight.entry(peer).or_default().insert(message.id);
         }
     }
@@ -2300,7 +2315,7 @@ impl Chat {
             NodeEvent::MessageDelivered { peer, id } => {
                 self.handshake.remove(&id);
                 self.history_requests.remove(&id);
-                if let Some(Some(message)) = self.pending.remove(&id) {
+                if let Some(message) = self.pending.remove(&id).and_then(|p| p.message) {
                     // O ack fecha o ciclo: sai da fila e libera uma vaga na janela. Só o ack de um
                     // device do destinatário é "entregue": o de um irmão (espelho) só libera a fila.
                     // O tipo tem de ser lido ANTES do `remove`, que apaga a linha.
@@ -2347,7 +2362,7 @@ impl Chat {
                     self.history_requested.remove(&requested);
                     self.history_sessions.remove(&requested);
                 }
-                match self.pending.remove(&id).flatten() {
+                match self.pending.remove(&id).and_then(|p| p.message) {
                     // Mensagem de chat: continua na outbox. Com o peer conectado, o reenvio é agendado com
                     // espera crescente (P19) e só a primeira falha seguida avisa; sem conexão, sai ao
                     // reconectar.
@@ -4051,8 +4066,10 @@ impl Chat {
         self.depositing.retain(|_, (p, _)| *p != peer);
         self.household.remove(&peer);
         self.contact_devices.remove(&peer);
+        // P44: filtra pelo peer também; só pelo `MessageId` apagaria o envio em voo de outro device (o
+        // `send_to` põe o mesmo id na fila de cada device).
         self.pending
-            .retain(|_, id| id.is_none_or(|id| !failed.contains(&id)));
+            .retain(|_, p| p.peer != peer || p.message.is_none_or(|id| !failed.contains(&id)));
         if let Some(mailbox) = self.mailbox.as_mut() {
             mailbox.forget_peer(peer);
         }
@@ -4868,7 +4885,13 @@ impl Chat {
         let id = self.node.send(peer, envelope.encode());
         #[cfg(test)]
         self.transmitted.push((peer, envelope.encode()));
-        self.pending.insert(id, None);
+        self.pending.insert(
+            id,
+            PendingSend {
+                peer,
+                message: None,
+            },
+        );
         if matches!(
             envelope,
             Envelope::Hello(..) | Envelope::KeyPackage(_) | Envelope::Welcome(_)
@@ -5476,13 +5499,19 @@ mod tests {
     }
 
     /// O descarte de uma entrada da fila não toca o envio em voo de OUTRO peer com o mesmo `MessageId` (o
-    /// `send_to` põe o mesmo id na fila de cada device): o `pending` não guarda o peer, então limpar por id
-    /// prenderia a janela de envio do outro device.
+    /// `send_to` põe o mesmo id na fila de cada device).
     #[tokio::test]
     async fn discarding_a_queued_message_keeps_the_pending_send_of_another_peer_with_the_same_id() {
         let mut s = ana_with_a_queue_for_x_and_no_conversation();
-        let other_send = s.ana.node.send(PeerId::random(), Vec::new());
-        s.ana.pending.insert(other_send, Some(s.id));
+        let other_peer = PeerId::random();
+        let other_send = s.ana.node.send(other_peer, Vec::new());
+        s.ana.pending.insert(
+            other_send,
+            PendingSend {
+                peer: other_peer,
+                message: Some(s.id),
+            },
+        );
         s.ana
             .on_key_package(s.b, &key_package_for(&s.dev_b, &s.z))
             .unwrap();
@@ -5492,7 +5521,10 @@ mod tests {
         assert_eq!(s.ana.queued(&s.b), 0, "premissa: a entrada foi descartada");
         assert_eq!(
             s.ana.pending.get(&other_send),
-            Some(&Some(s.id)),
+            Some(&PendingSend {
+                peer: other_peer,
+                message: Some(s.id),
+            }),
             "o envio em voo do outro peer foi apagado"
         );
     }
@@ -5956,11 +5988,19 @@ mod tests {
     }
 
     fn in_flight(chat: &Chat) -> usize {
-        chat.pending.values().filter(|m| m.is_some()).count()
+        chat.pending
+            .values()
+            .filter(|p| p.message.is_some())
+            .count()
     }
 
     fn first_in_flight(chat: &Chat) -> SendId {
-        *chat.pending.iter().find(|(_, m)| m.is_some()).unwrap().0
+        *chat
+            .pending
+            .iter()
+            .find(|(_, p)| p.message.is_some())
+            .unwrap()
+            .0
     }
 
     /// 3.2: mensagem para peer desconectado vai para a fila, não falha.
@@ -6193,7 +6233,7 @@ mod tests {
         let failing = *bia
             .pending
             .iter()
-            .find_map(|(id, message)| (*message == Some(to_sibling)).then_some(id))
+            .find_map(|(id, p)| (p.message == Some(to_sibling)).then_some(id))
             .unwrap();
         bia.handle(NodeEvent::SendFailed {
             peer: sibling,
@@ -10783,8 +10823,13 @@ mod tests {
 
         bia.transmit(ana_peer, &Envelope::Hello(None, None, None));
         let chat_id = *bia.pending.keys().next().unwrap();
-        bia.pending
-            .insert(chat_id, Some(MessageId::from_bytes([7; 16])));
+        bia.pending.insert(
+            chat_id,
+            PendingSend {
+                peer: ana_peer,
+                message: Some(MessageId::from_bytes([7; 16])),
+            },
+        );
         bia.handle(NodeEvent::SendFailed {
             peer: ana_peer,
             id: chat_id,
@@ -16357,6 +16402,108 @@ mod tests {
         assert!(send_failed_ids(&after, r.other_ana).is_empty());
         assert_eq!(r.bia.queued(&r.ana_peer), 0);
         assert_eq!(r.bia.queued(&r.other_ana), 1, "{kept:?}");
+    }
+
+    /// P44: revogar um device não apaga do `pending` o envio em voo de OUTRO peer com o mesmo `MessageId`
+    /// (o `send_to` põe o mesmo id na fila de cada device): sem o peer, o ack do outro não acharia a mensagem
+    /// e a vaga de `in_flight` ficaria presa até reiniciar. O controle (`None`) do próprio peer revogado
+    /// segue como antes (o `forget_peer` só devolve os ids das mensagens comuns).
+    #[tokio::test]
+    async fn dropping_a_peer_keeps_the_pending_send_of_another_peer_with_the_same_id() {
+        let mut r = revoked_ana();
+        let control = r.bia.node.send(r.ana_peer, Vec::new());
+        r.bia.pending.insert(
+            control,
+            PendingSend {
+                peer: r.ana_peer,
+                message: None,
+            },
+        );
+        connect_peer(&mut r.bia, r.ana_peer);
+        connect_peer(&mut r.bia, r.other_ana);
+        let id = r.bia.send_to(&r.ana, "oi", None).unwrap();
+        let sends: Vec<(SendId, PeerId)> = r
+            .bia
+            .pending
+            .iter()
+            .filter(|(_, p)| p.message == Some(id))
+            .map(|(send, p)| (*send, p.peer))
+            .collect();
+        assert_eq!(sends.len(), 2, "premissa: um envio em voo por device");
+        assert!(r.bia.is_in_flight(&r.ana_peer, &id));
+        assert!(r.bia.is_in_flight(&r.other_ana, &id));
+        let dropped_send = sends.iter().find(|(_, p)| *p == r.ana_peer).unwrap().0;
+        let other_send = sends.iter().find(|(_, p)| *p == r.other_ana).unwrap().0;
+        events(&mut r.bia);
+
+        r.bia.on_mls(r.sibling, &r.wire).unwrap();
+
+        assert!(
+            !r.bia.pending.contains_key(&dropped_send),
+            "o envio do device revogado sai do pending"
+        );
+        assert_eq!(
+            r.bia.pending.get(&other_send),
+            Some(&PendingSend {
+                peer: r.other_ana,
+                message: Some(id),
+            }),
+            "o envio em voo do outro device foi apagado"
+        );
+        assert!(
+            r.bia.pending.contains_key(&control),
+            "o controle do device revogado saiu do pending"
+        );
+        // O ack do outro device ainda acha o pending, emite `Delivered` e libera a vaga da janela.
+        r.bia.handle(NodeEvent::MessageDelivered {
+            peer: r.other_ana,
+            id: other_send,
+        });
+        let after = events(&mut r.bia);
+        assert!(
+            after.contains(&ChatEvent::Delivered {
+                peer: r.other_ana,
+                message: id,
+            }),
+            "{after:?}"
+        );
+        assert!(!r.bia.is_in_flight(&r.other_ana, &id));
+    }
+
+    /// Caracterização (P44, decisão do plano: preservar): um `Some(id)` do próprio peer revogado que o
+    /// `forget_peer` NÃO devolveu continua no `pending`. Estado real: espelho em voo para o irmão revogado
+    /// (o `forget_peer` só devolve ids de mensagens comuns); o `Some` que o `discard_queued` não limpa
+    /// também cai aqui. Passa no código anterior ao P44 (a condição antiga só olhava o id, não o peer); a
+    /// mutação `p.message.is_none()` o derruba.
+    #[tokio::test]
+    async fn dropping_a_sibling_keeps_its_mirror_send_in_pending() {
+        let mut r = revoked_ana();
+        connect_peer(&mut r.bia, r.sibling);
+        let id = r.bia.send_to(&r.ana, "oi", None).unwrap();
+        let mirror_send = r
+            .bia
+            .pending
+            .iter()
+            .find_map(|(send, p)| (p.peer == r.sibling && p.message == Some(id)).then_some(*send))
+            .expect("premissa: o espelho foi enviado ao irmão");
+        let certificate = r.bia.conversations[&r.sibling]
+            .peer_certificates()
+            .unwrap()
+            .remove(0);
+        let own = r.bia_key.revoke_device(&certificate, 2).unwrap();
+        let wire = revocation_wire(&mut r.other_raw, &own);
+        events(&mut r.bia);
+
+        r.bia.on_mls(r.other_ana, &wire).unwrap();
+
+        assert!(
+            !r.bia.is_ready(&r.sibling),
+            "premissa: o irmão foi derrubado"
+        );
+        assert!(
+            r.bia.pending.contains_key(&mirror_send),
+            "o espelho em voo do irmão revogado saiu do pending"
+        );
     }
 
     /// Um device irmão revogado: a conversa cai e a identidade do evento é a da própria Bia. A entrada de

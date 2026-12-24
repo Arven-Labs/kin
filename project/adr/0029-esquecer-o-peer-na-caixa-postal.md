@@ -33,7 +33,7 @@ Derrubar um peer, **nesta ordem** e em melhor esforço (cada erro vira `Dropped`
 1. Tirar de `conversations`, `Conversation::delete()` (grupo) e `forget_conversation` (label) (ADR 0028).
 2. Limpar a memória por Peer ID (`expected`, `future`, `handshake_retries`, `announced`, `devices_announced`, `lists_acted`, `last_sibling_announce`,
    `revocations_checked`, `sibling_pending`, `history_*`, `in_flight`, `depositing`, `household`, `contact_devices`). `connected` fica (o `Node` não
-   desconecta); `trusted`/`distrusted` e `kin_history` ficam (são por identidade). `pending` sai por `MessageId`; um `Welcome` em voo só é reenviado
+   desconecta); `trusted`/`distrusted` e `kin_history` ficam (são por identidade). `pending` ~~sai por `MessageId`~~ **sai pelo par `(peer, MessageId)`** (P44, Sessão 92, PR #804: `PendingSend` guarda o peer); um `Welcome` em voo só é reenviado
    se a conversa existe.
 3. `Outbox::forget_peer` (uma transação nas 7 tabelas por peer) **antes** de `mailbox.forget_peer`.
 4. `ChatEvent::PeerRevoked { peer, identity }` uma vez e um `SendFailed { peer, message: Some(id), .. }` por mensagem apagada (entradas espelho não geram
