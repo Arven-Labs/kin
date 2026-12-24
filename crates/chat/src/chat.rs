@@ -2030,8 +2030,8 @@ impl Chat {
                 let destination_changed = match self.conversations.get(peer) {
                     None => false,
                     Some(conversation) => {
-                        conversation.peers()?.as_slice()
-                            != std::slice::from_ref(self.device.identity())
+                        let expected = std::slice::from_ref(&to);
+                        conversation.peers()?.as_slice() != expected
                     }
                 };
                 if destination_changed {
