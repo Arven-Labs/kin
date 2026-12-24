@@ -10,7 +10,7 @@
 use libp2p_identity::PublicKey;
 use sha2::{Digest, Sha256};
 
-use crate::device::{put, take};
+use crate::device::{decode_public_key, put, take};
 use crate::{AuthorityCertificate, DeviceCertificate, Error, IdentityId, Issuer, NostrPublicKey};
 
 /// Domínio de assinatura do tombstone: diferente do certificado de device e do de autoridade, para uma
@@ -225,7 +225,7 @@ impl DeviceRevocation {
             KIND_MASTER => {
                 let key = PublicKey::try_decode_protobuf(take(&mut cur).map_err(invalid)?)
                     .map_err(invalid)?;
-                Issuer::Master(IdentityId::new(key))
+                Issuer::Master(IdentityId::new(key).map_err(invalid)?)
             }
             KIND_AUTHORITY => {
                 let authority = AuthorityCertificate::from_bytes(take(&mut cur).map_err(invalid)?)
@@ -238,10 +238,8 @@ impl DeviceRevocation {
             .map_err(invalid)?
             .try_into()
             .map_err(invalid)?;
-        let signing_key =
-            PublicKey::try_decode_protobuf(take(&mut cur).map_err(invalid)?).map_err(invalid)?;
-        let network_key =
-            PublicKey::try_decode_protobuf(take(&mut cur).map_err(invalid)?).map_err(invalid)?;
+        let signing_key = decode_public_key(take(&mut cur).map_err(invalid)?).map_err(invalid)?;
+        let network_key = decode_public_key(take(&mut cur).map_err(invalid)?).map_err(invalid)?;
         let nostr_key =
             NostrPublicKey::from_bytes(take(&mut cur).map_err(invalid)?).map_err(invalid)?;
         let revoked_at = u64::from_be_bytes(

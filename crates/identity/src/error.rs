@@ -7,6 +7,10 @@ pub enum Error {
     Decoding(#[from] libp2p_identity::DecodingError),
     #[error("a chave não é Ed25519")]
     NotEd25519,
+    /// Chave pública Ed25519 de ordem pequena (um dos 8 pontos de torção, P31 (c)): o `verify` não
+    /// estrito do libp2p aceita uma chave assim como qualquer outra.
+    #[error("chave pública Ed25519 fraca (ponto de torção)")]
+    WeakPublicKey,
     #[error("chave Nostr inválida (não é um ponto da curva secp256k1)")]
     InvalidNostrKey,
     #[error("arquivo de chave do device inválido ou de formato antigo")]

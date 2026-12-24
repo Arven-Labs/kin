@@ -356,12 +356,15 @@ impl DeviceCertificate {
                 Issuer::Authority(Box::new(authority))
             }
             None => {
-                let identity = PublicKey::try_decode_protobuf(take(&mut cur)?)?;
-                Issuer::Master(IdentityId::new(identity))
+                let identity = PublicKey::try_decode_protobuf(take(&mut cur)?)
+                    .map_err(|_| Error::InvalidCertificate)?;
+                Issuer::Master(IdentityId::new(identity).map_err(|_| Error::InvalidCertificate)?)
             }
         };
-        let signing_key = PublicKey::try_decode_protobuf(take(&mut cur)?)?;
-        let network_key = PublicKey::try_decode_protobuf(take(&mut cur)?)?;
+        let signing_key =
+            decode_public_key(take(&mut cur)?).map_err(|_| Error::InvalidCertificate)?;
+        let network_key =
+            decode_public_key(take(&mut cur)?).map_err(|_| Error::InvalidCertificate)?;
         let nostr_key =
             NostrPublicKey::from_bytes(take(&mut cur)?).map_err(|_| Error::InvalidCertificate)?;
         let created_at = u64::from_be_bytes(
@@ -415,11 +418,32 @@ pub(crate) fn take<'a>(cur: &mut &'a [u8]) -> Result<&'a [u8], Error> {
     Ok(field)
 }
 
-/// Monta uma [`PublicKey`] a partir dos 32 bytes de uma chave pública Ed25519.
+/// Recusa chave pública Ed25519 de ordem pequena (um dos 8 pontos de torção, P31 (c)): o `verify`
+/// não estrito do libp2p-identity aceita uma chave assim, e assinaturas podem ser forjadas com ela.
+pub(crate) fn ensure_strong(key: &PublicKey) -> Result<(), Error> {
+    let raw = ed25519_bytes(key)?;
+    let verifying = ed25519_dalek::VerifyingKey::from_bytes(&raw).map_err(|_| Error::NotEd25519)?;
+    if verifying.is_weak() {
+        return Err(Error::WeakPublicKey);
+    }
+    Ok(())
+}
+
+/// Decodifica o protobuf de uma chave pública Ed25519 recusando ordem pequena (P31 (c)). O erro do
+/// decodificador é [`Error::Decoding`] e o da guarda, [`Error::WeakPublicKey`].
+pub(crate) fn decode_public_key(bytes: &[u8]) -> Result<PublicKey, Error> {
+    let key = PublicKey::try_decode_protobuf(bytes)?;
+    ensure_strong(&key)?;
+    Ok(key)
+}
+
+/// Monta uma [`PublicKey`] a partir dos 32 bytes de uma chave pública Ed25519, recusando ordem pequena.
 pub fn public_key_from_ed25519(bytes: &[u8]) -> Result<PublicKey, Error> {
     let key = libp2p_identity::ed25519::PublicKey::try_from_bytes(bytes)
         .map_err(|_| Error::NotEd25519)?;
-    Ok(libp2p_identity::PublicKey::from(key))
+    let key = libp2p_identity::PublicKey::from(key);
+    ensure_strong(&key)?;
+    Ok(key)
 }
 
 /// Extrai os 32 bytes de uma chave pública Ed25519.

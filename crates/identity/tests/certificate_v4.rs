@@ -151,7 +151,7 @@ fn a_master_signature_over_the_same_device_does_not_count_as_the_authority() {
 fn a_v4_signature_does_not_verify_as_a_v3_certificate_of_the_authority_key() {
     let master = StandaloneIdentity::generate();
     let (key, authority) = authority_of(&master);
-    let authority_id = kin_identity::IdentityId::new(key.public_key());
+    let authority_id = kin_identity::IdentityId::new(key.public_key()).unwrap();
     let primary = AuthorityIdentity::new(key, authority).unwrap();
     // Quem tem a autoridade tenta fazer a assinatura v4 valer como v3 de uma "identidade" que é a
     // própria chave de autoridade: os domínios precisam ser diferentes.

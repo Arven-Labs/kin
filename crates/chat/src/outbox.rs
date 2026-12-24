@@ -335,8 +335,8 @@ impl Outbox {
         row.flatten()
             .map(|bytes| {
                 PublicKey::try_decode_protobuf(&bytes)
-                    .map(IdentityId::new)
                     .map_err(|_| Error::Malformed)
+                    .and_then(|key| IdentityId::new(key).map_err(|_| Error::Malformed))
             })
             .transpose()
     }
@@ -387,8 +387,8 @@ impl Outbox {
             Some(None) => EntryKind::Plain,
             Some(Some(bytes)) => EntryKind::Mirror(
                 PublicKey::try_decode_protobuf(&bytes)
-                    .map(IdentityId::new)
-                    .map_err(|_| Error::Malformed)?,
+                    .map_err(|_| Error::Malformed)
+                    .and_then(|key| IdentityId::new(key).map_err(|_| Error::Malformed))?,
             ),
         })
     }
@@ -499,8 +499,10 @@ impl Outbox {
         let mut out = Vec::new();
         for row in rows {
             let bytes = row.map_err(Error::storage)?;
-            if let Ok(key) = PublicKey::try_decode_protobuf(&bytes) {
-                out.push(IdentityId::new(key));
+            if let Ok(key) = PublicKey::try_decode_protobuf(&bytes)
+                && let Ok(identity) = IdentityId::new(key)
+            {
+                out.push(identity);
             }
         }
         Ok(out)
@@ -518,8 +520,10 @@ impl Outbox {
         let mut out = Vec::new();
         for row in rows {
             let bytes = row.map_err(Error::storage)?;
-            if let Ok(key) = PublicKey::try_decode_protobuf(&bytes) {
-                out.push(IdentityId::new(key));
+            if let Ok(key) = PublicKey::try_decode_protobuf(&bytes)
+                && let Ok(identity) = IdentityId::new(key)
+            {
+                out.push(identity);
             }
         }
         Ok(out)
@@ -1058,7 +1062,8 @@ impl Outbox {
             let seq = seq as u64;
             let item = (|| {
                 Some(HistoryItem {
-                    contact: IdentityId::new(PublicKey::try_decode_protobuf(&contact).ok()?),
+                    contact: IdentityId::new(PublicKey::try_decode_protobuf(&contact).ok()?)
+                        .ok()?,
                     outgoing,
                     message: Message {
                         id: message_id(&id).ok()?,
@@ -2626,5 +2631,115 @@ mod tests {
         assert!(outbox.forget_peer(&gone).is_err());
 
         assert_eq!(rows_in(&outbox, &gone, &FIRST_SIX), before);
+    }
+
+    #[test]
+    fn weak_identity_rows_are_ignored_in_trust_and_distrust_lists() {
+        let outbox = Outbox::memory().unwrap();
+        let (trusted, distrusted) = (identity(), identity());
+        outbox.add_trusted(&trusted).unwrap();
+        outbox.add_distrusted(&distrusted).unwrap();
+        // Chave pública Ed25519 de ordem pequena (ponto identidade) em protobuf do libp2p.
+        let mut weak = vec![0x08, 0x01, 0x12, 0x20];
+        weak.extend_from_slice(&[0u8; 32]);
+        for table in ["kin_trusted", "kin_distrusted"] {
+            outbox
+                .conn
+                .execute(
+                    &format!("INSERT INTO {table} (identity) VALUES (?1)"),
+                    params![weak.clone()],
+                )
+                .unwrap();
+        }
+
+        assert_eq!(outbox.trusted_identities().unwrap(), [trusted]);
+        assert_eq!(outbox.distrusted_identities().unwrap(), [distrusted]);
+    }
+
+    fn weak_identity_bytes() -> Vec<u8> {
+        let mut weak = vec![0x08, 0x01, 0x12, 0x20];
+        weak.extend_from_slice(&[0u8; 32]);
+        weak
+    }
+
+    #[test]
+    fn a_weak_destination_identity_row_is_a_malformed_error() {
+        let (outbox, peer) = (Outbox::memory().unwrap(), peer());
+        let (message, destination) = (Message::new("oi".into(), None), identity());
+        outbox.enqueue_for(&peer, &message, &destination).unwrap();
+        assert_eq!(
+            outbox.destination(&peer, &message.id).unwrap(),
+            Some(destination)
+        );
+
+        outbox
+            .conn
+            .execute(
+                "UPDATE kin_outbox SET dest_identity = ?1 WHERE peer = ?2 AND id = ?3",
+                params![
+                    weak_identity_bytes(),
+                    peer.to_string(),
+                    &message.id.as_bytes()[..]
+                ],
+            )
+            .unwrap();
+
+        assert!(matches!(
+            outbox.destination(&peer, &message.id),
+            Err(Error::Malformed)
+        ));
+    }
+
+    #[test]
+    fn a_weak_mirror_identity_row_is_a_malformed_error_in_entry_kind() {
+        let (outbox, sibling) = (Outbox::memory().unwrap(), peer());
+        let (message, to) = (Message::new("oi".into(), None), identity());
+        outbox.enqueue_mirror(&sibling, &message, &to).unwrap();
+        assert_eq!(
+            outbox.entry_kind(&sibling, &message.id).unwrap(),
+            EntryKind::Mirror(to)
+        );
+
+        outbox
+            .conn
+            .execute(
+                "UPDATE kin_outbox SET to_identity = ?1 WHERE peer = ?2 AND id = ?3",
+                params![
+                    weak_identity_bytes(),
+                    sibling.to_string(),
+                    &message.id.as_bytes()[..]
+                ],
+            )
+            .unwrap();
+
+        assert!(matches!(
+            outbox.entry_kind(&sibling, &message.id),
+            Err(Error::Malformed)
+        ));
+    }
+
+    #[test]
+    fn a_history_row_with_a_weak_contact_is_skipped_and_the_cursor_advances() {
+        let (outbox, ana) = (Outbox::memory().unwrap(), identity());
+        // A fraca é a ÚLTIMA: se o caminho que pula parar de atualizar `next`, o cursor fica no 2
+        // (em vez de 3) e a linha fraca seria processada de novo na próxima página.
+        for text in ["antes", "depois", "fraco"] {
+            let message = Message::new(text.into(), None);
+            outbox.record_history(&ana, true, &message).unwrap();
+        }
+        outbox
+            .conn
+            .execute(
+                "UPDATE kin_history SET contact = ?1 WHERE text = 'fraco'",
+                params![weak_identity_bytes()],
+            )
+            .unwrap();
+
+        let page = outbox.history_page(0, BIG, 256).unwrap();
+
+        assert_eq!(texts(&page), ["antes", "depois"]);
+        assert!(page.done);
+        assert_eq!(page.next, outbox.max_history_seq().unwrap());
+        assert_eq!(page.next, 3);
     }
 }

@@ -2391,6 +2391,7 @@ version = "0.0.1"
 dependencies = [
  "argon2",
  "chacha20poly1305",
+ "ed25519-dalek 3.0.0",
  "libp2p-identity",
  "secp256k1",
  "sha2 0.11.0",

@@ -7,7 +7,16 @@ use crate::{DeviceCertificate, Error, NostrPublicKey};
 pub struct IdentityId(PublicKey);
 
 impl IdentityId {
-    pub fn new(key: PublicKey) -> Self {
+    /// Constrói o ID a partir da chave pública: recusa chave Ed25519 de ordem pequena
+    /// ([`Error::WeakPublicKey`], P31 (c)). Para a própria chave gerada localmente, `from_trusted`.
+    pub fn new(key: PublicKey) -> Result<Self, Error> {
+        crate::device::ensure_strong(&key)?;
+        Ok(Self(key))
+    }
+
+    /// Chave mestra gerada por um keypair local (nunca é ponto de ordem pequena): não usar com bytes
+    /// de fora; para eles há [`Self::new`] e [`Self::from_base58`].
+    pub(crate) fn from_trusted(key: PublicKey) -> Self {
         Self(key)
     }
 
@@ -48,7 +57,7 @@ impl IdentityId {
             return Err(Error::InvalidIdentityId);
         }
         // Confere o caminho de volta: o texto lido é exatamente o Peer ID desta chave.
-        let id = Self(key);
+        let id = IdentityId::new(key).map_err(|_| Error::InvalidIdentityId)?;
         if id.as_peer_id() != peer_id {
             return Err(Error::InvalidIdentityId);
         }
