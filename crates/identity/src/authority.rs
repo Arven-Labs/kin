@@ -291,8 +291,6 @@ impl IdentityProvider for AuthorityIdentity {
         nostr_key: &NostrPublicKey,
         created_at: u64,
     ) -> Result<DeviceCertificate, Error> {
-        crate::device::ensure_strong(signing_key)?;
-        crate::device::ensure_strong(network_key)?;
         let payload = DeviceCertificate::signing_payload_v4(
             &self.certificate.identity,
             &self.certificate.authority_key,
