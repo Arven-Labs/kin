@@ -3909,7 +3909,7 @@ impl Chat {
     /// O que a pessoa fica sabendo do resultado do store para a prova de `identity` recebida de `peer` (P41 a e
     /// s). Só dois resultados viram evento: `KeptBetter` (rank estritamente menor ignorado: `FreshnessNotKept`,
     /// uma vez por conexão e por peer, com teto) e `WrittenOverUnreadable` (`FreshnessRowReplaced`, sem trava: a
-    /// linha passa a ser legível). `Written` e `KeptEqual` (o reenvio normal do primário) não dizem nada.
+    /// linha inválida ou ilegível vira uma prova válida). `Written` e `KeptEqual` (o reenvio normal do primário) não dizem nada.
     fn note_freshness_outcome(
         &mut self,
         peer: PeerId,
@@ -4526,8 +4526,10 @@ impl Chat {
     /// A prova de frescor que guardo de `identity` venceu em `now`? Só a vencida (`now >= not_after`, a mesma conta
     /// de [`FreshnessReport`]): sem prova guardada (ausente), a minha identidade (os meus devices são família),
     /// quem não aceitei, o relógio em 0 (`0 >= not_after` é falso: vale por aritmética, sem checagem própria) e um
-    /// erro de leitura da **prova** dão `false` (P30 4f). O erro de leitura da prova não barra (fail-open): o
-    /// aviso da 4e já diz "não consegui ler a prova de frescor ou os tombstones". Lê só a prova, não os tombstones
+    /// erro ao ler ou verificar a **prova** (linha ilegível ou inválida inclusive, P31 bb) dão `false` (P30 4f).
+    /// O erro da prova não barra (fail-open): o aviso da 4e já diz "não consegui ler a prova de frescor ou os
+    /// tombstones"; na prática uma linha adulterada equivale a linha ausente (limite de deleção/rollback do
+    /// P13/ADR 0023 S4). Lê só a prova, não os tombstones
     /// (auditoria: o resumo dos tombstones, que o relatório calcula, fazia uma linha ilegível deles desligar a
     /// barra, e custava duas consultas por mensagem). **Consequência:** com a prova vencida e legível, um
     /// tombstone ilegível NÃO desliga a barra, mas `freshness_of` (que a CLI usa) devolve `Err`: nesse caso a

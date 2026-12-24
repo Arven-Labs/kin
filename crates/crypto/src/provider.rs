@@ -35,7 +35,7 @@ impl Codec for JsonCodec {
 
 /// O que `store_freshness` fez com a prova que recebeu (P41 a/s). Só descreve o resultado; quem decide o que
 /// fazer com ele (avisar o usuário, repassar) é o chamador.
-#[must_use = "o resultado diz se a prova foi gravada, ignorada por rank ou gravada por cima de uma linha ilegível"]
+#[must_use = "o resultado diz se a prova foi gravada, ignorada por rank ou gravada por cima de uma linha inválida ou ilegível"]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreOutcome {
     /// A prova passou a ser a guardada: não havia linha, ou a linha legível era de rank menor.
@@ -218,7 +218,7 @@ impl Provider {
     /// velha. O `created_at` da autoridade (assinado pela mestra, sem teto no certificado) também não pode
     /// passar de `now` mais a folga de 5 minutos: sem isso um valor enorme prenderia o frescor da identidade
     /// àquela autoridade (auditoria da 4c, I1). Devolve [`StoreOutcome::Written`] se a prova passou a ser a guardada,
-    /// [`StoreOutcome::WrittenOverUnreadable`] se passou a ser a guardada **por cima de uma linha ilegível** e
+    /// [`StoreOutcome::WrittenOverUnreadable`] se passou a ser a guardada **por cima de uma linha inválida ou ilegível** e
     /// [`StoreOutcome::KeptEqual`] se já havia, legível, uma de rank **igual** (a mesma prova de novo: idempotente)
     /// ou [`StoreOutcome::KeptBetter`] se já havia uma de rank **estritamente melhor** (o chamador, e não esta
     /// função, decide o que fazer com o sinal). Prova vencida é recusada ao gravar, mas a já gravada **não** é apagada
@@ -229,7 +229,7 @@ impl Provider {
     /// É seguro porque, por esta função, o rank guardado
     /// só cresce: "pior ou igual" visto sem lock continua verdadeiro, e repetir uma prova (reenvio ao
     /// conectar, replay de um contato) não toma o lock de escrita. *Com lock, só para gravar* (rank melhor,
-    /// sem linha, ou linha ilegível): `BEGIN IMMEDIATE`, **relê** dentro da transação, decide de novo e grava
+    /// sem linha, ou linha ilegível/inválida): `BEGIN IMMEDIATE`, **relê** dentro da transação, decide de novo e grava
     /// na mesma transação; assim outro processo no mesmo arquivo não deixa a pior sobrescrever a melhor.
     /// Uma linha guardada que **não decodifica** (P41 c), ou que **decodifica mas não passa em `verify()`/no
     /// dono** (P31 bb), é substituída pela nova (nunca é "pior ou igual") e o
@@ -239,7 +239,7 @@ impl Provider {
     /// **Ressalva do "rank só cresce" (`forget_freshness`):** a pessoa pode apagar a linha (`/forget-proof`), e o
     /// caminho rápido pode então devolver `KeptBetter` sobre uma linha apagada um instante antes; essa prova se
     /// perde até o próximo reenvio (benigno). **Ressalva do "rank só cresce":** vale para linhas que **este binário lê** e só para escritas feitas por
-    /// esta função. A substituição de uma linha ilegível **não compara rank** (é o que `WrittenOverUnreadable`
+    /// esta função. A substituição de uma linha ilegível ou inválida **não compara rank** (é o que `WrittenOverUnreadable`
     /// sinaliza): um binário mais velho pode trocar uma prova de formato futuro, melhor, por uma v1 mais
     /// antiga, e um binário novo veria o rank cair.
     ///
@@ -276,8 +276,9 @@ impl Provider {
         // como `Error::Storage`. O descarte da transação (`Drop`) desfaz tudo em qualquer retorno antecipado.
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
             .map_err(Error::storage)?;
-        // Uma linha que não **decodifica** (corrompida, ou um `KFR` futuro que este binário não lê) não prende a
-        // identidade: a prova nova já passou por `verify_at`, então substitui a ilegível. Um erro ao **ler** o
+        // Uma linha que não **decodifica** (corrompida, ou um `KFR` futuro que este binário não lê), ou que
+        // decodifica mas não passa em `verify()`/no dono, não prende a identidade: a prova nova já passou por
+        // `verify_at`, então substitui a linha inválida/ilegível. Um erro ao **ler** o
         // banco continua erro (`?`): gravar por cima de uma linha que não se conseguiu olhar reabriria o
         // fail-open. A leitura pública (`freshness`) segue falhando fechada na mesma linha.
         // A classificação do resultado vem **desta** leitura, sob o lock, e não da rápida: outra conexão pode ter
@@ -329,16 +330,18 @@ impl Provider {
     /// Os tombstones gravados, do mais recente ao mais antigo, até `limit` (P30, 3c-ii-b, ADR 0026). Com
     /// `identities` só os dessas identidades (o filtro é no SQL: pegar os mais recentes e filtrar depois
     /// poderia devolver zero e esconder o que o peer deveria receber); com `None`, de todas. Cada linha é
-    /// relida com `DeviceRevocation::from_bytes` **e `verify()`**, e a identidade da cadeia tem de ser a da
-    /// coluna `identity` (P31 bb): linha ilegível, assinatura/cadeia inválida ou identidade trocada é **erro**,
-    /// nunca pulada em silêncio.
+    /// relida com `DeviceRevocation::from_bytes` **e `verify()`**, e a identidade e as três chaves da cadeia
+    /// têm de bater com as colunas da linha (P31 bb): linha ilegível, assinatura/cadeia inválida ou
+    /// identidade/chaves trocadas é **erro**, nunca pulada em silêncio.
     pub(crate) fn revocations(
         &self,
         identities: Option<&[IdentityId]>,
         limit: usize,
     ) -> Result<Vec<DeviceRevocation>, Error> {
         use rusqlite::types::Value;
-        let mut sql = String::from("SELECT identity, tombstone FROM kin_revocations");
+        let mut sql = String::from(
+            "SELECT identity, signing_key, network_key, nostr_key, tombstone FROM kin_revocations",
+        );
         let mut values: Vec<Value> = Vec::new();
         if let Some(identities) = identities {
             if identities.is_empty() {
@@ -354,22 +357,44 @@ impl Provider {
         let mut stmt = self.conn.prepare(&sql).map_err(Error::storage)?;
         let blobs = stmt
             .query_map(rusqlite::params_from_iter(values), |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                ))
             })
             .map_err(Error::storage)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(Error::storage)?;
-        // Uma linha ilegível, com assinatura inválida ou sob a identidade de outra pessoa é erro (nunca
-        // pulada): quem lê não pode achar que tem menos tombstones nem repassar um que não era dali.
+        // Uma linha ilegível, com assinatura inválida, identidade trocada ou chaves que não batem com o blob
+        // é erro (nunca pulada): quem lê não pode achar que tem menos tombstones nem repassar um que não era
+        // dali. A consistência usa a mesma chave (identidade + três chaves) que o store grava.
         blobs
             .iter()
-            .map(|(row_identity, bytes)| -> Result<DeviceRevocation, Error> {
-                let revocation = verified_revocation(bytes)?;
-                if revocation.identity().to_base58().as_str() != row_identity.as_str() {
-                    return Err(kin_identity::Error::InvalidRevocation.into());
-                }
-                Ok(revocation)
-            })
+            .map(
+                |(row_identity, row_signing, row_network, row_nostr, bytes)| -> Result<
+                    DeviceRevocation,
+                    Error,
+                > {
+                    let revocation = verified_revocation(bytes)?;
+                    let key = RevocationKey::new(
+                        revocation.identity(),
+                        &revocation.signing_key,
+                        &revocation.network_key,
+                        &revocation.nostr_key,
+                    )?;
+                    if key.identity.as_str() != row_identity.as_str()
+                        || key.signing.as_slice() != row_signing.as_slice()
+                        || key.network.as_slice() != row_network.as_slice()
+                        || key.nostr.as_slice() != row_nostr.as_slice()
+                    {
+                        return Err(kin_identity::Error::InvalidRevocation.into());
+                    }
+                    Ok(revocation)
+                },
+            )
             .collect()
     }
 
@@ -416,7 +441,9 @@ impl Provider {
     }
 
     /// Grava que esta identidade já foi aceita em regime v4 (trinco por identidade, P30 3e-ii-a, ADR 0031).
-    /// Idempotente e **monotônico**: nunca se desmarca.
+    /// Idempotente e **monotônico**: nunca se desmarca. A tabela não guarda evidência assinada (só a
+    /// identidade): inserir ou apagar linha no banco em claro não é detectado na leitura (limite do P31 bb,
+    /// modelo do P13/ADR 0023 S4).
     pub(crate) fn mark_authority_regime(&self, identity: &IdentityId) -> Result<(), Error> {
         self.conn
             .execute(
@@ -428,6 +455,8 @@ impl Provider {
     }
 
     /// Esta identidade já foi aceita em regime v4? Erro de leitura é erro (falha fechada), não "não".
+    /// A tabela não guarda evidência assinada: inserir/apagar a linha no banco em claro não é detectado
+    /// (limite aceito do P31 bb; o P13/ADR 0023 S4 cobre deleção/rollback).
     pub(crate) fn is_authority_regime(&self, identity: &IdentityId) -> Result<bool, Error> {
         self.conn
             .query_row(
@@ -510,7 +539,7 @@ impl Provider {
 }
 
 /// Os bytes da prova guardada para `identity`, sem decodificar. Erro do banco é `Error::Storage`; quem decodifica
-/// decide o que fazer com uma linha ilegível.
+/// decide o que fazer com uma linha ilegível ou inválida.
 fn freshness_blob(conn: &Connection, identity: &IdentityId) -> Result<Option<Vec<u8>>, Error> {
     conn.query_row(
         "SELECT proof FROM kin_freshness WHERE identity = ?1",
@@ -549,7 +578,8 @@ enum Kept {
     Better,
     /// Sem linha, ou linha legível de rank menor que o da recebida: grava.
     NotEnough,
-    /// Há uma linha que **não decodifica**: grava, sem comparar rank (não há o que comparar).
+    /// Há uma linha que **não decodifica** ou que decodifica mas **não verifica/não é do dono**: grava, sem
+    /// comparar rank (não há o que confiar).
     Unreadable,
 }
 
@@ -1695,9 +1725,11 @@ mod tests {
         assert!(problems.is_empty(), "{problems:#?}");
     }
 
-    /// P41 (c), o outro lado: "ilegível substitui" vale só para erro de **decodificação**. Erro ao **ler** o
-    /// banco continua erro e não grava (senão volta o fail-open: gravar por cima de uma linha que não se
-    /// conseguiu olhar). Confere a causa do erro, mas **só o caso 2 prova a fronteira**:
+    /// P41 (c) + P31 (bb), o outro lado: **erro de leitura do banco** não é linha ilegível/inválida e continua
+    /// erro, sem gravar (senão volta o fail-open: gravar por cima de uma linha que não se conseguiu olhar). Linha
+    /// que não decodifica, ou que decodifica e não passa em `verify()`/no dono, é substituída (teste acima e
+    /// `a_tampered_stored_proof_is_replaced_by_a_valid_one`). Confere a causa do erro, mas **só o caso 2 prova a
+    /// fronteira**:
     /// 1. tabela ausente ("no such table"): só mostra que tabela ausente é erro. O `INSERT` também falharia,
     ///    então este caso NÃO distingue "erro de leitura vira erro" de "erro de leitura vira substitui";
     /// 2. linha com `TEXT` no lugar do blob (erro de tipo do rusqlite ao extrair a coluna, não de

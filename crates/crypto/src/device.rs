@@ -231,8 +231,8 @@ impl CryptoDevice {
     }
 
     /// Os tombstones gravados, do mais recente ao mais antigo, até `limit`; com `identities`, só os dessas
-    /// identidades (ver `Provider::revocations`). Linha ilegível, assinatura inválida ou identidade trocada é
-    /// erro.
+    /// identidades (ver `Provider::revocations`). Linha ilegível, assinatura inválida ou identidade/chaves
+    /// trocadas é erro.
     pub fn revocations(
         &self,
         identities: Option<&[IdentityId]>,
