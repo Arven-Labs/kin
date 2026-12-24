@@ -1871,8 +1871,9 @@ mod tests {
         );
     }
 
-    /// P31 (bb): um tombstone válido com uma das colunas de chave trocada no arquivo não é devolvido por
-    /// `revocations()`: a linha tem de bater com as três chaves assinadas no blob, não só com a identidade.
+    /// P31 (bb): um tombstone válido com uma das três colunas de chave trocada no arquivo não é devolvido
+    /// por `revocations()`: a linha tem de bater com as três chaves assinadas no blob, não só com a
+    /// identidade. Uma fixture limpa por coluna; todas as falhas acumulam no mesmo assert.
     #[test]
     fn a_tombstone_with_swapped_key_columns_is_an_error_on_revocations() {
         let master = StandaloneIdentity::generate();
@@ -1880,30 +1881,47 @@ mod tests {
         let k = keys();
         let cert = cert_for(&authority, &k);
         let revocation = authority.revoke_device(&cert, NOW + 60).unwrap();
-        let provider = Provider::open(None, None).unwrap();
-        provider.store_revocation(&revocation).unwrap();
-        let (signing, other) = (
-            ed25519_bytes(&k.signing).unwrap(),
-            ed25519_bytes(&keys().signing).unwrap(),
-        );
-        assert_ne!(other, signing);
-        provider
-            .conn
-            .execute(
-                "UPDATE kin_revocations SET signing_key = ?1 WHERE identity = ?2",
-                params![other.as_slice(), master.id().to_base58()],
-            )
-            .unwrap();
+        let fresh = keys();
+        let swapped = [
+            (
+                "signing_key",
+                ed25519_bytes(&fresh.signing).unwrap().to_vec(),
+            ),
+            (
+                "network_key",
+                ed25519_bytes(&fresh.network).unwrap().to_vec(),
+            ),
+            ("nostr_key", fresh.nostr.to_bytes()),
+        ];
+        let mut problems: Vec<String> = Vec::new();
+        for (column, bytes) in swapped {
+            let provider = Provider::open(None, None).unwrap();
+            provider.store_revocation(&revocation).unwrap();
+            let original: Vec<u8> = provider
+                .conn
+                .query_row(&format!("SELECT {column} FROM kin_revocations"), [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_ne!(bytes, original, "{column}: premissa chave diferente");
+            provider
+                .conn
+                .execute(
+                    &format!("UPDATE kin_revocations SET {column} = ?1"),
+                    params![bytes.as_slice()],
+                )
+                .unwrap();
 
-        let got = provider.revocations(None, 8);
+            let got = provider.revocations(None, 8);
 
-        assert!(
-            matches!(
+            if !matches!(
                 got,
                 Err(Error::Identity(kin_identity::Error::InvalidRevocation))
-            ),
-            "{got:?}"
-        );
+            ) {
+                problems.push(format!("{column}: {got:?}"));
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
     }
 
     /// P31 (bb): um tombstone forjado (assinatura trocada) plantado direto na tabela com as colunas do
