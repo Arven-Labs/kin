@@ -1839,6 +1839,41 @@ mod tests {
         );
     }
 
+    /// P31 (bb): um tombstone válido com uma das colunas de chave trocada no arquivo não é devolvido por
+    /// `revocations()`: a linha tem de bater com as três chaves assinadas no blob, não só com a identidade.
+    #[test]
+    fn a_tombstone_with_swapped_key_columns_is_an_error_on_revocations() {
+        let master = StandaloneIdentity::generate();
+        let authority = authority_of(&master);
+        let k = keys();
+        let cert = cert_for(&authority, &k);
+        let revocation = authority.revoke_device(&cert, NOW + 60).unwrap();
+        let provider = Provider::open(None, None).unwrap();
+        provider.store_revocation(&revocation).unwrap();
+        let (signing, other) = (
+            ed25519_bytes(&k.signing).unwrap(),
+            ed25519_bytes(&keys().signing).unwrap(),
+        );
+        assert_ne!(other, signing);
+        provider
+            .conn
+            .execute(
+                "UPDATE kin_revocations SET signing_key = ?1 WHERE identity = ?2",
+                params![other.as_slice(), master.id().to_base58()],
+            )
+            .unwrap();
+
+        let got = provider.revocations(None, 8);
+
+        assert!(
+            matches!(
+                got,
+                Err(Error::Identity(kin_identity::Error::InvalidRevocation))
+            ),
+            "{got:?}"
+        );
+    }
+
     /// P31 (bb): um tombstone forjado (assinatura trocada) plantado direto na tabela com as colunas do
     /// certificado não revoga o device: `is_revoked` confere o blob, não só a existência da linha.
     #[test]
@@ -1892,6 +1927,7 @@ mod tests {
         let cert_a = cert_for(&authority, &ka);
         let cert_b = cert_for(&authority, &kb);
         let revocation_a = authority.revoke_device(&cert_a, NOW + 60).unwrap();
+        assert!(revocation_a.verify().is_ok(), "premissa: tombstone válido");
         let (signing, network) = (
             ed25519_bytes(&kb.signing).unwrap(),
             ed25519_bytes(&kb.network).unwrap(),
@@ -1967,6 +2003,11 @@ mod tests {
         tampered.signature[0] ^= 1;
         let lower = proof(&authority, NOW, 3600);
         let now = NOW + 10;
+        assert!(
+            Freshness::from_bytes(&tampered.to_bytes()).is_ok(),
+            "premissa: o bloco adulterado ainda decodifica"
+        );
+        assert!(tampered.verify().is_err(), "premissa: verify recusa");
         let provider = Provider::open(None, None).unwrap();
         provider
             .conn
@@ -1983,6 +2024,37 @@ mod tests {
             "{stored:?}"
         );
         assert_eq!(provider.freshness(&master.id()).unwrap(), Some(lower));
+    }
+
+    /// P31 (bb) + A1: a prova guardada **válida** de outra identidade sob a chave de linha é `Unreadable`
+    /// na gravação (o dono confere no mesmo `verified_freshness`), e a prova válida da dona da linha a
+    /// substitui. **Verde de primeira** (o comportamento já entrou com o conserto); a prova é a mutação que
+    /// tira a comparação de dono.
+    #[test]
+    fn a_valid_proof_of_another_identity_under_a_row_is_replaced_on_store() {
+        let provider = Provider::open(None, None).unwrap();
+        let (ana, bia) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let ana_proof = proof(&authority_of(&ana), NOW + 90, 3600);
+        let bia_proof = proof(&authority_of(&bia), NOW, 3600);
+        assert!(ana_proof.verify().is_ok(), "premissa: prova de Ana válida");
+        provider
+            .conn
+            .execute(
+                "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)",
+                params![bia.id().to_base58(), ana_proof.to_bytes()],
+            )
+            .unwrap();
+
+        let stored = provider.store_freshness(&bia_proof, NOW);
+
+        assert!(
+            matches!(stored, Ok(StoreOutcome::WrittenOverUnreadable)),
+            "{stored:?}"
+        );
+        assert_eq!(provider.freshness(&bia.id()).unwrap(), Some(bia_proof));
     }
 
     /// **Caracterização** (passa antes e depois; limite aceito, P13/ADR 0023 S4): a reverificação na leitura
