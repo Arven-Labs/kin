@@ -4405,7 +4405,7 @@ impl Chat {
 
     /// Os tombstones gravados da **minha** identidade (os que o resumo da prova de frescor cobre): a CLI os
     /// lê para montar a prova, sem ver o store inteiro. Uma linha ilegível, uma assinatura inválida ou
-    /// identidade trocada é erro, nunca pulada.
+    /// identidade/chaves trocadas é erro, nunca pulada.
     pub fn own_revocations(&self) -> Result<Vec<DeviceRevocation>, Error> {
         Ok(self.device.revocations(
             Some(std::slice::from_ref(self.device.identity())),
