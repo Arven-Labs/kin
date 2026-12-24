@@ -598,7 +598,7 @@ fn kept_against(conn: &Connection, identity: &IdentityId, rank: (u64, u64)) -> R
     Ok(match freshness_blob(conn, identity)? {
         None => Kept::NotEnough,
         Some(bytes) => match verified_freshness(&bytes, identity) {
-            Err(_) => Kept::Unreadable,
+            Err(_) => Kept::NotEnough,
             Ok(kept) => match rank.cmp(&(kept.issuer.created_at, kept.issued_at)) {
                 std::cmp::Ordering::Equal => Kept::Same,
                 std::cmp::Ordering::Less => Kept::Better,
