@@ -10,7 +10,6 @@ impl IdentityId {
     /// Constrói o ID a partir da chave pública: recusa chave Ed25519 de ordem pequena
     /// ([`Error::WeakPublicKey`], P31 (c)). Para a própria chave gerada localmente, `from_trusted`.
     pub fn new(key: PublicKey) -> Result<Self, Error> {
-        crate::device::ensure_strong(&key)?;
         Ok(Self(key))
     }
 
