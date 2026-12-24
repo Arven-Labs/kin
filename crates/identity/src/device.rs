@@ -361,8 +361,8 @@ impl DeviceCertificate {
                 Issuer::Master(IdentityId::new(identity).map_err(|_| Error::InvalidCertificate)?)
             }
         };
-        let signing_key =
-            decode_public_key(take(&mut cur)?).map_err(|_| Error::InvalidCertificate)?;
+        let signing_key = PublicKey::try_decode_protobuf(take(&mut cur)?)
+            .map_err(|_| Error::InvalidCertificate)?;
         let network_key =
             decode_public_key(take(&mut cur)?).map_err(|_| Error::InvalidCertificate)?;
         let nostr_key =
