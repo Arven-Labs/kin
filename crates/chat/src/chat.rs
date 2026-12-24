@@ -1985,8 +1985,9 @@ impl Chat {
     /// enviar e quem chama segue para a próxima entrada: a entrada já sumiu; o destino gravado está
     /// corrompido (nunca será enviável: é apagada e avisada com `Dropped`, para não travar a fila
     /// inteira do peer); ou a mensagem foi escrita para uma identidade e a conversa de agora não é só com ela
-    /// (P31: descartada com `SendFailed`). `Err` é falha do banco ou da leitura dos membros da conversa
-    /// (`peers()`): falha fechada, a fila do peer não anda até o erro passar e a entrada não é apagada.
+    /// (P31: descartada com `SendFailed`); ou o espelho é de um peer cuja conversa agora não é de um device da
+    /// minha identidade (P43: descartado em silêncio). `Err` é falha do banco ou da leitura dos membros da
+    /// conversa (`peers()`): falha fechada, a fila do peer não anda até o erro passar e a entrada não é apagada.
     fn outgoing_plaintext(
         &mut self,
         peer: &PeerId,
@@ -2019,13 +2020,29 @@ impl Chat {
                 }
                 Ok(Some(message.encode()))
             }
-            EntryKind::Mirror(to) => Ok(Some(
-                Payload::Sent {
-                    to,
-                    message: message.clone(),
+            EntryKind::Mirror(to) => {
+                // P43: o espelho é só para um device da minha identidade; se a conversa com `peer` agora
+                // é de outra identidade (ou de um grupo), não sai. Sem conversa a fila fica (o P16/Stale
+                // decide o que fazer). Descartado em silêncio: espelho não é mensagem do usuário.
+                let destination_changed = match self.conversations.get(peer) {
+                    None => false,
+                    Some(conversation) => {
+                        conversation.peers()?.as_slice()
+                            != std::slice::from_ref(self.device.identity())
+                    }
+                };
+                if destination_changed {
+                    self.discard_queued(peer, &message.id)?;
+                    return Ok(None);
                 }
-                .encode(),
-            )),
+                Ok(Some(
+                    Payload::Sent {
+                        to,
+                        message: message.clone(),
+                    }
+                    .encode(),
+                ))
+            }
             EntryKind::Missing => Ok(None),
         }
     }
