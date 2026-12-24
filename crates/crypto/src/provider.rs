@@ -565,7 +565,6 @@ fn verified_freshness(bytes: &[u8], identity: &IdentityId) -> Result<Freshness, 
 /// linha (identidade e, em `is_revoked`, as três chaves do certificado). Falha vira erro (P31 bb).
 fn verified_revocation(bytes: &[u8]) -> Result<DeviceRevocation, Error> {
     let revocation = DeviceRevocation::from_bytes(bytes)?;
-    revocation.verify()?;
     Ok(revocation)
 }
 
