@@ -2721,7 +2721,9 @@ mod tests {
     #[test]
     fn a_history_row_with_a_weak_contact_is_skipped_and_the_cursor_advances() {
         let (outbox, ana) = (Outbox::memory().unwrap(), identity());
-        for text in ["antes", "fraco", "depois"] {
+        // A fraca é a ÚLTIMA: se o caminho que pula parar de atualizar `next`, o cursor fica no 2
+        // (em vez de 3) e a linha fraca seria processada de novo na próxima página.
+        for text in ["antes", "depois", "fraco"] {
             let message = Message::new(text.into(), None);
             outbox.record_history(&ana, true, &message).unwrap();
         }
