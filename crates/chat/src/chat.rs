@@ -104,9 +104,10 @@ pub enum ChatEvent {
         peer: PeerId,
         identity: IdentityId,
     },
-    /// P41 (s): a prova de `identity` recebida de `peer` foi gravada **por cima de uma linha ilegível** do
-    /// banco (corrompida, ou de um formato que este binário não lê). Não diz se a prova que havia era melhor
-    /// ou pior: não deu para ler. Só local.
+    /// P41 (s): a prova de `identity` recebida de `peer` foi gravada **por cima de uma linha inválida ou
+    /// ilegível** do banco (corrompida, de formato que este binário não lê, ou que decodifica mas não passa
+    /// em `verify()`/no dono — P31 bb). Não diz se a prova que havia era melhor ou pior: não deu para
+    /// confiar no que ela dizia. Só local.
     FreshnessRowReplaced {
         peer: PeerId,
         identity: IdentityId,
@@ -3908,7 +3909,7 @@ impl Chat {
     /// O que a pessoa fica sabendo do resultado do store para a prova de `identity` recebida de `peer` (P41 a e
     /// s). Só dois resultados viram evento: `KeptBetter` (rank estritamente menor ignorado: `FreshnessNotKept`,
     /// uma vez por conexão e por peer, com teto) e `WrittenOverUnreadable` (`FreshnessRowReplaced`, sem trava: a
-    /// linha passa a ser legível). `Written` e `KeptEqual` (o reenvio normal do primário) não dizem nada.
+    /// linha inválida ou ilegível vira uma prova válida). `Written` e `KeptEqual` (o reenvio normal do primário) não dizem nada.
     fn note_freshness_outcome(
         &mut self,
         peer: PeerId,
@@ -4403,7 +4404,8 @@ impl Chat {
     }
 
     /// Os tombstones gravados da **minha** identidade (os que o resumo da prova de frescor cobre): a CLI os
-    /// lê para montar a prova, sem ver o store inteiro. Uma linha ilegível é erro, nunca pulada.
+    /// lê para montar a prova, sem ver o store inteiro. Uma linha ilegível, uma assinatura inválida ou
+    /// identidade/chaves trocadas é erro, nunca pulada.
     pub fn own_revocations(&self) -> Result<Vec<DeviceRevocation>, Error> {
         Ok(self.device.revocations(
             Some(std::slice::from_ref(self.device.identity())),
@@ -4524,8 +4526,10 @@ impl Chat {
     /// A prova de frescor que guardo de `identity` venceu em `now`? Só a vencida (`now >= not_after`, a mesma conta
     /// de [`FreshnessReport`]): sem prova guardada (ausente), a minha identidade (os meus devices são família),
     /// quem não aceitei, o relógio em 0 (`0 >= not_after` é falso: vale por aritmética, sem checagem própria) e um
-    /// erro de leitura da **prova** dão `false` (P30 4f). O erro de leitura da prova não barra (fail-open): o
-    /// aviso da 4e já diz "não consegui ler a prova de frescor ou os tombstones". Lê só a prova, não os tombstones
+    /// erro ao ler ou verificar a **prova** (linha ilegível ou inválida inclusive, P31 bb) dão `false` (P30 4f).
+    /// O erro da prova não barra (fail-open): o aviso da 4e já diz "não consegui ler a prova de frescor ou os
+    /// tombstones"; na prática uma linha adulterada equivale a linha ausente (limite de deleção/rollback do
+    /// P13/ADR 0023 S4). Lê só a prova, não os tombstones
     /// (auditoria: o resumo dos tombstones, que o relatório calcula, fazia uma linha ilegível deles desligar a
     /// barra, e custava duas consultas por mensagem). **Consequência:** com a prova vencida e legível, um
     /// tombstone ilegível NÃO desliga a barra, mas `freshness_of` (que a CLI usa) devolve `Err`: nesse caso a
@@ -13797,9 +13801,9 @@ mod tests {
     }
 
     /// P41 (a e s): o que cada resultado do store vira para a pessoa. Só `KeptBetter` (rank estritamente
-    /// menor ignorado) e `WrittenOverUnreadable` (linha ilegível substituída) avisam; `Written` e `KeptEqual`
+    /// menor ignorado) e `WrittenOverUnreadable` (linha inválida ou ilegível substituída) avisam; `Written` e `KeptEqual`
     /// (o caso normal) não. A ordem põe `KeptBetter` por último: ele é o único com trava por conexão.
-    /// (A linha ilegível não dá para fabricar daqui: o banco é do `kin_crypto`; por isso o mapeamento é testado
+    /// (A linha inválida/ilegível não dá para fabricar daqui: o banco é do `kin_crypto`; por isso o mapeamento é testado
     /// direto, e o `on_freshness` só é provado ponta a ponta para `KeptBetter`.)
     #[tokio::test]
     async fn each_store_outcome_says_what_it_should_to_the_person() {

@@ -35,15 +35,17 @@ impl Codec for JsonCodec {
 
 /// O que `store_freshness` fez com a prova que recebeu (P41 a/s). Só descreve o resultado; quem decide o que
 /// fazer com ele (avisar o usuário, repassar) é o chamador.
-#[must_use = "o resultado diz se a prova foi gravada, ignorada por rank ou gravada por cima de uma linha ilegível"]
+#[must_use = "o resultado diz se a prova foi gravada, ignorada por rank ou gravada por cima de uma linha inválida ou ilegível"]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreOutcome {
     /// A prova passou a ser a guardada: não havia linha, ou a linha legível era de rank menor.
     Written,
-    /// A prova passou a ser a guardada **por cima de uma linha que não decodificava** (corrompida, vazia ou
-    /// de formato que este binário não lê). Só falha de **decodificação** (`Freshness::from_bytes`) conta:
-    /// erro ao ler o banco, inclusive coluna de tipo errado, continua erro e não grava. Essa substituição
-    /// **não compara rank**: o que havia não pôde ser lido, então não se sabe se era melhor (ver a ressalva em
+    /// A prova passou a ser a guardada **por cima de uma linha que não era legível/confiável** (corrompida,
+    /// vazia, de formato que este binário não lê, ou que decodificava mas não passava em
+    /// `Freshness::verify`/não era da identidade da linha — P31 bb). Contam falha de **decodificação**
+    /// (`Freshness::from_bytes`), de verificação (`verify`) e de dono; erro ao ler o banco, inclusive coluna
+    /// de tipo errado, continua erro e não grava. Essa substituição
+    /// **não compara rank**: o que havia não pôde ser lido/confiado, então não se sabe se era melhor (ver a ressalva em
     /// `Provider::store_freshness`).
     ///
     /// O resultado **não distingue** "ilegível e pior" de "ilegível e melhor": quem avisar o usuário a partir
@@ -216,7 +218,7 @@ impl Provider {
     /// velha. O `created_at` da autoridade (assinado pela mestra, sem teto no certificado) também não pode
     /// passar de `now` mais a folga de 5 minutos: sem isso um valor enorme prenderia o frescor da identidade
     /// àquela autoridade (auditoria da 4c, I1). Devolve [`StoreOutcome::Written`] se a prova passou a ser a guardada,
-    /// [`StoreOutcome::WrittenOverUnreadable`] se passou a ser a guardada **por cima de uma linha ilegível** e
+    /// [`StoreOutcome::WrittenOverUnreadable`] se passou a ser a guardada **por cima de uma linha inválida ou ilegível** e
     /// [`StoreOutcome::KeptEqual`] se já havia, legível, uma de rank **igual** (a mesma prova de novo: idempotente)
     /// ou [`StoreOutcome::KeptBetter`] se já havia uma de rank **estritamente melhor** (o chamador, e não esta
     /// função, decide o que fazer com o sinal). Prova vencida é recusada ao gravar, mas a já gravada **não** é apagada
@@ -227,16 +229,17 @@ impl Provider {
     /// É seguro porque, por esta função, o rank guardado
     /// só cresce: "pior ou igual" visto sem lock continua verdadeiro, e repetir uma prova (reenvio ao
     /// conectar, replay de um contato) não toma o lock de escrita. *Com lock, só para gravar* (rank melhor,
-    /// sem linha, ou linha ilegível): `BEGIN IMMEDIATE`, **relê** dentro da transação, decide de novo e grava
+    /// sem linha, ou linha ilegível/inválida): `BEGIN IMMEDIATE`, **relê** dentro da transação, decide de novo e grava
     /// na mesma transação; assim outro processo no mesmo arquivo não deixa a pior sobrescrever a melhor.
-    /// Uma linha guardada que **não decodifica** (P41 c) é substituída pela nova (nunca é "pior ou igual") e o
+    /// Uma linha guardada que **não decodifica** (P41 c), ou que **decodifica mas não passa em `verify()`/no
+    /// dono** (P31 bb), é substituída pela nova (nunca é "pior ou igual") e o
     /// resultado é `WrittenOverUnreadable`, decidido pela releitura **sob o lock**; um erro ao ler o banco, em
     /// qualquer dos caminhos, continua erro.
     ///
     /// **Ressalva do "rank só cresce" (`forget_freshness`):** a pessoa pode apagar a linha (`/forget-proof`), e o
     /// caminho rápido pode então devolver `KeptBetter` sobre uma linha apagada um instante antes; essa prova se
     /// perde até o próximo reenvio (benigno). **Ressalva do "rank só cresce":** vale para linhas que **este binário lê** e só para escritas feitas por
-    /// esta função. A substituição de uma linha ilegível **não compara rank** (é o que `WrittenOverUnreadable`
+    /// esta função. A substituição de uma linha ilegível ou inválida **não compara rank** (é o que `WrittenOverUnreadable`
     /// sinaliza): um binário mais velho pode trocar uma prova de formato futuro, melhor, por uma v1 mais
     /// antiga, e um binário novo veria o rank cair.
     ///
@@ -273,8 +276,9 @@ impl Provider {
         // como `Error::Storage`. O descarte da transação (`Drop`) desfaz tudo em qualquer retorno antecipado.
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
             .map_err(Error::storage)?;
-        // Uma linha que não **decodifica** (corrompida, ou um `KFR` futuro que este binário não lê) não prende a
-        // identidade: a prova nova já passou por `verify_at`, então substitui a ilegível. Um erro ao **ler** o
+        // Uma linha que não **decodifica** (corrompida, ou um `KFR` futuro que este binário não lê), ou que
+        // decodifica mas não passa em `verify()`/no dono, não prende a identidade: a prova nova já passou por
+        // `verify_at`, então substitui a linha inválida/ilegível. Um erro ao **ler** o
         // banco continua erro (`?`): gravar por cima de uma linha que não se conseguiu olhar reabriria o
         // fail-open. A leitura pública (`freshness`) segue falhando fechada na mesma linha.
         // A classificação do resultado vem **desta** leitura, sob o lock, e não da rápida: outra conexão pode ter
@@ -301,11 +305,12 @@ impl Provider {
         })
     }
 
-    /// A prova de frescor guardada para `identity`, se houver (mesmo vencida). Uma linha ilegível é **erro**,
-    /// nunca "sem prova".
+    /// A prova de frescor guardada para `identity`, se houver (mesmo vencida). O blob é relido e confere a
+    /// assinatura/cadeia (`verify`, sem relógio) e o dono (`proof.identity() == identity`), P31 bb. Linha
+    /// ilegível, assinatura inválida ou prova de outra identidade sob esta chave é **erro**, nunca "sem prova".
     pub(crate) fn freshness(&self, identity: &IdentityId) -> Result<Option<Freshness>, Error> {
         freshness_blob(&self.conn, identity)?
-            .map(|bytes| Freshness::from_bytes(&bytes).map_err(Error::from))
+            .map(|bytes| verified_freshness(&bytes, identity))
             .transpose()
     }
 
@@ -325,14 +330,18 @@ impl Provider {
     /// Os tombstones gravados, do mais recente ao mais antigo, até `limit` (P30, 3c-ii-b, ADR 0026). Com
     /// `identities` só os dessas identidades (o filtro é no SQL: pegar os mais recentes e filtrar depois
     /// poderia devolver zero e esconder o que o peer deveria receber); com `None`, de todas. Cada linha é
-    /// relida com `DeviceRevocation::from_bytes`: uma linha ilegível é **erro**, nunca pulada em silêncio.
+    /// relida com `DeviceRevocation::from_bytes` **e `verify()`**, e a identidade e as três chaves da cadeia
+    /// têm de bater com as colunas da linha (P31 bb): linha ilegível, assinatura/cadeia inválida ou
+    /// identidade/chaves trocadas é **erro**, nunca pulada em silêncio.
     pub(crate) fn revocations(
         &self,
         identities: Option<&[IdentityId]>,
         limit: usize,
     ) -> Result<Vec<DeviceRevocation>, Error> {
         use rusqlite::types::Value;
-        let mut sql = String::from("SELECT tombstone FROM kin_revocations");
+        let mut sql = String::from(
+            "SELECT identity, signing_key, network_key, nostr_key, tombstone FROM kin_revocations",
+        );
         let mut values: Vec<Value> = Vec::new();
         if let Some(identities) = identities {
             if identities.is_empty() {
@@ -348,15 +357,44 @@ impl Provider {
         let mut stmt = self.conn.prepare(&sql).map_err(Error::storage)?;
         let blobs = stmt
             .query_map(rusqlite::params_from_iter(values), |r| {
-                r.get::<_, Vec<u8>>(0)
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                ))
             })
             .map_err(Error::storage)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(Error::storage)?;
-        // Uma linha ilegível é erro (nunca pulada): quem lê não pode achar que tem menos tombstones.
+        // Uma linha ilegível, com assinatura inválida, identidade trocada ou chaves que não batem com o blob
+        // é erro (nunca pulada): quem lê não pode achar que tem menos tombstones nem repassar um que não era
+        // dali. A consistência usa a mesma chave (identidade + três chaves) que o store grava.
         blobs
             .iter()
-            .map(|bytes| DeviceRevocation::from_bytes(bytes).map_err(Error::from))
+            .map(
+                |(row_identity, row_signing, row_network, row_nostr, bytes)| -> Result<
+                    DeviceRevocation,
+                    Error,
+                > {
+                    let revocation = verified_revocation(bytes)?;
+                    let key = RevocationKey::new(
+                        revocation.identity(),
+                        &revocation.signing_key,
+                        &revocation.network_key,
+                        &revocation.nostr_key,
+                    )?;
+                    if key.identity.as_str() != row_identity.as_str()
+                        || key.signing.as_slice() != row_signing.as_slice()
+                        || key.network.as_slice() != row_network.as_slice()
+                        || key.nostr.as_slice() != row_nostr.as_slice()
+                    {
+                        return Err(kin_identity::Error::InvalidRevocation.into());
+                    }
+                    Ok(revocation)
+                },
+            )
             .collect()
     }
 
@@ -365,6 +403,11 @@ impl Provider {
     /// **Pré-condição:** o certificado já passou por `DeviceCertificate::verify` (em `credential::verify`).
     /// Um certificado não verificado traz identidade e cadeia à escolha do atacante, e a consulta
     /// devolveria "não revogado" para um device revogado (auditoria da 3b, I2).
+    ///
+    /// P31 (bb): a linha achada pela chave é **relida e verificada**, e o tombstone tem de revogar este
+    /// certificado (`revokes`). Linha forjada, assinatura inválida ou blob de outro device sob estas colunas
+    /// vira **erro** (falha fechada), nunca "revogado" nem "não revogado". Apagar a linha continua sem
+    /// detecção (P13/ADR 0023 S4).
     pub(crate) fn is_revoked(&self, certificate: &DeviceCertificate) -> Result<bool, Error> {
         let key = RevocationKey::new(
             certificate.identity(),
@@ -372,10 +415,11 @@ impl Provider {
             &certificate.network_key,
             &certificate.nostr_key,
         )?;
-        self.conn
+        let bytes: Option<Vec<u8>> = self
+            .conn
             .query_row(
-                "SELECT EXISTS (SELECT 1 FROM kin_revocations
-                     WHERE identity = ?1 AND signing_key = ?2 AND network_key = ?3 AND nostr_key = ?4)",
+                "SELECT tombstone FROM kin_revocations
+                     WHERE identity = ?1 AND signing_key = ?2 AND network_key = ?3 AND nostr_key = ?4",
                 params![
                     key.identity,
                     key.signing.as_slice(),
@@ -384,11 +428,22 @@ impl Provider {
                 ],
                 |r| r.get(0),
             )
-            .map_err(Error::storage)
+            .optional()
+            .map_err(Error::storage)?;
+        let Some(bytes) = bytes else {
+            return Ok(false);
+        };
+        let revocation = verified_revocation(&bytes)?;
+        if !revocation.revokes(certificate) {
+            return Err(kin_identity::Error::InvalidRevocation.into());
+        }
+        Ok(true)
     }
 
     /// Grava que esta identidade já foi aceita em regime v4 (trinco por identidade, P30 3e-ii-a, ADR 0031).
-    /// Idempotente e **monotônico**: nunca se desmarca.
+    /// Idempotente e **monotônico**: nunca se desmarca. A tabela não guarda evidência assinada (só a
+    /// identidade): inserir ou apagar linha no banco em claro não é detectado na leitura (limite do P31 bb,
+    /// modelo do P13/ADR 0023 S4).
     pub(crate) fn mark_authority_regime(&self, identity: &IdentityId) -> Result<(), Error> {
         self.conn
             .execute(
@@ -400,6 +455,8 @@ impl Provider {
     }
 
     /// Esta identidade já foi aceita em regime v4? Erro de leitura é erro (falha fechada), não "não".
+    /// A tabela não guarda evidência assinada: inserir/apagar a linha no banco em claro não é detectado
+    /// (limite aceito do P31 bb; o P13/ADR 0023 S4 cobre deleção/rollback).
     pub(crate) fn is_authority_regime(&self, identity: &IdentityId) -> Result<bool, Error> {
         self.conn
             .query_row(
@@ -482,7 +539,7 @@ impl Provider {
 }
 
 /// Os bytes da prova guardada para `identity`, sem decodificar. Erro do banco é `Error::Storage`; quem decodifica
-/// decide o que fazer com uma linha ilegível.
+/// decide o que fazer com uma linha ilegível ou inválida.
 fn freshness_blob(conn: &Connection, identity: &IdentityId) -> Result<Option<Vec<u8>>, Error> {
     conn.query_row(
         "SELECT proof FROM kin_freshness WHERE identity = ?1",
@@ -491,6 +548,25 @@ fn freshness_blob(conn: &Connection, identity: &IdentityId) -> Result<Option<Vec
     )
     .optional()
     .map_err(Error::storage)
+}
+
+/// Decodifica uma prova guardada e confere assinatura/cadeia (`verify`, sem relógio) e dono: a prova tem de
+/// ser da identidade `identity` (a chave da linha). Falha de qualquer um vira erro (P31 bb).
+fn verified_freshness(bytes: &[u8], identity: &IdentityId) -> Result<Freshness, Error> {
+    let proof = Freshness::from_bytes(bytes)?;
+    proof.verify()?;
+    if proof.identity() != identity {
+        return Err(kin_identity::Error::InvalidFreshness.into());
+    }
+    Ok(proof)
+}
+
+/// Decodifica um tombstone guardado e confere assinatura/cadeia (`verify`); quem chama confere a chave da
+/// linha (identidade e, em `is_revoked`, as três chaves do certificado). Falha vira erro (P31 bb).
+fn verified_revocation(bytes: &[u8]) -> Result<DeviceRevocation, Error> {
+    let revocation = DeviceRevocation::from_bytes(bytes)?;
+    revocation.verify()?;
+    Ok(revocation)
 }
 
 /// O que há guardado para uma identidade, visto contra o rank de uma prova nova.
@@ -502,7 +578,8 @@ enum Kept {
     Better,
     /// Sem linha, ou linha legível de rank menor que o da recebida: grava.
     NotEnough,
-    /// Há uma linha que **não decodifica**: grava, sem comparar rank (não há o que comparar).
+    /// Há uma linha que **não decodifica** ou que decodifica mas **não verifica/não é do dono**: grava, sem
+    /// comparar rank (não há o que confiar).
     Unreadable,
 }
 
@@ -515,12 +592,12 @@ fn kept_outcome(kept: Kept) -> Option<StoreOutcome> {
     }
 }
 
-/// Classifica o que está guardado para `identity` contra `rank` (ver [`Kept`]). Só a **decodificação** que
-/// falha vira [`Kept::Unreadable`]; erro ao ler o banco é erro.
+/// Classifica o que está guardado para `identity` contra `rank` (ver [`Kept`]). Falha de **decodificação**,
+/// de `verify()` ou de dono vira [`Kept::Unreadable`] (P41 c + P31 bb); erro ao ler o banco é erro.
 fn kept_against(conn: &Connection, identity: &IdentityId, rank: (u64, u64)) -> Result<Kept, Error> {
     Ok(match freshness_blob(conn, identity)? {
         None => Kept::NotEnough,
-        Some(bytes) => match Freshness::from_bytes(&bytes) {
+        Some(bytes) => match verified_freshness(&bytes, identity) {
             Err(_) => Kept::Unreadable,
             Ok(kept) => match rank.cmp(&(kept.issuer.created_at, kept.issued_at)) {
                 std::cmp::Ordering::Equal => Kept::Same,
@@ -1648,9 +1725,11 @@ mod tests {
         assert!(problems.is_empty(), "{problems:#?}");
     }
 
-    /// P41 (c), o outro lado: "ilegível substitui" vale só para erro de **decodificação**. Erro ao **ler** o
-    /// banco continua erro e não grava (senão volta o fail-open: gravar por cima de uma linha que não se
-    /// conseguiu olhar). Confere a causa do erro, mas **só o caso 2 prova a fronteira**:
+    /// P41 (c) + P31 (bb), o outro lado: **erro de leitura do banco** não é linha ilegível/inválida e continua
+    /// erro, sem gravar (senão volta o fail-open: gravar por cima de uma linha que não se conseguiu olhar). Linha
+    /// que não decodifica, ou que decodifica e não passa em `verify()`/no dono, é substituída (teste acima e
+    /// `a_tampered_stored_proof_is_replaced_by_a_valid_one`). Confere a causa do erro, mas **só o caso 2 prova a
+    /// fronteira**:
     /// 1. tabela ausente ("no such table"): só mostra que tabela ausente é erro. O `INSERT` também falharia,
     ///    então este caso NÃO distingue "erro de leitura vira erro" de "erro de leitura vira substitui";
     /// 2. linha com `TEXT` no lugar do blob (erro de tipo do rusqlite ao extrair a coluna, não de
@@ -1692,6 +1771,374 @@ mod tests {
             .unwrap();
         assert_eq!(still, "not a blob");
         assert_eq!(freshness_rows(&provider), 1);
+    }
+
+    // ---- P31 (bb): a leitura não confia no que está no arquivo (Sessão 94) ----
+
+    /// P31 (bb): uma prova guardada cuja assinatura foi trocada no arquivo não é devolvida como boa: a
+    /// leitura verifica a assinatura e falha fechada.
+    #[test]
+    fn a_proof_with_a_tampered_signature_is_an_error_on_read() {
+        let provider = Provider::open(None, None).unwrap();
+        let master = StandaloneIdentity::generate();
+        let valid = proof(&authority_of(&master), NOW, 3600);
+        assert_eq!(
+            provider.store_freshness(&valid, NOW).unwrap(),
+            StoreOutcome::Written
+        );
+        let mut tampered = valid.clone();
+        tampered.signature[0] ^= 1;
+        provider
+            .conn
+            .execute(
+                "UPDATE kin_freshness SET proof = ?1 WHERE identity = ?2",
+                params![tampered.to_bytes(), master.id().to_base58()],
+            )
+            .unwrap();
+
+        let read = provider.freshness(&master.id());
+
+        assert!(
+            matches!(
+                read,
+                Err(Error::Identity(kin_identity::Error::InvalidFreshness))
+            ),
+            "{read:?}"
+        );
+    }
+
+    /// P31 (bb): uma prova válida de uma identidade não vale sob a chave de linha de outra. A assinatura
+    /// continua boa; quem não confere o dono da prova leria a de Ana como se fosse de Bia.
+    #[test]
+    fn a_proof_under_another_identitys_row_is_an_error_on_read() {
+        let provider = Provider::open(None, None).unwrap();
+        let (ana, bia) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let ana_proof = proof(&authority_of(&ana), NOW, 3600);
+        assert_eq!(
+            provider.store_freshness(&ana_proof, NOW).unwrap(),
+            StoreOutcome::Written
+        );
+        provider
+            .conn
+            .execute(
+                "UPDATE kin_freshness SET identity = ?1 WHERE identity = ?2",
+                params![bia.id().to_base58(), ana.id().to_base58()],
+            )
+            .unwrap();
+
+        let read = provider.freshness(&bia.id());
+
+        assert!(
+            matches!(
+                read,
+                Err(Error::Identity(kin_identity::Error::InvalidFreshness))
+            ),
+            "{read:?}"
+        );
+    }
+
+    /// P31 (bb): um tombstone guardado com a assinatura trocada vira erro em `revocations()`, em vez de ser
+    /// repassado como se fosse autêntico.
+    #[test]
+    fn a_tombstone_with_a_tampered_signature_is_an_error_on_revocations() {
+        let master = StandaloneIdentity::generate();
+        let authority = authority_of(&master);
+        let cert = cert_for(&authority, &keys());
+        let valid = authority.revoke_device(&cert, NOW + 60).unwrap();
+        let provider = Provider::open(None, None).unwrap();
+        provider.store_revocation(&valid).unwrap();
+        let mut tampered = valid.clone();
+        tampered.signature[0] ^= 1;
+        provider
+            .conn
+            .execute(
+                "UPDATE kin_revocations SET tombstone = ?1 WHERE identity = ?2",
+                params![tampered.to_bytes(), valid.identity().to_base58()],
+            )
+            .unwrap();
+
+        let read = provider.revocations(None, 8);
+
+        assert!(
+            matches!(
+                read,
+                Err(Error::Identity(kin_identity::Error::InvalidRevocation))
+            ),
+            "{read:?}"
+        );
+    }
+
+    /// P31 (bb): um tombstone válido com uma das três colunas de chave trocada no arquivo não é devolvido
+    /// por `revocations()`: a linha tem de bater com as três chaves assinadas no blob, não só com a
+    /// identidade. Uma fixture limpa por coluna; todas as falhas acumulam no mesmo assert.
+    #[test]
+    fn a_tombstone_with_swapped_key_columns_is_an_error_on_revocations() {
+        let master = StandaloneIdentity::generate();
+        let authority = authority_of(&master);
+        let k = keys();
+        let cert = cert_for(&authority, &k);
+        let revocation = authority.revoke_device(&cert, NOW + 60).unwrap();
+        let fresh = keys();
+        let swapped = [
+            (
+                "signing_key",
+                ed25519_bytes(&fresh.signing).unwrap().to_vec(),
+            ),
+            (
+                "network_key",
+                ed25519_bytes(&fresh.network).unwrap().to_vec(),
+            ),
+            ("nostr_key", fresh.nostr.to_bytes().to_vec()),
+        ];
+        let mut problems: Vec<String> = Vec::new();
+        for (column, bytes) in swapped {
+            let provider = Provider::open(None, None).unwrap();
+            provider.store_revocation(&revocation).unwrap();
+            let original: Vec<u8> = provider
+                .conn
+                .query_row(&format!("SELECT {column} FROM kin_revocations"), [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_ne!(bytes, original, "{column}: premissa chave diferente");
+            provider
+                .conn
+                .execute(
+                    &format!("UPDATE kin_revocations SET {column} = ?1"),
+                    params![bytes.as_slice()],
+                )
+                .unwrap();
+
+            let got = provider.revocations(None, 8);
+
+            if !matches!(
+                got,
+                Err(Error::Identity(kin_identity::Error::InvalidRevocation))
+            ) {
+                problems.push(format!("{column}: {got:?}"));
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// P31 (bb): um tombstone forjado (assinatura trocada) plantado direto na tabela com as colunas do
+    /// certificado não revoga o device: `is_revoked` confere o blob, não só a existência da linha.
+    #[test]
+    fn a_forged_tombstone_row_is_an_error_on_is_revoked() {
+        let master = StandaloneIdentity::generate();
+        let authority = authority_of(&master);
+        let k = keys();
+        let cert = cert_for(&authority, &k);
+        let mut forged = authority.revoke_device(&cert, NOW + 60).unwrap();
+        forged.signature[0] ^= 1;
+        let (signing, network) = (
+            ed25519_bytes(&k.signing).unwrap(),
+            ed25519_bytes(&k.network).unwrap(),
+        );
+        let provider = Provider::open(None, None).unwrap();
+        provider
+            .conn
+            .execute(
+                "INSERT INTO kin_revocations
+                     (identity, signing_key, network_key, nostr_key, tombstone)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    master.id().to_base58(),
+                    signing.as_slice(),
+                    network.as_slice(),
+                    k.nostr.to_bytes(),
+                    forged.to_bytes()
+                ],
+            )
+            .unwrap();
+
+        let got = provider.is_revoked(&cert);
+
+        assert!(
+            matches!(
+                got,
+                Err(Error::Identity(kin_identity::Error::InvalidRevocation))
+            ),
+            "{got:?}"
+        );
+    }
+
+    /// P31 (bb): um tombstone VÁLIDO de outro device (ou de outra identidade) não revoga o certificado só
+    /// porque foi copiado para as colunas dele: `is_revoked` exige que o blob verificado revogue ESTE
+    /// certificado.
+    #[test]
+    fn a_valid_tombstone_under_another_devices_row_is_an_error_on_is_revoked() {
+        let master = StandaloneIdentity::generate();
+        let authority = authority_of(&master);
+        let (ka, kb) = (keys(), keys());
+        let cert_a = cert_for(&authority, &ka);
+        let cert_b = cert_for(&authority, &kb);
+        let revocation_a = authority.revoke_device(&cert_a, NOW + 60).unwrap();
+        assert!(revocation_a.verify().is_ok(), "premissa: tombstone válido");
+        let (signing, network) = (
+            ed25519_bytes(&kb.signing).unwrap(),
+            ed25519_bytes(&kb.network).unwrap(),
+        );
+        let provider = Provider::open(None, None).unwrap();
+        provider
+            .conn
+            .execute(
+                "INSERT INTO kin_revocations
+                     (identity, signing_key, network_key, nostr_key, tombstone)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    master.id().to_base58(),
+                    signing.as_slice(),
+                    network.as_slice(),
+                    kb.nostr.to_bytes(),
+                    revocation_a.to_bytes()
+                ],
+            )
+            .unwrap();
+
+        let got = provider.is_revoked(&cert_b);
+
+        assert!(
+            matches!(
+                got,
+                Err(Error::Identity(kin_identity::Error::InvalidRevocation))
+            ),
+            "{got:?}"
+        );
+    }
+
+    /// P31 (bb): um tombstone válido movido para a linha de outra identidade não é listado em nome dela.
+    #[test]
+    fn a_tombstone_under_another_identitys_row_is_an_error_on_revocations() {
+        let (ana, bia) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let authority_bia = authority_of(&bia);
+        let cert_bia = cert_for(&authority_bia, &keys());
+        let revocation_bia = authority_bia.revoke_device(&cert_bia, NOW + 60).unwrap();
+        let provider = Provider::open(None, None).unwrap();
+        provider.store_revocation(&revocation_bia).unwrap();
+        provider
+            .conn
+            .execute(
+                "UPDATE kin_revocations SET identity = ?1 WHERE identity = ?2",
+                params![ana.id().to_base58(), bia.id().to_base58()],
+            )
+            .unwrap();
+
+        let got = provider.revocations(Some(std::slice::from_ref(&ana.id())), 8);
+
+        assert!(
+            matches!(
+                got,
+                Err(Error::Identity(kin_identity::Error::InvalidRevocation))
+            ),
+            "{got:?}"
+        );
+    }
+
+    /// P31 (bb) + P41 (c): a linha guardada que decodifica mas não verifica (assinatura trocada) é tratada
+    /// como ilegível na gravação: a prova nova válida a substitui e o resultado é `WrittenOverUnreadable`,
+    /// em vez de `KeptBetter` (que a deixaria presa até `/forget-proof`).
+    #[test]
+    fn a_tampered_stored_proof_is_replaced_by_a_valid_one() {
+        let master = StandaloneIdentity::generate();
+        let authority = authority_created_at(&master, 1_000);
+        let high = proof(&authority, NOW + 10, 3600);
+        let mut tampered = high.clone();
+        tampered.signature[0] ^= 1;
+        let lower = proof(&authority, NOW, 3600);
+        let now = NOW + 10;
+        assert!(
+            Freshness::from_bytes(&tampered.to_bytes()).is_ok(),
+            "premissa: o bloco adulterado ainda decodifica"
+        );
+        assert!(tampered.verify().is_err(), "premissa: verify recusa");
+        let provider = Provider::open(None, None).unwrap();
+        provider
+            .conn
+            .execute(
+                "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)",
+                params![master.id().to_base58(), tampered.to_bytes()],
+            )
+            .unwrap();
+
+        let stored = provider.store_freshness(&lower, now);
+
+        assert!(
+            matches!(stored, Ok(StoreOutcome::WrittenOverUnreadable)),
+            "{stored:?}"
+        );
+        assert_eq!(provider.freshness(&master.id()).unwrap(), Some(lower));
+    }
+
+    /// P31 (bb) + A1: a prova guardada **válida** de outra identidade sob a chave de linha é `Unreadable`
+    /// na gravação (o dono confere no mesmo `verified_freshness`), e a prova válida da dona da linha a
+    /// substitui. **Verde de primeira** (o comportamento já entrou com o conserto); a prova é a mutação que
+    /// tira a comparação de dono.
+    #[test]
+    fn a_valid_proof_of_another_identity_under_a_row_is_replaced_on_store() {
+        let provider = Provider::open(None, None).unwrap();
+        let (ana, bia) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let ana_proof = proof(&authority_of(&ana), NOW + 90, 3600);
+        let bia_proof = proof(&authority_of(&bia), NOW, 3600);
+        assert!(ana_proof.verify().is_ok(), "premissa: prova de Ana válida");
+        provider
+            .conn
+            .execute(
+                "INSERT INTO kin_freshness (identity, proof) VALUES (?1, ?2)",
+                params![bia.id().to_base58(), ana_proof.to_bytes()],
+            )
+            .unwrap();
+
+        let stored = provider.store_freshness(&bia_proof, NOW);
+
+        assert!(
+            matches!(stored, Ok(StoreOutcome::WrittenOverUnreadable)),
+            "{stored:?}"
+        );
+        assert_eq!(provider.freshness(&bia.id()).unwrap(), Some(bia_proof));
+    }
+
+    /// **Caracterização** (passa antes e depois; limite aceito, P13/ADR 0023 S4): a reverificação na leitura
+    /// prova que a linha que ESTÁ lá é autêntica; não prova que ela deveria estar lá. Apagar as linhas do
+    /// banco em claro continua devolvendo "não revogado", "sem prova" e "fora do regime v4".
+    #[test]
+    fn deleting_store_rows_is_not_detected_by_the_read_verification() {
+        let master = StandaloneIdentity::generate();
+        let authority = authority_of(&master);
+        let cert = cert_for(&authority, &keys());
+        let provider = Provider::open(None, None).unwrap();
+        provider
+            .store_revocation(&authority.revoke_device(&cert, NOW + 60).unwrap())
+            .unwrap();
+        assert_eq!(
+            provider
+                .store_freshness(&proof(&authority, NOW, 3600), NOW)
+                .unwrap(),
+            StoreOutcome::Written
+        );
+        provider.mark_authority_regime(&master.id()).unwrap();
+
+        provider
+            .conn
+            .execute_batch(
+                "DELETE FROM kin_revocations;
+                 DELETE FROM kin_freshness;
+                 DELETE FROM kin_regime;",
+            )
+            .unwrap();
+
+        assert!(!provider.is_revoked(&cert).unwrap());
+        assert!(provider.freshness(&master.id()).unwrap().is_none());
+        assert!(!provider.is_authority_regime(&master.id()).unwrap());
     }
 
     // ---- regime v4 por identidade (P30 3e-ii-a, ADR 0031) ----

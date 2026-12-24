@@ -68,3 +68,7 @@ que muda a decisão, colisão por concatenação, ambiguidade base58/BLOB, `NotE
 | S4: linhas apagadas ou banco recriado | sugestão | requisito da 3c (reidratar); limite do P13 |
 | S6: esquema sem versão | sugestão | pendência (fatia 4) |
 | S7: lacunas de teste | sugestão | pendência (P31) |
+
+## Atualização (Sessão 94, P31 bb, PR #824)
+
+A leitura dos tombstones passou a reverificar o que está no banco em claro: `revocations()` relê cada linha com `from_bytes` + `verify()` (assinatura e cadeia) e exige que a identidade e as três chaves da linha batam com o blob verificado; `is_revoked()` lê o blob pela chave do certificado, verifica e só devolve `true` se `revokes(certificado)` (erro em linha inválida/fora de dono é falha fechada, nunca "revogado" nem "não revogado"; pode falhar a abertura em `Chat::open`). O limite S4 (apagar linha, restaurar backup, recriar o banco) segue aceito no modelo do P13: a reverificação prova que a linha que está lá é autêntica, não que ela deveria estar lá. `kin_regime` não tem evidência assinada e ficou fora do escopo (decisão do dono).

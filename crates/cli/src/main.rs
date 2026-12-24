@@ -179,11 +179,12 @@ fn freshness_not_kept_notice(peer: &str, identity: &str) -> String {
     )
 }
 
-/// P41 (s): a prova de `identity` recebida de `peer` foi gravada por cima de uma linha ilegível do banco
-/// (corrompida, ou de um formato que este binário não lê). Diz o limite: não deu para ler o que havia.
+/// P41 (s): a prova de `identity` recebida de `peer` foi gravada por cima de uma linha inválida ou
+/// ilegível do banco (corrompida, ou de um formato que este binário não lê, ou que decodifica mas não
+/// passa em `verify()`/no dono, P31 bb). Diz o limite: não deu para confiar no que havia.
 fn freshness_row_replaced_notice(peer: &str, identity: &str) -> String {
     format!(
-        "(prova de frescor de {identity} recebida de {peer} gravada por cima de uma linha ilegível do banco; \
+        "(prova de frescor de {identity} recebida de {peer} gravada por cima de uma linha inválida ou ilegível do banco; \
          não dá para saber se a anterior era mais nova)"
     )
 }
@@ -2040,14 +2041,18 @@ mod tests {
         assert!(!notice.contains("rode"), "{notice}");
     }
 
-    /// P41 (s): o aviso de linha ilegível substituída diz quem mandou, de quem é a prova e o limite: não dá
-    /// para saber se a que havia era mais nova.
+    /// P41 (s) + P31 (bb): o aviso de linha substituída diz quem mandou, de quem é a prova e o limite: não
+    /// dá para saber se a que havia era mais nova. A linha pode ser ilegível (não decodifica) ou inválida
+    /// (decodifica, mas a assinatura não confere).
     #[test]
     fn the_replaced_row_notice_says_it_cannot_tell_if_the_old_proof_was_newer() {
         let notice = freshness_row_replaced_notice("12D3KooWPeer", "IdBase58");
         assert!(notice.contains("12D3KooWPeer"), "{notice}");
         assert!(notice.contains("IdBase58"), "{notice}");
-        assert!(notice.contains("ilegível"), "{notice}");
+        assert!(
+            notice.contains("linha inválida ou ilegível do banco"),
+            "{notice}"
+        );
         assert!(
             notice.contains("não dá para saber se a anterior era mais nova"),
             "{notice}"
