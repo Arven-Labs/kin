@@ -40,10 +40,12 @@ impl Codec for JsonCodec {
 pub enum StoreOutcome {
     /// A prova passou a ser a guardada: não havia linha, ou a linha legível era de rank menor.
     Written,
-    /// A prova passou a ser a guardada **por cima de uma linha que não decodificava** (corrompida, vazia ou
-    /// de formato que este binário não lê). Só falha de **decodificação** (`Freshness::from_bytes`) conta:
-    /// erro ao ler o banco, inclusive coluna de tipo errado, continua erro e não grava. Essa substituição
-    /// **não compara rank**: o que havia não pôde ser lido, então não se sabe se era melhor (ver a ressalva em
+    /// A prova passou a ser a guardada **por cima de uma linha que não era legível/confiável** (corrompida,
+    /// vazia, de formato que este binário não lê, ou que decodificava mas não passava em
+    /// `Freshness::verify`/não era da identidade da linha — P31 bb). Contam falha de **decodificação**
+    /// (`Freshness::from_bytes`), de verificação (`verify`) e de dono; erro ao ler o banco, inclusive coluna
+    /// de tipo errado, continua erro e não grava. Essa substituição
+    /// **não compara rank**: o que havia não pôde ser lido/confiado, então não se sabe se era melhor (ver a ressalva em
     /// `Provider::store_freshness`).
     ///
     /// O resultado **não distingue** "ilegível e pior" de "ilegível e melhor": quem avisar o usuário a partir
@@ -229,7 +231,8 @@ impl Provider {
     /// conectar, replay de um contato) não toma o lock de escrita. *Com lock, só para gravar* (rank melhor,
     /// sem linha, ou linha ilegível): `BEGIN IMMEDIATE`, **relê** dentro da transação, decide de novo e grava
     /// na mesma transação; assim outro processo no mesmo arquivo não deixa a pior sobrescrever a melhor.
-    /// Uma linha guardada que **não decodifica** (P41 c) é substituída pela nova (nunca é "pior ou igual") e o
+    /// Uma linha guardada que **não decodifica** (P41 c), ou que **decodifica mas não passa em `verify()`/no
+    /// dono** (P31 bb), é substituída pela nova (nunca é "pior ou igual") e o
     /// resultado é `WrittenOverUnreadable`, decidido pela releitura **sob o lock**; um erro ao ler o banco, em
     /// qualquer dos caminhos, continua erro.
     ///
@@ -301,11 +304,12 @@ impl Provider {
         })
     }
 
-    /// A prova de frescor guardada para `identity`, se houver (mesmo vencida). Uma linha ilegível é **erro**,
-    /// nunca "sem prova".
+    /// A prova de frescor guardada para `identity`, se houver (mesmo vencida). O blob é relido e confere a
+    /// assinatura/cadeia (`verify`, sem relógio) e o dono (`proof.identity() == identity`), P31 bb. Linha
+    /// ilegível, assinatura inválida ou prova de outra identidade sob esta chave é **erro**, nunca "sem prova".
     pub(crate) fn freshness(&self, identity: &IdentityId) -> Result<Option<Freshness>, Error> {
         freshness_blob(&self.conn, identity)?
-            .map(|bytes| Freshness::from_bytes(&bytes).map_err(Error::from))
+            .map(|bytes| verified_freshness(&bytes, identity))
             .transpose()
     }
 
@@ -325,14 +329,16 @@ impl Provider {
     /// Os tombstones gravados, do mais recente ao mais antigo, até `limit` (P30, 3c-ii-b, ADR 0026). Com
     /// `identities` só os dessas identidades (o filtro é no SQL: pegar os mais recentes e filtrar depois
     /// poderia devolver zero e esconder o que o peer deveria receber); com `None`, de todas. Cada linha é
-    /// relida com `DeviceRevocation::from_bytes`: uma linha ilegível é **erro**, nunca pulada em silêncio.
+    /// relida com `DeviceRevocation::from_bytes` **e `verify()`**, e a identidade da cadeia tem de ser a da
+    /// coluna `identity` (P31 bb): linha ilegível, assinatura/cadeia inválida ou identidade trocada é **erro**,
+    /// nunca pulada em silêncio.
     pub(crate) fn revocations(
         &self,
         identities: Option<&[IdentityId]>,
         limit: usize,
     ) -> Result<Vec<DeviceRevocation>, Error> {
         use rusqlite::types::Value;
-        let mut sql = String::from("SELECT tombstone FROM kin_revocations");
+        let mut sql = String::from("SELECT identity, tombstone FROM kin_revocations");
         let mut values: Vec<Value> = Vec::new();
         if let Some(identities) = identities {
             if identities.is_empty() {
@@ -348,15 +354,22 @@ impl Provider {
         let mut stmt = self.conn.prepare(&sql).map_err(Error::storage)?;
         let blobs = stmt
             .query_map(rusqlite::params_from_iter(values), |r| {
-                r.get::<_, Vec<u8>>(0)
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
             })
             .map_err(Error::storage)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(Error::storage)?;
-        // Uma linha ilegível é erro (nunca pulada): quem lê não pode achar que tem menos tombstones.
+        // Uma linha ilegível, com assinatura inválida ou sob a identidade de outra pessoa é erro (nunca
+        // pulada): quem lê não pode achar que tem menos tombstones nem repassar um que não era dali.
         blobs
             .iter()
-            .map(|bytes| DeviceRevocation::from_bytes(bytes).map_err(Error::from))
+            .map(|(row_identity, bytes)| -> Result<DeviceRevocation, Error> {
+                let revocation = verified_revocation(bytes)?;
+                if revocation.identity().to_base58().as_str() != row_identity.as_str() {
+                    return Err(kin_identity::Error::InvalidRevocation.into());
+                }
+                Ok(revocation)
+            })
             .collect()
     }
 
@@ -365,6 +378,11 @@ impl Provider {
     /// **Pré-condição:** o certificado já passou por `DeviceCertificate::verify` (em `credential::verify`).
     /// Um certificado não verificado traz identidade e cadeia à escolha do atacante, e a consulta
     /// devolveria "não revogado" para um device revogado (auditoria da 3b, I2).
+    ///
+    /// P31 (bb): a linha achada pela chave é **relida e verificada**, e o tombstone tem de revogar este
+    /// certificado (`revokes`). Linha forjada, assinatura inválida ou blob de outro device sob estas colunas
+    /// vira **erro** (falha fechada), nunca "revogado" nem "não revogado". Apagar a linha continua sem
+    /// detecção (P13/ADR 0023 S4).
     pub(crate) fn is_revoked(&self, certificate: &DeviceCertificate) -> Result<bool, Error> {
         let key = RevocationKey::new(
             certificate.identity(),
@@ -372,10 +390,11 @@ impl Provider {
             &certificate.network_key,
             &certificate.nostr_key,
         )?;
-        self.conn
+        let bytes: Option<Vec<u8>> = self
+            .conn
             .query_row(
-                "SELECT EXISTS (SELECT 1 FROM kin_revocations
-                     WHERE identity = ?1 AND signing_key = ?2 AND network_key = ?3 AND nostr_key = ?4)",
+                "SELECT tombstone FROM kin_revocations
+                     WHERE identity = ?1 AND signing_key = ?2 AND network_key = ?3 AND nostr_key = ?4",
                 params![
                     key.identity,
                     key.signing.as_slice(),
@@ -384,7 +403,16 @@ impl Provider {
                 ],
                 |r| r.get(0),
             )
-            .map_err(Error::storage)
+            .optional()
+            .map_err(Error::storage)?;
+        let Some(bytes) = bytes else {
+            return Ok(false);
+        };
+        let revocation = verified_revocation(&bytes)?;
+        if !revocation.revokes(certificate) {
+            return Err(kin_identity::Error::InvalidRevocation.into());
+        }
+        Ok(true)
     }
 
     /// Grava que esta identidade já foi aceita em regime v4 (trinco por identidade, P30 3e-ii-a, ADR 0031).
@@ -493,6 +521,25 @@ fn freshness_blob(conn: &Connection, identity: &IdentityId) -> Result<Option<Vec
     .map_err(Error::storage)
 }
 
+/// Decodifica uma prova guardada e confere assinatura/cadeia (`verify`, sem relógio) e dono: a prova tem de
+/// ser da identidade `identity` (a chave da linha). Falha de qualquer um vira erro (P31 bb).
+fn verified_freshness(bytes: &[u8], identity: &IdentityId) -> Result<Freshness, Error> {
+    let proof = Freshness::from_bytes(bytes)?;
+    proof.verify()?;
+    if proof.identity() != identity {
+        return Err(kin_identity::Error::InvalidFreshness.into());
+    }
+    Ok(proof)
+}
+
+/// Decodifica um tombstone guardado e confere assinatura/cadeia (`verify`); quem chama confere a chave da
+/// linha (identidade e, em `is_revoked`, as três chaves do certificado). Falha vira erro (P31 bb).
+fn verified_revocation(bytes: &[u8]) -> Result<DeviceRevocation, Error> {
+    let revocation = DeviceRevocation::from_bytes(bytes)?;
+    revocation.verify()?;
+    Ok(revocation)
+}
+
 /// O que há guardado para uma identidade, visto contra o rank de uma prova nova.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kept {
@@ -515,12 +562,12 @@ fn kept_outcome(kept: Kept) -> Option<StoreOutcome> {
     }
 }
 
-/// Classifica o que está guardado para `identity` contra `rank` (ver [`Kept`]). Só a **decodificação** que
-/// falha vira [`Kept::Unreadable`]; erro ao ler o banco é erro.
+/// Classifica o que está guardado para `identity` contra `rank` (ver [`Kept`]). Falha de **decodificação**,
+/// de `verify()` ou de dono vira [`Kept::Unreadable`] (P41 c + P31 bb); erro ao ler o banco é erro.
 fn kept_against(conn: &Connection, identity: &IdentityId, rank: (u64, u64)) -> Result<Kept, Error> {
     Ok(match freshness_blob(conn, identity)? {
         None => Kept::NotEnough,
-        Some(bytes) => match Freshness::from_bytes(&bytes) {
+        Some(bytes) => match verified_freshness(&bytes, identity) {
             Err(_) => Kept::Unreadable,
             Ok(kept) => match rank.cmp(&(kept.issuer.created_at, kept.issued_at)) {
                 std::cmp::Ordering::Equal => Kept::Same,

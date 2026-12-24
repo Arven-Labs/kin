@@ -179,11 +179,12 @@ fn freshness_not_kept_notice(peer: &str, identity: &str) -> String {
     )
 }
 
-/// P41 (s): a prova de `identity` recebida de `peer` foi gravada por cima de uma linha ilegível do banco
-/// (corrompida, ou de um formato que este binário não lê). Diz o limite: não deu para ler o que havia.
+/// P41 (s): a prova de `identity` recebida de `peer` foi gravada por cima de uma linha inválida ou
+/// ilegível do banco (corrompida, ou de um formato que este binário não lê, ou que decodifica mas não
+/// passa em `verify()`/no dono, P31 bb). Diz o limite: não deu para confiar no que havia.
 fn freshness_row_replaced_notice(peer: &str, identity: &str) -> String {
     format!(
-        "(prova de frescor de {identity} recebida de {peer} gravada por cima de uma linha ilegível do banco; \
+        "(prova de frescor de {identity} recebida de {peer} gravada por cima de uma linha inválida ou ilegível do banco; \
          não dá para saber se a anterior era mais nova)"
     )
 }

@@ -211,7 +211,7 @@ impl CryptoDevice {
 
     /// Grava a prova de frescor de uma identidade recebida (P30, 4c; ADR 0048). `now` (segundos Unix) vem
     /// do chamador. Devolve [`StoreOutcome`]: `Written` (passou a ser a guardada), `WrittenOverUnreadable` (idem,
-    /// por cima de uma linha ilegível, sem comparar rank), `KeptEqual` (já havia, legível, uma de rank igual) ou
+    /// por cima de uma linha ilegível ou inválida, sem comparar rank), `KeptEqual` (já havia, legível, uma de rank igual) ou
     /// `KeptBetter` (já havia uma de rank estritamente melhor); ver `Provider::store_freshness`.
     pub fn store_freshness(&self, proof: &Freshness, now: u64) -> Result<StoreOutcome, Error> {
         self.0.provider.store_freshness(proof, now)
@@ -223,13 +223,16 @@ impl CryptoDevice {
         self.0.provider.forget_freshness(identity)
     }
 
-    /// A prova de frescor guardada para `identity`, se houver (mesmo vencida: quem decide é o chamador).
+    /// A prova de frescor guardada para `identity`, se houver (mesmo vencida: quem decide é o chamador). A
+    /// assinatura/cadeia e o dono são conferidos na leitura; linha ilegível, inválida ou de outra identidade
+    /// é erro (P31 bb).
     pub fn freshness(&self, identity: &IdentityId) -> Result<Option<Freshness>, Error> {
         self.0.provider.freshness(identity)
     }
 
     /// Os tombstones gravados, do mais recente ao mais antigo, até `limit`; com `identities`, só os dessas
-    /// identidades (ver `Provider::revocations`). Uma linha ilegível é erro.
+    /// identidades (ver `Provider::revocations`). Linha ilegível, assinatura inválida ou identidade trocada é
+    /// erro.
     pub fn revocations(
         &self,
         identities: Option<&[IdentityId]>,
@@ -239,7 +242,8 @@ impl CryptoDevice {
     }
 
     /// O device deste certificado tem tombstone gravado? (**Pré-condição:** o certificado já foi
-    /// verificado; ver `Provider::is_revoked`.) Erro de leitura é erro, não "não revogado".
+    /// verificado; ver `Provider::is_revoked`.) O tombstone é reverificado na leitura e tem de revogar este
+    /// certificado; erro de leitura ou linha inválida é erro, não "não revogado".
     pub fn is_revoked(&self, certificate: &DeviceCertificate) -> Result<bool, Error> {
         self.0.provider.is_revoked(certificate)
     }
