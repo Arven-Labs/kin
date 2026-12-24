@@ -4065,8 +4065,10 @@ impl Chat {
         self.depositing.retain(|_, (p, _)| *p != peer);
         self.household.remove(&peer);
         self.contact_devices.remove(&peer);
+        // P44: filtra pelo peer também; só pelo `MessageId` apagaria o envio em voo de outro device (o
+        // `send_to` põe o mesmo id na fila de cada device).
         self.pending
-            .retain(|_, p| p.message.is_none_or(|id| !failed.contains(&id)));
+            .retain(|_, p| p.peer != peer || p.message.is_none_or(|id| !failed.contains(&id)));
         if let Some(mailbox) = self.mailbox.as_mut() {
             mailbox.forget_peer(peer);
         }
