@@ -146,7 +146,11 @@ impl AuthorityCertificate {
             .ok_or(Error::InvalidAuthorityCertificate)?;
         let identity = PublicKey::try_decode_protobuf(take(&mut cur).map_err(bad)?).map_err(bad)?;
         let identity = IdentityId::new(identity).map_err(bad)?;
-        let authority_key = decode_public_key(take(&mut cur).map_err(bad)?).map_err(bad)?;
+        let raw = take(&mut cur).map_err(bad)?;
+        let authority_key = decode_public_key(raw).or_else(|e| match e {
+            Error::WeakPublicKey => PublicKey::try_decode_protobuf(raw).map_err(bad),
+            e => Err(bad(e)),
+        })?;
         let created_at = u64::from_be_bytes(
             cur.get(..8)
                 .ok_or(Error::InvalidAuthorityCertificate)?
