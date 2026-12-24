@@ -356,12 +356,15 @@ impl DeviceCertificate {
                 Issuer::Authority(Box::new(authority))
             }
             None => {
-                let identity = PublicKey::try_decode_protobuf(take(&mut cur)?)?;
-                Issuer::Master(IdentityId::new(identity)?)
+                let identity = PublicKey::try_decode_protobuf(take(&mut cur)?)
+                    .map_err(|_| Error::InvalidCertificate)?;
+                Issuer::Master(IdentityId::new(identity).map_err(|_| Error::InvalidCertificate)?)
             }
         };
-        let signing_key = decode_public_key(take(&mut cur)?)?;
-        let network_key = decode_public_key(take(&mut cur)?)?;
+        let signing_key =
+            decode_public_key(take(&mut cur)?).map_err(|_| Error::InvalidCertificate)?;
+        let network_key =
+            decode_public_key(take(&mut cur)?).map_err(|_| Error::InvalidCertificate)?;
         let nostr_key =
             NostrPublicKey::from_bytes(take(&mut cur)?).map_err(|_| Error::InvalidCertificate)?;
         let created_at = u64::from_be_bytes(

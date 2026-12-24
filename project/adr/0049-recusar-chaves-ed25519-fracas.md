@@ -21,7 +21,8 @@ achado (c) da auditoria do certificado de device (P31).
 Recusar chave pública Ed25519 de ordem pequena **na decodificação**, no `kin-identity`
 (`Error::WeakPublicKey`), usando `ed25519_dalek::VerifyingKey::is_weak()` (a mesma crate e versão que
 o `libp2p-identity` já traz no lock). A guarda é uma só (`ensure_strong`, chamada por
-`decode_public_key` e por `IdentityId::new`) e vale para todo ponto que lê chave Ed25519 de bytes:
+`decode_public_key`, por `IdentityId::new` e diretamente por `public_key_from_ed25519`) e vale para
+todo ponto que lê chave Ed25519 de bytes:
 
 - `IdentityId::new` (agora `Result<Self, Error>`) e `IdentityId::from_base58`;
 - `AuthorityCertificate::from_bytes` (identidade mestra e `authority_key`);
@@ -32,11 +33,16 @@ o `libp2p-identity` já traz no lock). A guarda é uma só (`ensure_strong`, cha
 - `public_key_from_ed25519` (32 bytes crus);
 - `chat`: `Payload::Sent`, `HistoryChunk` e leituras do outbox por `IdentityId::new` falível.
 
+A mesma guarda é aplicada nos pontos de **emissão em memória** que aceitam `&PublicKey` de fora:
+`StandaloneIdentity::certify_authority` e o `authorize_device` de `StandaloneIdentity` e de
+`AuthorityIdentity` (endurecimento de auditoria; não havia caminho externo alcançável).
+
 Os erros de parse continuam os contextuais de cada formato (`InvalidIdentityId`,
-`InvalidAuthorityCertificate`, `InvalidPairRequest`, `InvalidRevocation`, `InvalidFreshness`,
-`Malformed`); `DeviceCertificate::from_bytes` propaga o erro do decodificador como já fazia para
-chave malformada (`WeakPublicKey`). A própria chave mestra gerada localmente usa
-`IdentityId::from_trusted` (`pub(crate)`, só `StandaloneIdentity::id`).
+`InvalidAuthorityCertificate`, `InvalidCertificate`, `InvalidPairRequest`, `InvalidRevocation`,
+`InvalidFreshness`, `Malformed`): `DeviceCertificate::from_bytes` mapeia qualquer falha de decodificação
+de chave para `InvalidCertificate` (como já fazia com o certificado de autoridade embutido), então
+`WeakPublicKey` não vira texto novo na tela de quem cola um link de certificado. A própria chave mestra
+gerada localmente usa `IdentityId::from_trusted` (`pub(crate)`, só `StandaloneIdentity::id`).
 
 ## Alternativas descartadas
 
@@ -52,15 +58,27 @@ chave malformada (`WeakPublicKey`). A própria chave mestra gerada localmente us
 
 - Só chaves dos 8 pontos de torção são recusadas. Nenhum par gerado pelo kin produz ponto fraco (o
   público é `[scalar]B` no subgrupo de ordem prima); dados legítimos já gravados não mudam. Quem cai
-  no erro é só chave artesanal/adulterada: payload vira `Malformed`, linha do outbox com identidade
-  fraca é ignorada como byte que não decodifica, parse de certificado/tombstone/prova falha fechado.
+  no erro é só chave artesanal/adulterada: payload vira `Malformed`; parse de certificado, tombstone,
+  pareamento ou prova falha fechado com o erro do formato.
+- **Outbox, comportamento por caminho:** `destination` e `entry_kind` devolvem `Error::Malformed` para
+  linha de identidade fraca (fail-closed: virar `None`/`Plain` desligaria a conferência de destino);
+  `trusted_identities`, `distrusted_identities` e `history_page` **ignoram** a linha fraca, como já
+  fazem com byte que não decodifica. Em `distrusted_identities` isso é um fail-open do bloqueio (a
+  linha fraca some em vez de erro); aceito porque chave fraca é recusada em todos os canais e só
+  apareceria em banco já adulterado por acesso local. Se um dia o banco passar a ser entrada não
+  confiável, `distrusted_identities` deve devolver erro como `destination`.
 - `ed25519-dalek = "=3.0.0"` vira dependência direta de `kin-identity` (já estava no `Cargo.lock` via
   `libp2p-identity`; licença BSD-3-Clause; o lock ganha só a aresta).
 - `IdentityId::new` deixa de ser infalível (mudança de API interna ao workspace; todas as chamadas
   atualizadas).
-- **Não fecha**: `R` de ordem pequena na assinatura (o `verify` continua não estrito); a verificação
-  interna do handshake do `libp2p-noise`; arquivos locais de keypair (`identity.key`, `authority.key`,
-  `device.key`); o custo de `is_weak()` não foi medido (decompressão + `is_small_order` no caminho de
-  decodificação, não no de assinatura).
+- **Não fecha**: `R` de ordem pequena na assinatura (o `verify` continua não estrito); chaves de
+  **ordem mista** (ponto do subgrupo de ordem prima somado a um de torção) passam em `is_weak()` porque
+  `[8]P != identidade` (o `verify_strict` do dalek também só rejeita `is_small_order`; fica aberto se o
+  modelo de ameaça quiser só o subgrupo de ordem prima); a verificação interna do handshake do
+  `libp2p-noise`; arquivos locais de keypair (`identity.key`, `authority.key`, `device.key`); campos
+  `pub` dos certificados permitem montar struct incoerente em memória por fora dos construtores (o
+  `from_bytes` sempre guarda); o custo de `is_weak()` não foi medido (decompressão + `is_small_order`
+  no caminho de decodificação, não no de assinatura).
 - Provas: `crates/identity/tests/weak_keys.rs`, testes em `chat/src/{payload,outbox}.rs`, vetores em
-  `project/vetores/torsao-ed25519.py` e a rodada de mutações do PR.
+  `project/vetores/torsao-ed25519.py`, rodada vermelha/verde do CI e rodada de mutações registradas em
+  `project/SESSIONS.md` (Sessão 95).

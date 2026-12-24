@@ -7,9 +7,9 @@
 use std::collections::BTreeSet;
 
 use kin_identity::{
-    AuthorityCertificate, DeviceCertificate, DeviceKey, DeviceRevocation, Error, Freshness,
-    IdentityId, IdentityProvider, NostrPublicKey, PairRequest, PublicKey, StandaloneIdentity,
-    public_key_from_ed25519,
+    AuthorityCertificate, AuthorityIdentity, AuthorityKey, DeviceCertificate, DeviceKey,
+    DeviceRevocation, Error, Freshness, IdentityId, IdentityProvider, NostrPublicKey, PairRequest,
+    PublicKey, StandaloneIdentity, public_key_from_ed25519,
 };
 use libp2p_identity::ed25519;
 
@@ -281,7 +281,7 @@ fn a_device_certificate_with_a_weak_signing_key_is_rejected_on_read() {
             DeviceCertificate::from_bytes(&device_cert_v3_bytes(&identity, weak, &network, &nostr))
                 .map(|_| ())
         },
-        |e| matches!(e, Error::WeakPublicKey),
+        |e| matches!(e, Error::InvalidCertificate),
     );
     assert!(bad.is_empty(), "{bad:#?}");
     assert!(
@@ -305,7 +305,7 @@ fn a_device_certificate_with_a_weak_network_key_is_rejected_on_read() {
             DeviceCertificate::from_bytes(&device_cert_v3_bytes(&identity, &signing, weak, &nostr))
                 .map(|_| ())
         },
-        |e| matches!(e, Error::WeakPublicKey),
+        |e| matches!(e, Error::InvalidCertificate),
     );
     assert!(bad.is_empty(), "{bad:#?}");
     assert!(
@@ -329,7 +329,7 @@ fn a_device_certificate_with_a_weak_v3_identity_is_rejected_on_read() {
             DeviceCertificate::from_bytes(&device_cert_v3_bytes(weak, &signing, &network, &nostr))
                 .map(|_| ())
         },
-        |e| matches!(e, Error::WeakPublicKey),
+        |e| matches!(e, Error::InvalidCertificate),
     );
     assert!(bad.is_empty(), "{bad:#?}");
     assert!(
@@ -484,6 +484,85 @@ fn a_freshness_proof_with_a_weak_authority_key_is_rejected_on_read() {
             &valid_key()
         )))
         .is_ok(),
+        "controle válido"
+    );
+}
+
+#[test]
+fn certify_authority_rejects_every_weak_public_key() {
+    let master = StandaloneIdentity::generate();
+    let bad = failures_of(
+        |weak| master.certify_authority(weak, 1_000).map(|_| ()),
+        |e| matches!(e, Error::WeakPublicKey),
+    );
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(
+        master.certify_authority(&valid_key(), 1_000).is_ok(),
+        "controle válido"
+    );
+}
+
+#[test]
+fn standalone_authorize_device_rejects_every_weak_signing_or_network_key() {
+    let master = StandaloneIdentity::generate();
+    let nostr = DeviceKey::generate().nostr_public_key();
+    let network = valid_key();
+    let mut bad = failures_of(
+        |weak| {
+            master
+                .authorize_device(weak, &network, &nostr, 1_000)
+                .map(|_| ())
+        },
+        |e| matches!(e, Error::WeakPublicKey),
+    );
+    let signing = valid_key();
+    bad.extend(failures_of(
+        |weak| {
+            master
+                .authorize_device(&signing, weak, &nostr, 1_000)
+                .map(|_| ())
+        },
+        |e| matches!(e, Error::WeakPublicKey),
+    ));
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(
+        master
+            .authorize_device(&signing, &network, &nostr, 1_000)
+            .is_ok(),
+        "controle válido"
+    );
+}
+
+#[test]
+fn authority_identity_authorize_device_rejects_every_weak_signing_or_network_key() {
+    let master = StandaloneIdentity::generate();
+    let key = AuthorityKey::generate();
+    let cert = master.certify_authority(&key.public_key(), 1_000).unwrap();
+    let authority = AuthorityIdentity::new(key, cert).unwrap();
+    let nostr = DeviceKey::generate().nostr_public_key();
+    let network = valid_key();
+    let mut bad = failures_of(
+        |weak| {
+            authority
+                .authorize_device(weak, &network, &nostr, 1_000)
+                .map(|_| ())
+        },
+        |e| matches!(e, Error::WeakPublicKey),
+    );
+    let signing = valid_key();
+    bad.extend(failures_of(
+        |weak| {
+            authority
+                .authorize_device(&signing, weak, &nostr, 1_000)
+                .map(|_| ())
+        },
+        |e| matches!(e, Error::WeakPublicKey),
+    ));
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(
+        authority
+            .authorize_device(&signing, &network, &nostr, 1_000)
+            .is_ok(),
         "controle válido"
     );
 }
