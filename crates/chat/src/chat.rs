@@ -1550,11 +1550,7 @@ impl Chat {
         // `KeyPackage` ou o `Welcome` de quem convidou, e a recusa anterior de um `KeyPackage` também. O do
         // próprio convite fica, para o tombstone que chegar depois. O pedido e o `KeyPackage` que esperavam
         // pelo certificado esquecido saem com ele: a varredura já não os alcançaria.
-        if self
-            .hello_certificate
-            .get(&peer)
-            .is_some_and(|certificate| certificate != invite.certificate())
-        {
+        if self.presented_revoked(&peer)? {
             self.hello_certificate.remove(&peer);
             self.held_key_packages.remove(&peer);
             self.forget_approval(&peer);
