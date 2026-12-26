@@ -18,7 +18,7 @@ use crate::{AuthorityCertificate, DeviceRevocation, Error, IdentityId};
 pub(crate) const FRESHNESS_DOMAIN: &[u8] = b"kin/freshness/v1";
 
 /// Domínio do resumo dos tombstones (separado do de assinatura).
-const SUMMARY_DOMAIN: &[u8] = b"kin/freshness-revocations/v1";
+const SUMMARY_DOMAIN: &[u8] = b"kin/freshness-revocations/v2";
 
 /// Magic e versão do formato de fio (não entram na assinatura, que tem o seu domínio).
 const MAGIC: &[u8; 3] = b"KFR";
