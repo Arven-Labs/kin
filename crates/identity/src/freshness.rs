@@ -54,7 +54,6 @@ impl RevocationSummary {
         let mut triples: Vec<Vec<u8>> = revocations.iter().map(key_triple).collect();
         // Ordenada e sem repetição: a mesma lista em outra ordem, ou com o mesmo tombstone duas vezes, dá o
         // mesmo resumo (o store guarda uma linha por tripla).
-        triples.sort();
         triples.dedup();
         let mut input = SUMMARY_DOMAIN.to_vec();
         for triple in &triples {
