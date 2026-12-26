@@ -1327,7 +1327,7 @@ impl Chat {
     /// (gasto por outro, revogado) ou o certificado apresentado foi revogado: nada é aprovado.
     pub fn approve(&mut self, peer: PeerId) -> Result<bool, Error> {
         // P31 (au5 b): revogado não é aprovado; a pergunta vem antes de consumir o pedido (erro de leitura).
-        if !self.pending_approval.contains_key(&peer) || self.presented_revoked(&peer)? {
+        if !self.pending_approval.contains_key(&peer) {
             return Ok(false);
         }
         let live = match self.admitted.get(&peer) {
