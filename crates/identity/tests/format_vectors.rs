@@ -5,9 +5,11 @@
 //! Os valores esperados saem de `project/vetores/formatos-identidade.py`, uma segunda implementação
 //! dos formatos (o comando está no cabeçalho; o CI não a roda). Uma queda por mudança de formato
 //! significa, em cada caso: no SAS, as telas de duas versões mostram códigos diferentes; no payload,
-//! a assinatura de uma versão não confere na outra; no `cert_hash`, muda só o registro de qual
-//! certificado foi revogado (quem recebe não o recalcula). Mudança intencional pede domínio ou
-//! versão nova.
+//! a assinatura de uma versão não confere na outra; no `cert_hash`, depende da causa. Se mudou só o
+//! domínio ou o enquadramento do hash, muda só o registro de qual certificado foi revogado (quem
+//! recebe não o recalcula). Se mudaram os bytes do certificado (inclusive o de autoridade, no v4),
+//! versões diferentes deixam de ler o certificado uma da outra, e o já gravado também. Mudança
+//! intencional pede domínio ou versão nova.
 //!
 //! Limites: o `cert_hash` é fixado para os certificados v3 e v4; o v4 passa de 255 bytes, e é o
 //! único campo daqui que exercita mais que o byte baixo de um prefixo de tamanho (o `len32` do
@@ -109,7 +111,7 @@ fn certificate() -> DeviceCertificate {
 /// assinaturas são de enchimento, e diferentes entre si.
 fn certificate_v4() -> DeviceCertificate {
     let chain = AuthorityCertificate {
-        identity: pairing_identity(),
+        identity: master().id(),
         authority_key: ed25519_public(AUTHORITY_PUBLIC),
         created_at: AUTHORITY_CREATED_AT,
         signature: vec![0x6b; 64],
