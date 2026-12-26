@@ -2562,10 +2562,6 @@ impl Chat {
         }
         // P31 (au5 b): o certificado apresentado nesta conexão foi revogado: nem token, nem pedido, nem
         // aviso, nem `KeyPackage`. O `lost_state` fica: com uma conversa viva, ele é o que segura a fila.
-        if self.presented_revoked(&peer)? {
-            self.held_key_packages.remove(&peer);
-            return Ok(());
-        }
         if let Some(token) = token {
             self.note_invite_token(peer, token)?;
         }
