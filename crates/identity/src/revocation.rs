@@ -18,7 +18,7 @@ use crate::{AuthorityCertificate, DeviceCertificate, Error, IdentityId, Issuer, 
 pub(crate) const REVOCATION_DOMAIN: &[u8] = b"kin/device-revocation/v1";
 
 /// Domínio do hash do certificado revogado (separado do de assinatura).
-const CERT_HASH_DOMAIN: &[u8] = b"kin/device-revocation-cert-hash/v1";
+const CERT_HASH_DOMAIN: &[u8] = b"kin/device-revocation-cert-hash/v2";
 
 /// Magic e versão do formato de fio (não entram na assinatura, que tem o seu domínio).
 const MAGIC: &[u8; 3] = b"KRV";
