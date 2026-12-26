@@ -1,6 +1,8 @@
 //! Vetores fixos de formato (P31 (i) e (ag)): o código de comparação do pareamento, o `cert_hash`
-//! do tombstone e os bytes que o emissor assina. Antes deles, mudar o domínio do SAS ou o do
-//! `cert_hash`, a ordem dos campos ou usar um módulo menor passava pela suíte.
+//! do tombstone, os bytes que o emissor do tombstone assina e a serialização dos certificados (v3,
+//! v4 e `KAUT`), da prova de frescor (`KFR`) e do tombstone (`KRV`). Antes deles, mudar o domínio
+//! do SAS ou o do `cert_hash`, a ordem dos campos (na escrita e na leitura juntas) ou usar um
+//! módulo menor passava pela suíte.
 //!
 //! Os valores esperados saem de `project/vetores/formatos-identidade.py`, uma segunda implementação
 //! dos formatos (o comando está no cabeçalho; o CI não a roda). Uma queda por mudança de formato
@@ -13,12 +15,13 @@
 //!
 //! Limites: o `cert_hash` é fixado para os certificados v3 e v4; o v4 passa de 255 bytes, e é o
 //! único campo daqui que exercita mais que o byte baixo de um prefixo de tamanho (o `len32` do
-//! hash). Nenhum vetor cobre os bytes que a mestra ou a autoridade assinam num certificado.
+//! hash). Os vetores serializados usam assinaturas de enchimento (ler não as confere): nenhum vetor
+//! cobre os bytes que a mestra ou a autoridade assinam num certificado ou numa prova de frescor.
 
 use kin_identity::{
-    AuthorityCertificate, AuthorityIdentity, AuthorityKey, DeviceCertificate, IdentityId,
-    IdentityProvider, Issuer, NostrPublicKey, PairRequest, PublicKey, StandaloneIdentity,
-    public_key_from_ed25519,
+    AuthorityCertificate, AuthorityIdentity, AuthorityKey, DeviceCertificate, DeviceRevocation,
+    Freshness, IdentityId, IdentityProvider, Issuer, NostrPublicKey, PairRequest, PublicKey,
+    RevocationSummary, StandaloneIdentity, public_key_from_ed25519,
 };
 
 // Sementes e instantes: os mesmos do script.
@@ -27,6 +30,9 @@ const AUTHORITY_SEED: [u8; 32] = [0x44; 32];
 const CERT_CREATED_AT: u64 = 0x0102_0304_0506_0708;
 const AUTHORITY_CREATED_AT: u64 = 0x1112_1314_1516_1718;
 const REVOKED_AT: u64 = 0x2122_2324_2526_2728;
+const ISSUED_AT: u64 = 0x3132_3334_3536_3738;
+const NOT_AFTER: u64 = 0x4142_4344_4546_4748;
+const REVOCATION_COUNT: u32 = 0x5152_5354;
 
 // Saída do script.
 const MASTER_PUBLIC: &str = "\
@@ -63,6 +69,56 @@ const AUTHORITY_PAYLOAD: &str = "\
     240801122017cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce000000\
     209ac20335eb38768d2052be1dbbc3c8f6178407458e51e6b4ad22f1d91758895b00000008212223\
     2425262728";
+const CERTIFICATE_V3_BYTES: &str = "\
+    002408011220d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370024\
+    08011220a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f000240801\
+    122017cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce00209ac20335\
+    eb38768d2052be1dbbc3c8f6178407458e51e6b4ad22f1d91758895b010203040506070800405a5a\
+    5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\
+    5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+const CERTIFICATE_V4_BYTES: &str = "\
+    4b444304009b4b41555401002408011220d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016b\
+    af8520a332c9778737002408011220d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d099\
+    2d99b825ad2c48111213141516171800406b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b\
+    6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b\
+    6b002408011220a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f000\
+    240801122017cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce00209a\
+    c20335eb38768d2052be1dbbc3c8f6178407458e51e6b4ad22f1d91758895b010203040506070800\
+    405a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\
+    5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+const AUTHORITY_CERTIFICATE_BYTES: &str = "\
+    4b41555401002408011220d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9\
+    778737002408011220d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c\
+    48111213141516171800406b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b\
+    6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b";
+const FRESHNESS_BYTES: &str = "\
+    4b465201009b4b41555401002408011220d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016b\
+    af8520a332c9778737002408011220d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d099\
+    2d99b825ad2c48111213141516171800406b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b\
+    6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b\
+    6b31323334353637384142434445464748515253540020808182838485868788898a8b8c8d8e8f90\
+    9192939495969798999a9b9c9d9e9f00407c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c\
+    7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c\
+    7c";
+const MASTER_TOMBSTONE_BYTES: &str = "\
+    4b52560100002408011220d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9\
+    7787370020e7e9c4252d59c044ade56fbdc19cb0283c9dc961fb5d3645a712e5c982fb20ce002408\
+    011220a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f00024080112\
+    2017cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce00209ac20335eb\
+    38768d2052be1dbbc3c8f6178407458e51e6b4ad22f1d91758895b212223242526272800403d3d3d\
+    3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d\
+    3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d";
+const AUTHORITY_TOMBSTONE_BYTES: &str = "\
+    4b52560101009b4b41555401002408011220d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a01\
+    6baf8520a332c9778737002408011220d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0\
+    992d99b825ad2c48111213141516171800406b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b\
+    6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b\
+    6b6b0020e7e9c4252d59c044ade56fbdc19cb0283c9dc961fb5d3645a712e5c982fb20ce00240801\
+    1220a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0002408011220\
+    17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce00209ac20335eb38\
+    768d2052be1dbbc3c8f6178407458e51e6b4ad22f1d91758895b212223242526272800403d3d3d3d\
+    3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d\
+    3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d";
 
 fn unhex(text: &str) -> Vec<u8> {
     assert_eq!(text.len() % 2, 0, "hex de tamanho ímpar");
@@ -107,18 +163,52 @@ fn certificate() -> DeviceCertificate {
     }
 }
 
-/// Certificado v4, o que o pareamento emite, com o certificado de autoridade dentro. As duas
-/// assinaturas são de enchimento, e diferentes entre si.
-fn certificate_v4() -> DeviceCertificate {
-    let chain = AuthorityCertificate {
+/// Certificado de autoridade (`KAUT`), também com assinatura de enchimento.
+fn authority_certificate() -> AuthorityCertificate {
+    AuthorityCertificate {
         identity: master().id(),
         authority_key: ed25519_public(AUTHORITY_PUBLIC),
         created_at: AUTHORITY_CREATED_AT,
         signature: vec![0x6b; 64],
-    };
+    }
+}
+
+/// Certificado v4, o que o pareamento emite, com o certificado de autoridade dentro. As duas
+/// assinaturas são de enchimento, e diferentes entre si.
+fn certificate_v4() -> DeviceCertificate {
     DeviceCertificate {
-        issuer: Issuer::Authority(Box::new(chain)),
+        issuer: Issuer::Authority(Box::new(authority_certificate())),
         ..certificate()
+    }
+}
+
+fn freshness() -> Freshness {
+    let mut digest = [0u8; 32];
+    for (byte, value) in digest.iter_mut().zip(0x80..) {
+        *byte = value;
+    }
+    Freshness {
+        issuer: authority_certificate(),
+        issued_at: ISSUED_AT,
+        not_after: NOT_AFTER,
+        revocations: RevocationSummary {
+            count: REVOCATION_COUNT,
+            digest,
+        },
+        signature: vec![0x7c; 64],
+    }
+}
+
+/// Tombstone do certificado v3, montado à mão para a assinatura ser a de enchimento.
+fn tombstone(issuer: Issuer) -> DeviceRevocation {
+    DeviceRevocation {
+        issuer,
+        cert_hash: unhex(CERT_HASH).try_into().expect("32 bytes"),
+        signing_key: ed25519_public(SIGNING_PUBLIC),
+        network_key: ed25519_public(NETWORK_PUBLIC),
+        nostr_key: nostr_key(),
+        revoked_at: REVOKED_AT,
+        signature: vec![0x3d; 64],
     }
 }
 
@@ -195,4 +285,57 @@ fn an_authority_tombstone_signs_the_fixed_payload() {
         ed25519_public(AUTHORITY_PUBLIC).verify(&unhex(AUTHORITY_PAYLOAD), &tombstone.signature),
         "a autoridade não assinou os bytes do vetor"
     );
+}
+
+// Serialização: cada teste confere os dois sentidos contra o vetor, porque escrita e leitura mudando
+// juntas passam num teste de ida e volta.
+
+#[test]
+fn a_v3_device_certificate_keeps_its_fixed_bytes() {
+    let bytes = unhex(CERTIFICATE_V3_BYTES);
+    assert_eq!(certificate().to_bytes(), bytes);
+    let read = DeviceCertificate::from_bytes(&bytes).expect("o vetor é legível");
+    assert_eq!(read, certificate());
+}
+
+#[test]
+fn a_v4_device_certificate_keeps_its_fixed_bytes() {
+    let bytes = unhex(CERTIFICATE_V4_BYTES);
+    assert_eq!(certificate_v4().to_bytes(), bytes);
+    let read = DeviceCertificate::from_bytes(&bytes).expect("o vetor é legível");
+    assert_eq!(read, certificate_v4());
+}
+
+#[test]
+fn an_authority_certificate_keeps_its_fixed_bytes() {
+    let bytes = unhex(AUTHORITY_CERTIFICATE_BYTES);
+    assert_eq!(authority_certificate().to_bytes(), bytes);
+    let read = AuthorityCertificate::from_bytes(&bytes).expect("o vetor é legível");
+    assert_eq!(read, authority_certificate());
+}
+
+#[test]
+fn a_freshness_proof_keeps_its_fixed_bytes() {
+    let bytes = unhex(FRESHNESS_BYTES);
+    assert_eq!(freshness().to_bytes(), bytes);
+    let read = Freshness::from_bytes(&bytes).expect("o vetor é legível");
+    assert_eq!(read, freshness());
+}
+
+#[test]
+fn a_master_tombstone_keeps_its_fixed_bytes() {
+    let expected = tombstone(Issuer::Master(master().id()));
+    let bytes = unhex(MASTER_TOMBSTONE_BYTES);
+    assert_eq!(expected.to_bytes(), bytes);
+    let read = DeviceRevocation::from_bytes(&bytes).expect("o vetor é legível");
+    assert_eq!(read, expected);
+}
+
+#[test]
+fn an_authority_tombstone_keeps_its_fixed_bytes() {
+    let expected = tombstone(Issuer::Authority(Box::new(authority_certificate())));
+    let bytes = unhex(AUTHORITY_TOMBSTONE_BYTES);
+    assert_eq!(expected.to_bytes(), bytes);
+    let read = DeviceRevocation::from_bytes(&bytes).expect("o vetor é legível");
+    assert_eq!(read, expected);
 }
