@@ -56,6 +56,7 @@ impl RevocationSummary {
         // mesmo resumo (o store guarda uma linha por tripla).
         triples.sort();
         triples.dedup();
+        triples.reverse();
         let mut input = SUMMARY_DOMAIN.to_vec();
         for triple in &triples {
             push(&mut input, triple);
