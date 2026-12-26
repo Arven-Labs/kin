@@ -5010,7 +5010,6 @@ impl Chat {
                 Ok(true) => return,
                 Err(e) => {
                     self.drop_message(peer, e);
-                    return;
                 }
             }
         }
