@@ -1544,7 +1544,13 @@ impl Chat {
         if self.device.is_revoked(invite.certificate())? {
             return Err(Error::RevokedInvite);
         }
+        let remembered_revoked = self.presented_revoked(&peer)?;
         self.trust(invite.identity().clone())?;
+        // P31 (au5 b): o convite é de um certificado vivo, e o revogado lembrado nesta conexão recusaria o
+        // `Welcome` dele.
+        if remembered_revoked {
+            self.hello_certificate.remove(&peer);
+        }
         self.expected.insert(peer, invite.identity().clone());
         // O token do link v3 vai no `Hello` a este peer (e só a ele) até a conversa ficar pronta.
         match invite.token() {
