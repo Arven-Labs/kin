@@ -55,9 +55,10 @@ e o primário (2a/2b) e o pareamento autenticado (2c/2d) prontos, falta a revoga
 
 ## Limites conhecidos e o que não foi validado
 
-- **Sem revisão externa** do formato (ADR 0011). **Sem vetor fixo** (known-answer) do payload nem do `cert_hash`: o `signing_payload`
-  assina e verifica com a mesma função, então trocar a ordem dos campos, tirar o byte de tipo ou mudar o `CERT_HASH_DOMAIN` não é
-  pego por nenhum teste (mesma pendência do `sas_code`, P31(i)); gerar o vetor exige rodar o código e fixar o valor (P31).
+- **Sem revisão externa** do formato (ADR 0011). ~~**Sem vetor fixo** (known-answer) do payload nem do `cert_hash`~~ **fechado na
+  Sessão 96 (2026-12-26, P31(ag))**: `crates/identity/tests/format_vectors.rs` fixa o payload dos dois emissores e o `cert_hash`,
+  com valores de `project/vetores/formatos-identidade.py`. Limites: o `cert_hash` é fixado só para certificado v3 (o v4, que o
+  pareamento emite, não tem vetor), nenhum campo dos vetores passa de 255 bytes, e o formato de fio `KRV` não tem vetor.
 - **O teto de 2048 é redundante** para a correção depois da checagem canônica; nenhuma mutação o distingue (só protege o custo do parse).
 - A mutação do domínio de assinatura vazio **sobreviveu** aos testes de comportamento (o enquadramento já difere do do certificado);
   o teste `the_signing_payload_is_bound_to_the_revocation_domain` a fixa.
@@ -75,7 +76,7 @@ replay idempotente.
 |---|---|---|
 | I1: o parse aceita encodings que `to_bytes` nunca produz (maleabilidade de fio) | importante | **feito**: forma canônica; 1 teste falhou antes (run 43654724998) |
 | I2: o teste do `MAX_LEN` não testa o teto | importante | **parcial**: teste de entrada bem formada e grande; o teto é redundante após o I1, sem mutação que o distinga (documentado) |
-| S1: `signing_payload` simétrico, sem vetor fixo | sugestão | **pendência** (P31) |
+| S1: `signing_payload` simétrico, sem vetor fixo | sugestão | **fechado na Sessão 96** (P31(ag)) |
 | S2: amarração do emissor (identidade, `created_at`) no payload não isolada | sugestão | **feito**: teste de reembrulho em outra cadeia válida da mesma chave; mutação F |
 | S3: indexar por chave ou `cert_hash` na 3b vira DoS | sugestão | **requisito da 3b** (seção Consequências) |
 | S4: `revoke_device` não verifica o certificado | sugestão | **documentado** como intencional |
