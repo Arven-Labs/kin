@@ -1,6 +1,7 @@
-# Segunda implementação de três formatos do `kin-identity`, para fixar vetores (P31 (i) e (ag)):
-# o código de comparação do pareamento (`PairRequest::sas_code`), o `cert_hash` do tombstone e os
-# bytes que o emissor do tombstone assina (emissor mestra e emissor autoridade).
+# Segunda implementação de formatos do `kin-identity`, para fixar vetores (P31 (i) e (ag)):
+# o código de comparação do pareamento (`PairRequest::sas_code`), o `cert_hash` do tombstone, os
+# bytes que o emissor do tombstone assina (emissor mestra e emissor autoridade) e a serialização dos
+# certificados (v3, v4 e `KAUT`), da prova de frescor (`KFR`) e do tombstone (`KRV`).
 #
 # Comando: python3 -I project/vetores/formatos-identidade.py
 # Saída: as constantes de `crates/identity/tests/format_vectors.rs`, já na sintaxe Rust. Só usa a
@@ -206,6 +207,45 @@ authority_payload = revocation_payload(
 )
 
 
+# --- Formatos serializados (P31 (ag3)): o que `to_bytes` grava e `from_bytes` lê ---
+#
+# Certificados v3 (`certificate`), v4 (`certificate_v4`) e de autoridade (`authority_certificate`,
+# `KAUT`) são os de cima. A prova de frescor (`KFR`) e o tombstone no fio (`KRV`) vêm aqui, também
+# com assinatura de enchimento (ler não a confere), de valor diferente em cada formato.
+
+ISSUED_AT = 0x3132333435363738
+NOT_AFTER = 0x4142434445464748
+REVOCATION_COUNT = 0x51525354
+SUMMARY_DIGEST = bytes(range(0x80, 0xA0))
+FRESHNESS_SIGNATURE = bytes([0x7C]) * 64
+REVOCATION_SIGNATURE = bytes([0x3D]) * 64
+
+freshness = (
+    b"KFR"
+    + bytes([1])
+    + len16(authority_certificate)
+    + ISSUED_AT.to_bytes(8, "big")
+    + NOT_AFTER.to_bytes(8, "big")
+    + REVOCATION_COUNT.to_bytes(4, "big")
+    + len16(SUMMARY_DIGEST)
+    + len16(FRESHNESS_SIGNATURE)
+)
+
+
+def revocation_wire(kind, issuer):
+    return (
+        b"KRV"
+        + bytes([1, kind])
+        + len16(issuer)
+        + len16(cert_hash)
+        + len16(signing)
+        + len16(network)
+        + len16(nostr)
+        + REVOKED_AT.to_bytes(8, "big")
+        + len16(REVOCATION_SIGNATURE)
+    )
+
+
 def rust_hex(name, data):
     text = data.hex()
     lines = [text[i : i + 80] for i in range(0, len(text), 80)]
@@ -232,3 +272,9 @@ rust_hex("CERT_HASH", cert_hash)
 rust_hex("CERT_HASH_V4", cert_hash_v4)
 rust_hex("MASTER_PAYLOAD", master_payload)
 rust_hex("AUTHORITY_PAYLOAD", authority_payload)
+rust_hex("CERTIFICATE_V3_BYTES", certificate)
+rust_hex("CERTIFICATE_V4_BYTES", certificate_v4)
+rust_hex("AUTHORITY_CERTIFICATE_BYTES", authority_certificate)
+rust_hex("FRESHNESS_BYTES", freshness)
+rust_hex("MASTER_TOMBSTONE_BYTES", revocation_wire(0, master))
+rust_hex("AUTHORITY_TOMBSTONE_BYTES", revocation_wire(1, authority_certificate))

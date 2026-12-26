@@ -59,7 +59,7 @@ e o primário (2a/2b) e o pareamento autenticado (2c/2d) prontos, falta a revoga
   Sessão 96 (2026-12-26, P31(ag))**: `crates/identity/tests/format_vectors.rs` fixa o payload dos dois emissores e o `cert_hash`,
   com valores de `project/vetores/formatos-identidade.py`. ~~O `cert_hash` é fixado só para certificado v3~~ (v4 fechado na
   Sessão 97, P31(ag1)). Limites: nos `len16` dos certificados e nos `len32` do payload só o byte baixo é exercido (o `len32` do
-  hash v4 passa de 255), e o formato de fio `KRV` não tem vetor.
+  hash v4 passa de 255). ~~O formato de fio `KRV` não tem vetor~~ (fechado na Sessão 99, P31(ag3)).
 - **O teto de 2048 é redundante** para a correção depois da checagem canônica; nenhuma mutação o distingue (só protege o custo do parse).
 - A mutação do domínio de assinatura vazio **sobreviveu** aos testes de comportamento (o enquadramento já difere do do certificado);
   o teste `the_signing_payload_is_bound_to_the_revocation_domain` a fixa.
