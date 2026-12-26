@@ -2555,6 +2555,7 @@ impl Chat {
             if !self.note_hello_identity(peer, &certificate)? {
                 if self.presented_revoked(&peer)? {
                     self.held_key_packages.remove(&peer);
+                    self.lost_state.remove(&peer);
                 }
                 return Ok(());
             }
