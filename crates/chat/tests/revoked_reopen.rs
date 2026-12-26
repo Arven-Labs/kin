@@ -282,7 +282,7 @@ fn group_rows(person: &Person) -> i64 {
 
 /// `higher` aceita o convite de `lower` (que tem o menor Peer ID e cria o grupo). Devolve as linhas de grupo
 /// de `lower` depois da conversa e se algum lado conectou. Com `revoked`, `lower` já guarda o tombstone do
-/// device de `higher`, então o `invite` recusa o `KeyPackage` DEPOIS de o grupo ser criado.
+/// device de `higher`, então o `KeyPackage` dele é recusado.
 async fn key_package_flow(revoked: bool) -> (i64, bool) {
     let dir = tempfile::tempdir().unwrap();
     let (lower, higher) = lower_and_higher(dir.path());
