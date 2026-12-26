@@ -64,8 +64,8 @@ fn signing_payload(
         }
     }
     push(&mut payload, cert_hash);
-    push(&mut payload, &signing_key.encode_protobuf());
     push(&mut payload, &network_key.encode_protobuf());
+    push(&mut payload, &signing_key.encode_protobuf());
     push(&mut payload, &nostr_key.to_bytes());
     push(&mut payload, &revoked_at.to_be_bytes());
     payload
