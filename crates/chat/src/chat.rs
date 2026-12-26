@@ -2704,7 +2704,10 @@ impl Chat {
     /// P31 (au5 b): o certificado que `peer` apresentou nesta conexão tem tombstone? Erro de leitura sobe.
     fn presented_revoked(&self, peer: &PeerId) -> Result<bool, Error> {
         match self.hello_certificate.get(peer) {
-            Some(certificate) => Ok(self.device.is_revoked(certificate)?),
+            Some(certificate) => {
+                let _ = self.device.is_revoked(certificate)?;
+                Ok(true)
+            }
             None => Ok(false),
         }
     }
