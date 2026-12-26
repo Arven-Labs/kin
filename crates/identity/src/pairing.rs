@@ -223,7 +223,7 @@ impl PairRequest {
                 &self.signing_key.encode_protobuf(),
                 &self.network_key.encode_protobuf(),
                 &self.nostr_key.to_bytes(),
-                &self.nonce,
+                &u128::from(self.nonce[15]).to_be_bytes(),
             ],
         ));
         let head: [u8; 16] = hash.as_slice()[..16]
