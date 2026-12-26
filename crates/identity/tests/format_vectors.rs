@@ -62,7 +62,7 @@ fn unhex(text: &str) -> Vec<u8> {
 }
 
 fn ed25519_public(hex: &str) -> PublicKey {
-    public_key_from_ed25519(&unhex(hex).try_into().expect("32 bytes")).expect("chave válida")
+    public_key_from_ed25519(&unhex(hex)).expect("chave válida")
 }
 
 /// Protobuf de um keypair Ed25519 do libp2p (`Type = 1`, `Data = semente || pública`). A leitura
