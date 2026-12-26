@@ -60,7 +60,10 @@ fn signing_payload(
                 &authority.identity.public_key().encode_protobuf(),
             );
             push(&mut payload, &authority.authority_key.encode_protobuf());
-            push(&mut payload, &authority.created_at.to_be_bytes());
+            push(
+                &mut payload,
+                &u64::from(authority.created_at as u32).to_be_bytes(),
+            );
         }
     }
     push(&mut payload, cert_hash);
