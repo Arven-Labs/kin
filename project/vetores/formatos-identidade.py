@@ -254,8 +254,12 @@ def revocation_wire(kind, issuer):
 # código daria o mesmo conjunto.
 
 
-def revoked_triple(signing_key, network_key):
-    return len32(signing_key) + len32(network_key) + len32(nostr)
+OTHER_NOSTR_SECRET = bytes([0x66]) * 32
+other_nostr = nostr_public(OTHER_NOSTR_SECRET)
+
+
+def revoked_triple(signing_key, network_key, nostr_key):
+    return len32(signing_key) + len32(network_key) + len32(nostr_key)
 
 
 def summary_digest(triples):
@@ -263,10 +267,16 @@ def summary_digest(triples):
     return hashlib.sha256(b"kin/freshness-revocations/v1" + framed).digest()
 
 
-first_triple = revoked_triple(signing, network)
-second_triple = revoked_triple(authority, master)
-# O teste passa a segunda antes: a ordem de entrada tem de ser diferente da ordenada.
-assert sorted([second_triple, first_triple]) == [first_triple, second_triple]
+first_triple = revoked_triple(signing, network, nostr)
+second_triple = revoked_triple(authority, master, nostr)
+# A terceira só difere da primeira na chave Nostr: ordenar ou deduplicar por parte da tripla aparece.
+third_triple = revoked_triple(signing, network, other_nostr)
+# O teste passa o inverso da ordem do resumo.
+assert sorted([second_triple, first_triple, third_triple]) == [
+    third_triple,
+    first_triple,
+    second_triple,
+]
 
 
 def rust_hex(name, data):
@@ -301,5 +311,8 @@ rust_hex("AUTHORITY_CERTIFICATE_BYTES", authority_certificate)
 rust_hex("FRESHNESS_BYTES", freshness)
 rust_hex("MASTER_TOMBSTONE_BYTES", revocation_wire(0, master))
 rust_hex("AUTHORITY_TOMBSTONE_BYTES", revocation_wire(1, authority_certificate))
-rust_hex("SUMMARY_DIGEST_OF_TWO", summary_digest([second_triple, first_triple]))
+rust_hex("OTHER_NOSTR_PUBLIC", other_nostr)
+rust_hex(
+    "SUMMARY_DIGEST_OF_THREE", summary_digest([second_triple, first_triple, third_triple])
+)
 rust_hex("SUMMARY_DIGEST_OF_NONE", summary_digest([]))

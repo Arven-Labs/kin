@@ -1,6 +1,7 @@
 //! Vetores fixos de formato (P31 (i) e (ag)): o código de comparação do pareamento, o `cert_hash`
 //! do tombstone, os bytes que o emissor do tombstone assina e a serialização dos certificados (v3,
-//! v4 e `KAUT`), da prova de frescor (`KFR`) e do tombstone (`KRV`). Antes deles, mudar o domínio
+//! v4 e `KAUT`), da prova de frescor (`KFR`) e do tombstone (`KRV`), e o resumo dos tombstones que
+//! a prova carrega. Antes deles, mudar o domínio
 //! do SAS ou o do `cert_hash`, a ordem dos campos do certificado de device (na escrita e na leitura
 //! juntas) ou usar um módulo menor passava pela suíte. No `KAUT`, no `KFR` e no `KRV` a ordem já
 //! era presa pelos testes de forma canônica; os vetores acrescentam os valores que eles não
@@ -21,8 +22,10 @@
 //! hash). Os vetores serializados usam assinaturas de enchimento (ler não as confere): nenhum vetor
 //! cobre os bytes que a mestra ou a autoridade assinam num certificado ou numa prova de frescor.
 //! O `digest` do vetor serializado da prova também é de enchimento; o cálculo do resumo
-//! (`RevocationSummary::of`) tem vetores próprios, e uma queda ali quer dizer que duas versões dão
-//! resumos diferentes para os mesmos tombstones. O pedido de pareamento (`KPR`) serializado não
+//! (`RevocationSummary::of`) tem vetores próprios. Uma queda ali quer dizer que duas versões dão
+//! resumos diferentes para os mesmos tombstones: a prova segue com assinatura válida, mas quem a
+//! recebe pode concluir que falta um tombstone seu quando não falta. Mudança intencional no resumo
+//! pede versão nova do `KFR`, não só domínio novo. O pedido de pareamento (`KPR`) serializado não
 //! tem vetor.
 
 use kin_identity::{
@@ -126,8 +129,10 @@ const AUTHORITY_TOMBSTONE_BYTES: &str = "\
     768d2052be1dbbc3c8f6178407458e51e6b4ad22f1d91758895b212223242526272800403d3d3d3d\
     3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d\
     3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d";
-const SUMMARY_DIGEST_OF_TWO: &str = "\
-    00f5b2da4671a41bcef2d5c835c1810765b370ddd6b2ab5fb3f5f24837a48b4a";
+const OTHER_NOSTR_PUBLIC: &str = "\
+    5ab4689e400a4a160cf01cd44730845a54768df8547dcdf073d964f109f18c30";
+const SUMMARY_DIGEST_OF_THREE: &str = "\
+    c132369d541fd3f2008b03de2fc89164d031e4134685bf259b88d1026bf32274";
 const SUMMARY_DIGEST_OF_NONE: &str = "\
     727d2adb5ff7249b3614cdc0b17339ebabd9b02ecb86f544e7c5e6392a4b7c80";
 
@@ -351,20 +356,30 @@ fn an_authority_tombstone_keeps_its_fixed_bytes() {
     assert_eq!(read, expected);
 }
 
-/// Duas triplas de chaves diferentes, passadas fora da ordem do resumo e com uma repetida.
+/// Três triplas passadas no inverso da ordem do resumo. A terceira só difere da primeira na chave
+/// Nostr, e a segunda volta com outro `revoked_at` e outro `cert_hash`, que não entram no resumo.
 #[test]
-fn the_revocation_summary_of_two_key_triples_is_fixed() {
+fn the_revocation_summary_of_three_key_triples_is_fixed() {
     let first = tombstone(Issuer::Master(master().id()));
     let second = DeviceRevocation {
         signing_key: ed25519_public(AUTHORITY_PUBLIC),
         network_key: ed25519_public(MASTER_PUBLIC),
         ..first.clone()
     };
+    let third = DeviceRevocation {
+        nostr_key: NostrPublicKey::from_bytes(&unhex(OTHER_NOSTR_PUBLIC)).expect("x-only válida"),
+        ..first.clone()
+    };
+    let second_reissued = DeviceRevocation {
+        cert_hash: [0; 32],
+        revoked_at: ISSUED_AT,
+        ..second.clone()
+    };
 
-    let summary = RevocationSummary::of(&[second.clone(), first, second]);
+    let summary = RevocationSummary::of(&[second, first, third, second_reissued]);
 
-    assert_eq!(summary.count, 2);
-    assert_eq!(summary.digest.to_vec(), unhex(SUMMARY_DIGEST_OF_TWO));
+    assert_eq!(summary.count, 3);
+    assert_eq!(summary.digest.to_vec(), unhex(SUMMARY_DIGEST_OF_THREE));
 }
 
 #[test]
