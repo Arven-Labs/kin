@@ -7740,7 +7740,7 @@ mod tests {
     }
 
     /// P31 (au5 b): o `Hello` recusado por revogação (com o certificado ou sem ele) solta o `KeyPackage`
-    /// guardado e o `lost_state` do peer.
+    /// guardado do peer.
     #[tokio::test]
     async fn a_refused_revoked_hello_releases_what_was_waiting() {
         for with_certificate in [true, false] {
@@ -7750,7 +7750,6 @@ mod tests {
             }
             store_tombstone(&mut s.ana, &s.owner, &s.crypto);
             s.ana.held_key_packages.insert(s.peer, vec![1]);
-            s.ana.lost_state.insert(s.peer);
 
             if with_certificate {
                 say_hello(&mut s.ana, s.peer, &s.crypto);
@@ -7762,11 +7761,39 @@ mod tests {
                 !s.ana.held_key_packages.contains_key(&s.peer),
                 "with_certificate={with_certificate}"
             );
-            assert!(
-                !s.ana.lost_state.contains(&s.peer),
-                "with_certificate={with_certificate}"
-            );
         }
+    }
+
+    /// P31 (au5 b), com conversa viva: o `Hello` revogado que diz "não tenho conversa" não desfaz a marca.
+    /// Sem ela a fila sairia pela conversa viva, para quem não a tem, e contaria como entregue.
+    #[tokio::test]
+    async fn a_revoked_hello_keeps_the_lost_state_of_a_live_conversation() {
+        let mut s = live_peer(false);
+        let mut theirs = Conversation::create(&s.crypto).unwrap();
+        let invite = theirs
+            .invite(&s.ana.device.key_package().unwrap(), &Expected::default())
+            .unwrap();
+        let ours =
+            Conversation::join(&s.ana.device, &invite.welcome, &Expected::default()).unwrap();
+        s.ana.conversations.insert(s.peer, ours);
+        s.ana.hello_pending.insert(s.peer);
+        let old = device_for(&s.owner, &s.device);
+        store_tombstone(&mut s.ana, &s.owner, &old);
+        let presence = Presence {
+            has_conversation: false,
+            state_id: None,
+        };
+
+        s.ana
+            .on_hello(
+                s.peer,
+                None,
+                Some(old.certificate().to_bytes()),
+                Some(presence),
+            )
+            .unwrap();
+
+        assert!(s.ana.lost_state.contains(&s.peer));
     }
 
     /// P31 (au5 b): erro de leitura no `on_key_package` sobe, e o `KeyPackage` fica guardado.
