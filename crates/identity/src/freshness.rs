@@ -72,8 +72,8 @@ impl RevocationSummary {
 /// A tripla de chaves (MLS, rede, Nostr) que o tombstone revoga, com prefixo de tamanho em cada uma.
 fn key_triple(revocation: &DeviceRevocation) -> Vec<u8> {
     let mut triple = Vec::new();
-    push(&mut triple, &revocation.signing_key.encode_protobuf());
     push(&mut triple, &revocation.network_key.encode_protobuf());
+    push(&mut triple, &revocation.signing_key.encode_protobuf());
     push(&mut triple, &revocation.nostr_key.to_bytes());
     triple
 }
