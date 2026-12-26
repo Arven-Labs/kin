@@ -3342,3 +3342,27 @@ Pedido: seguir no kin (a tarefa proposta na abertura); receita da Sessão 96, se
 - **Fechamento das mutações:** primeira vez com o `fechar-mutacoes.sh` cancelando os runs (workspace#611): pediu o cancelamento de 7 `Lab` na fila.
 - **Limites:** o vetor não cobre os bytes que a mestra ou a autoridade assinam num certificado, nem a autoridade revogando um v4 (o hash não depende do emissor).
 - **Aprendizado:** um hash sobre os bytes serializados fixa de tabela o formato inteiro do que está dentro (`KDC` e `KAUT`), mas só a escrita, não a leitura.
+
+### 2026-12-26 — Sessão 98: P31 (au5 b), o portão reconfere o certificado do `Hello` (1 PR, 25 mutações; individual)
+
+Pedido: seguir no kin e fechar o P31 (au5 b), com plan mode. **Quem usa:** ninguém (motor sem app); endurecimento, não conta para o produto da vez (`anchor`).
+
+- **PR #879** (`p31-au5b-revogado-apos-hello`, base `b298e37`, código revisado e mutado em `1a294bc`): `crates/chat/src/chat.rs` e docstring de `crates/chat/tests/revoked_reopen.rs`. O `Chat` guarda o certificado do `Hello` e o reconfere a cada uso (ADR 0039). Sem texto de tela nem mudança de fio.
+- **Plano lido pelo `security-auditor`** antes do 1º teste: achou 3 caminhos que o desenho deixava abertos e um teste que passaria sem a correção.
+- **Decisão do dono, fora do plano:** a releitura achou que um certificado novo aceito com a conexão antiga de pé era ignorado, e o outro lado podia ver como entregue o que se perdia. O dono escolheu corrigir no `accept` (e não deixar como limite).
+- **Testes: 31 novos, 22 vermelhos por asserção e 9 verdes de primeira** (controles e caracterização). Vermelhas: runs 51964556439, 51967850227, 51970795642, 51980108871, 51982516614, 51984574037, cada uma só com os previstos. Verde final: 51985609894.
+  - Sem rodada vermelha medida na versão final, 4 testes: `a_revocation_after_a_hello_beats_the_dialed_permission` (ganhou `untrust`), `a_key_package_after_the_revocation_is_discarded` (ganhou um pacote já guardado), `a_refused_revoked_hello_releases_what_was_waiting` (perdeu o `lost_state`; coberto por m16) e `accepting_a_live_invite_forgets_the_revoked_certificate` (passou a usar `link_of` e `welcome_from`, mesma asserção; coberto por m19 e m22).
+- **Revisão** (`security-auditor` e `adversarial-reviewer`, 4 releituras do delta): 0 crítico e 0 alto. O que mudou código: erro de leitura perdia o `KeyPackage`; o `Hello` revogado deixava o pacote guardado; limpar `lost_state` no `on_hello` (sugestão do próprio revisor, errada) soltava a fila; e, no `accept`, a ordem inversa do tombstone, a recusa anterior de `KeyPackage` e o pedido pendente que ficava para trás.
+- **Mutações** (#880 a #904, fechadas; base `1a294bc`, previsão escrita antes; as 25 caíram no passo `Tests`, cada uma nos testes previstos). Além do previsto: `a_refused_revoked_hello_releases_what_was_waiting` caiu também em m01 e m05. m14 (`presented_revoked` sempre falso) derrubou 14 e m15 (sempre verdadeiro) 54, com os dois controles previstos.
+
+| # | Mutação | Caiu |
+|---|---|---|
+| m01–m03 | tira a checagem do `on_hello`, do `admits`, do `on_key_package` | os de `Hello` revogado; o do `Welcome`; o do `KeyPackage` |
+| m04 | erro de leitura vira "não revogado" | os 5 `an_unreadable_revocation_store_*` |
+| m05–m07 | lembrar o revogado (na chegada, no `drop_peer`, só conectado) | 1 cada (m05: 2) |
+| m08–m13 | varredura, `approve`, reenvio | 1 cada (m11: 2) |
+| m16–m18 | retornos do `on_hello` e guarda no erro | 1 cada |
+| m19–m25 | cada linha e a condição do `accept` | 1 a 4 |
+
+- **Não verificado:** o `held_key_packages.remove` de um só retorno do `on_hello`; `lost_state.remove` reposto no 2º retorno; o teto de 64 em `remember_certificate`; o filtro por Peer ID no `drop_peer`; `forget_approval` trocado por `pending_approval.remove` no `accept` (nenhum teste monta `approved` antes); os limites do P31 (au5) no `PENDING.md`, só por leitura. Só `cargo fmt` rodou local.
+- **Aprendizado:** estado guardado por Peer ID e conferido por certificado precisa de resposta para cada ordem de eventos (aceitar antes ou depois do tombstone), não só para a ordem do cenário que originou o item.
