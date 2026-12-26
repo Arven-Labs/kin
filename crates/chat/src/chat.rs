@@ -4152,7 +4152,6 @@ impl Chat {
         // P31 (au5 b): a conversa que nasceu nesta conexão apagou o certificado do `Hello`. Repõe o revogado
         // antes de ela sumir, para o `Hello` seguinte, sem certificado, ser recusado.
         if matches!(reason, Reason::Revoked)
-            && self.connected.contains(&peer)
             && let Some(conversation) = self.conversations.get(&peer)
         {
             // Sem perguntar ao store de novo: `presented_revoked` pergunta a cada uso e falha fechado.
