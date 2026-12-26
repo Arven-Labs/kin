@@ -17,7 +17,7 @@ pub const PAIR_NONCE_LEN: usize = 16;
 /// Domínio da prova de posse. Nenhum domínio do Kin é prefixo de outro.
 const PROOF_DOMAIN: &[u8] = b"kin/pair-request/v1";
 /// Domínio do código de comparação.
-const SAS_DOMAIN: &[u8] = b"kin/pair-sas/v1";
+const SAS_DOMAIN: &[u8] = b"kin/pair-sas/v2";
 const MAGIC: &[u8; 3] = b"KPR";
 const VERSION: u8 = 1;
 /// Teto do pedido serializado (o real tem ~330 bytes): recusa lixo grande antes de ler.
