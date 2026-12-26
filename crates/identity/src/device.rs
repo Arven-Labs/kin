@@ -11,7 +11,7 @@ const CERT_DOMAIN: &[u8] = b"kin/device-cert/v3";
 const CERT_DOMAIN_V4: &[u8] = b"kin/device-cert/v4";
 /// Magic e versão do certificado v4 no fio.
 const V4_MAGIC: &[u8; 3] = b"KDC";
-const V4_VERSION: u8 = 4;
+const V4_VERSION: u8 = 5;
 
 /// Versão do formato do arquivo de chave do device (`DeviceKey::to_bytes`). O formato antigo era só o
 /// protobuf do Ed25519 (começa por 0x08), então qualquer outro primeiro byte é recusado.
