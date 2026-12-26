@@ -2739,9 +2739,6 @@ impl Chat {
     /// ou quem apresentou um token que **ainda** está vivo (outro peer pode tê-lo gastado ou eu o ter
     /// revogado desde o `Hello`).
     fn admits(&self, peer: &PeerId) -> Result<bool, Error> {
-        if self.presented_revoked(peer)? {
-            return Ok(false);
-        }
         if !self.require_invite
             || self.knows(peer)
             || self
