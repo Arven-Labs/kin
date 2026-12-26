@@ -20,8 +20,10 @@
 //! único campo daqui que exercita mais que o byte baixo de um prefixo de tamanho (o `len32` do
 //! hash). Os vetores serializados usam assinaturas de enchimento (ler não as confere): nenhum vetor
 //! cobre os bytes que a mestra ou a autoridade assinam num certificado ou numa prova de frescor.
-//! O `digest` da prova também é de enchimento: o cálculo do resumo dos tombstones
-//! (`RevocationSummary::of`) não tem vetor, nem o pedido de pareamento (`KPR`) serializado.
+//! O `digest` do vetor serializado da prova também é de enchimento; o cálculo do resumo
+//! (`RevocationSummary::of`) tem vetores próprios, e uma queda ali quer dizer que duas versões dão
+//! resumos diferentes para os mesmos tombstones. O pedido de pareamento (`KPR`) serializado não
+//! tem vetor.
 
 use kin_identity::{
     AuthorityCertificate, AuthorityIdentity, AuthorityKey, DeviceCertificate, DeviceRevocation,
@@ -124,6 +126,10 @@ const AUTHORITY_TOMBSTONE_BYTES: &str = "\
     768d2052be1dbbc3c8f6178407458e51e6b4ad22f1d91758895b212223242526272800403d3d3d3d\
     3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d\
     3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d";
+const SUMMARY_DIGEST_OF_TWO: &str = "\
+    00f5b2da4671a41bcef2d5c835c1810765b370ddd6b2ab5fb3f5f24837a48b4a";
+const SUMMARY_DIGEST_OF_NONE: &str = "\
+    727d2adb5ff7249b3614cdc0b17339ebabd9b02ecb86f544e7c5e6392a4b7c80";
 
 fn unhex(text: &str) -> Vec<u8> {
     assert_eq!(text.len() % 2, 0, "hex de tamanho ímpar");
@@ -343,4 +349,28 @@ fn an_authority_tombstone_keeps_its_fixed_bytes() {
     assert_eq!(expected.to_bytes(), bytes);
     let read = DeviceRevocation::from_bytes(&bytes).expect("o vetor é legível");
     assert_eq!(read, expected);
+}
+
+/// Duas triplas de chaves diferentes, passadas fora da ordem do resumo e com uma repetida.
+#[test]
+fn the_revocation_summary_of_two_key_triples_is_fixed() {
+    let first = tombstone(Issuer::Master(master().id()));
+    let second = DeviceRevocation {
+        signing_key: ed25519_public(AUTHORITY_PUBLIC),
+        network_key: ed25519_public(MASTER_PUBLIC),
+        ..first.clone()
+    };
+
+    let summary = RevocationSummary::of(&[second.clone(), first, second]);
+
+    assert_eq!(summary.count, 2);
+    assert_eq!(summary.digest.to_vec(), unhex(SUMMARY_DIGEST_OF_TWO));
+}
+
+#[test]
+fn the_revocation_summary_of_no_tombstone_is_fixed() {
+    let summary = RevocationSummary::of(&[]);
+
+    assert_eq!(summary.count, 0);
+    assert_eq!(summary.digest.to_vec(), unhex(SUMMARY_DIGEST_OF_NONE));
 }

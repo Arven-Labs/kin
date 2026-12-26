@@ -1,7 +1,8 @@
 # Segunda implementação de formatos do `kin-identity`, para fixar vetores (P31 (i) e (ag)):
 # o código de comparação do pareamento (`PairRequest::sas_code`), o `cert_hash` do tombstone, os
 # bytes que o emissor do tombstone assina (emissor mestra e emissor autoridade) e a serialização dos
-# certificados (v3, v4 e `KAUT`), da prova de frescor (`KFR`) e do tombstone (`KRV`).
+# certificados (v3, v4 e `KAUT`), da prova de frescor (`KFR`) e do tombstone (`KRV`), e o resumo
+# dos tombstones que a prova carrega.
 #
 # Comando: python3 -I project/vetores/formatos-identidade.py
 # Saída: as constantes de `crates/identity/tests/format_vectors.rs`, já na sintaxe Rust. Só usa a
@@ -246,6 +247,28 @@ def revocation_wire(kind, issuer):
     )
 
 
+# --- Resumo dos tombstones da prova de frescor (P31 (ag4)) ---
+#
+# SHA-256 do domínio seguido das triplas (MLS, rede, Nostr) revogadas, ordenadas e sem repetição.
+# A segunda tripla usa outras duas chaves (e não as mesmas trocadas): senão trocar MLS e rede no
+# código daria o mesmo conjunto.
+
+
+def revoked_triple(signing_key, network_key):
+    return len32(signing_key) + len32(network_key) + len32(nostr)
+
+
+def summary_digest(triples):
+    framed = b"".join(len32(t) for t in sorted(set(triples)))
+    return hashlib.sha256(b"kin/freshness-revocations/v1" + framed).digest()
+
+
+first_triple = revoked_triple(signing, network)
+second_triple = revoked_triple(authority, master)
+# O teste passa a segunda antes: a ordem de entrada tem de ser diferente da ordenada.
+assert sorted([second_triple, first_triple]) == [first_triple, second_triple]
+
+
 def rust_hex(name, data):
     text = data.hex()
     lines = [text[i : i + 80] for i in range(0, len(text), 80)]
@@ -278,3 +301,5 @@ rust_hex("AUTHORITY_CERTIFICATE_BYTES", authority_certificate)
 rust_hex("FRESHNESS_BYTES", freshness)
 rust_hex("MASTER_TOMBSTONE_BYTES", revocation_wire(0, master))
 rust_hex("AUTHORITY_TOMBSTONE_BYTES", revocation_wire(1, authority_certificate))
+rust_hex("SUMMARY_DIGEST_OF_TWO", summary_digest([second_triple, first_triple]))
+rust_hex("SUMMARY_DIGEST_OF_NONE", summary_digest([]))
