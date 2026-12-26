@@ -7901,19 +7901,73 @@ mod tests {
         let mut s = live_peer(true);
         hello_then_revoke(&mut s);
         let renewed = device_for(&s.owner, &s.device);
-        let certificate = DeviceCertificate::from_bytes(&renewed.certificate().to_bytes()).unwrap();
-        let link = Invite::new(
+
+        s.ana.accept(&link_of(&renewed)).unwrap();
+
+        welcome_from(&mut s, &renewed);
+        assert!(s.ana.is_ready(&s.peer));
+    }
+
+    fn link_of(crypto: &CryptoDevice) -> Invite {
+        let certificate = DeviceCertificate::from_bytes(&crypto.certificate().to_bytes()).unwrap();
+        Invite::new(
             certificate,
             vec!["/ip4/203.0.113.1/tcp/1".parse::<Multiaddr>().unwrap()],
-        );
+        )
+    }
 
-        s.ana.accept(&link).unwrap();
-
-        let mut theirs = Conversation::create(&renewed).unwrap();
+    fn welcome_from(s: &mut LivePeer, crypto: &CryptoDevice) {
+        let mut theirs = Conversation::create(crypto).unwrap();
         let invite = theirs
             .invite(&s.ana.device.key_package().unwrap(), &Expected::default())
             .unwrap();
         s.ana.on_welcome(s.peer, &invite.welcome).unwrap();
+    }
+
+    /// P31 (au5 b), a outra ordem: o convite é aceito antes de o tombstone do certificado antigo chegar.
+    #[tokio::test]
+    async fn an_invite_accepted_before_the_revocation_forgets_the_old_certificate() {
+        let mut s = live_peer(true);
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+        let renewed = device_for(&s.owner, &s.device);
+
+        s.ana.accept(&link_of(&renewed)).unwrap();
+        revoke_live(&mut s.ana, &s.owner, &s.crypto);
+
+        welcome_from(&mut s, &renewed);
+        assert!(s.ana.is_ready(&s.peer));
+    }
+
+    /// P31 (au5 b), caracterização: aceitar o convite do **mesmo** certificado apresentado não o esquece, e o
+    /// tombstone que chega depois continua recusando o `Hello` sem certificado.
+    #[tokio::test]
+    async fn accepting_the_presented_certificate_keeps_it_remembered() {
+        let mut s = live_peer(true);
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+        s.ana.accept(&link_of(&s.crypto)).unwrap();
+        revoke_live(&mut s.ana, &s.owner, &s.crypto);
+        let before = key_packages_sent_to(&s.ana, s.peer);
+
+        send_hellos(&mut s.ana, s.peer, 1);
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), before);
+    }
+
+    /// P31 (au5 b), lado de menor Peer ID: o `KeyPackage` já recusado por revogação nesta conexão não
+    /// silencia o do certificado que o dono aceita depois.
+    #[tokio::test]
+    async fn a_refused_key_package_does_not_block_the_accepted_certificate() {
+        let mut s = live_peer_with(false, false, None);
+        revoke_live(&mut s.ana, &s.owner, &s.crypto);
+        let old = s.crypto.key_package().unwrap();
+        s.ana.on_key_package(s.peer, &old).unwrap_err();
+        assert!(s.ana.refused_key_packages.contains(&s.peer), "premissa");
+        let renewed = device_for(&s.owner, &s.device);
+
+        s.ana.accept(&link_of(&renewed)).unwrap();
+
+        let key_package = renewed.key_package().unwrap();
+        s.ana.on_key_package(s.peer, &key_package).unwrap();
         assert!(s.ana.is_ready(&s.peer));
     }
 
