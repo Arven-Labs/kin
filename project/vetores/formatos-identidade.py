@@ -161,6 +161,34 @@ cert_hash = hashlib.sha256(
 ).digest()
 
 
+# Certificado v4 (o que o pareamento emite): o emissor é o certificado de autoridade (`KAUT`)
+# inteiro, atrás de `"KDC" | 4`. A assinatura dele também é de enchimento (revogar não a confere),
+# diferente da do device para uma troca entre as duas mudar o hash. Passa de 255 bytes.
+AUTHORITY_SIGNATURE = bytes([0x6B]) * 64
+authority_certificate = (
+    b"KAUT"
+    + bytes([1])
+    + len16(master)
+    + len16(authority)
+    + AUTHORITY_CREATED_AT.to_bytes(8, "big")
+    + len16(AUTHORITY_SIGNATURE)
+)
+certificate_v4 = (
+    b"KDC"
+    + bytes([4])
+    + len16(authority_certificate)
+    + len16(signing)
+    + len16(network)
+    + len16(nostr)
+    + CERT_CREATED_AT.to_bytes(8, "big")
+    + len16(CERT_SIGNATURE)
+)
+assert len(certificate_v4) > 255
+cert_hash_v4 = hashlib.sha256(
+    b"kin/device-revocation-cert-hash/v1" + len32(certificate_v4)
+).digest()
+
+
 def revocation_payload(issuer_fields):
     fields = issuer_fields + [
         cert_hash,
@@ -201,5 +229,6 @@ print(f'const PLAIN_SAS: &str = "{sas(plain_nonce)}";')
 rust_nonce("LEADING_ZERO_NONCE", zero_nonce)
 print(f'const LEADING_ZERO_SAS: &str = "{sas(zero_nonce)}";')
 rust_hex("CERT_HASH", cert_hash)
+rust_hex("CERT_HASH_V4", cert_hash_v4)
 rust_hex("MASTER_PAYLOAD", master_payload)
 rust_hex("AUTHORITY_PAYLOAD", authority_payload)
