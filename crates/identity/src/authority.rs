@@ -154,6 +154,7 @@ impl AuthorityCertificate {
                 .map_err(|_| Error::InvalidAuthorityCertificate)?,
         );
         cur = &cur[8..];
+        let created_at = u64::from(created_at as u32);
         let signature = take(&mut cur).map_err(bad)?.to_vec();
         if !cur.is_empty() {
             return Err(Error::InvalidAuthorityCertificate);
