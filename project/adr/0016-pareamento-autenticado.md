@@ -50,8 +50,8 @@ protocolo de pareamento sem copiar segredo: o device novo gera as chaves e mostr
 
 - **Sem commit no SAS**: quem vê o pedido pode procurar um nonce que colida (~2^80 com 24 dígitos, antes 2^60). Aceito; o
   commit-reveal fica como reforço se o canal manual tiver atraso controlado pelo atacante.
-- **Sem vetor fixo do SAS**: nenhum teste fixa o valor de um pedido conhecido; mudar domínio, ordem dos campos ou módulo só é
-  pego pelo teste de cobertura por chave. Pendência (P31(i)).
+- ~~**Sem vetor fixo do SAS**~~ **fechado na Sessão 96 (2026-12-26, P31(i))**: `crates/identity/tests/format_vectors.rs` fixa o
+  código de dois pedidos conhecidos, com valores de `project/vetores/formatos-identidade.py`.
 - **Chave Ed25519 de ordem pequena** passa na prova de posse (mesmo A5 do ADR 0014, P31(c)); condição: o primário confirma o SAS.
 - Não foi confirmado quais features do `libp2p-identity` estão ligadas (o `verify` não recusa explicitamente chave não Ed25519).
 - Não foi feito `cargo audit` do `sha2`; Schnorr sobre mensagem de tamanho variável (`schnorrsig_*_custom`) não é validado por
@@ -74,4 +74,4 @@ Sem bypass criptográfico da prova de posse e sem panic alcançável por bytes d
 | 7: `put` com `expect` pode dar panic | sugestão | **feito**: teto da prova em `new` |
 | 8: nonce injetado pelo chamador; sem frescor | sugestão | **feito** (`generate`); o TTL ficou no `PendingDevice`, local ao device novo (ADR 0019) |
 | 9: viés do `u64 % 10^18` | sugestão | **feito**: `u128 % 10^24` |
-| 10: lacunas de teste | sugestão | **parcial**: um teste por chave no SAS, teto, erro do signer; sem vetor fixo |
+| 10: lacunas de teste | sugestão | **parcial**: um teste por chave no SAS, teto, erro do signer; ~~sem vetor fixo~~ (fechado na Sessão 96) |

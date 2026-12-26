@@ -1,0 +1,205 @@
+# Segunda implementação de três formatos do `kin-identity`, para fixar vetores (P31 (i) e (ag)):
+# o código de comparação do pareamento (`PairRequest::sas_code`), o `cert_hash` do tombstone e os
+# bytes que o emissor do tombstone assina (emissor mestra e emissor autoridade).
+#
+# Comando: python3 -I project/vetores/formatos-identidade.py
+# Saída: as constantes de `crates/identity/tests/format_vectors.rs`, já na sintaxe Rust. Só usa a
+# biblioteca padrão. O CI não roda este script.
+#
+# Se um domínio, a ordem dos campos ou o enquadramento mudar de propósito (formato novo), mude aqui
+# e no teste juntos.
+
+import hashlib
+
+# --- Ed25519 (RFC 8032): chave pública a partir da semente ---
+
+P = 2**255 - 19
+D = (-121665 * pow(121666, P - 2, P)) % P
+
+
+def ed_add(a, b):
+    x1, y1 = a
+    x2, y2 = b
+    k = D * x1 * x2 * y1 * y2 % P
+    x3 = (x1 * y2 + x2 * y1) * pow(1 + k, P - 2, P) % P
+    y3 = (y1 * y2 + x1 * x2) * pow(1 - k, P - 2, P) % P
+    return (x3, y3)
+
+
+def ed_base():
+    y = 4 * pow(5, P - 2, P) % P
+    x2 = (y * y - 1) * pow(D * y * y + 1, P - 2, P) % P
+    x = pow(x2, (P + 3) // 8, P)
+    if x * x % P != x2:
+        x = x * pow(2, (P - 1) // 4, P) % P
+    assert x * x % P == x2
+    if x % 2 != 0:
+        x = P - x
+    return (x, y)
+
+
+def ed_public(seed):
+    scalar = int.from_bytes(hashlib.sha512(seed).digest()[:32], "little")
+    scalar &= (1 << 254) - 8
+    scalar |= 1 << 254
+    result, point = (0, 1), ed_base()
+    while scalar:
+        if scalar & 1:
+            result = ed_add(result, point)
+        point = ed_add(point, point)
+        scalar >>= 1
+    x, y = result
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+# --- secp256k1: chave pública x-only (BIP-340) a partir do segredo ---
+
+Q = 2**256 - 2**32 - 977
+G = (
+    0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+    0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8,
+)
+
+
+def sec_add(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    if a[0] == b[0] and (a[1] + b[1]) % Q == 0:
+        return None
+    if a == b:
+        slope = 3 * a[0] * a[0] * pow(2 * a[1], Q - 2, Q) % Q
+    else:
+        slope = (b[1] - a[1]) * pow(b[0] - a[0], Q - 2, Q) % Q
+    x = (slope * slope - a[0] - b[0]) % Q
+    return (x, (slope * (a[0] - x) - a[1]) % Q)
+
+
+def nostr_public(secret):
+    scalar = int.from_bytes(secret, "big")
+    result, point = None, G
+    while scalar:
+        if scalar & 1:
+            result = sec_add(result, point)
+        point = sec_add(point, point)
+        scalar >>= 1
+    return result[0].to_bytes(32, "big")
+
+
+# --- Enquadramentos ---
+
+
+def protobuf_public(key):
+    # libp2p: Type = Ed25519 (1), Data = 32 bytes.
+    return bytes([0x08, 0x01, 0x12, 0x20]) + key
+
+
+def len16(field):
+    return len(field).to_bytes(2, "big") + field
+
+
+def len32(field):
+    return len(field).to_bytes(4, "big") + field
+
+
+# --- Entradas fixas (as mesmas do teste) ---
+
+MASTER_SEED = bytes([0x11]) * 32
+SIGNING_SEED = bytes([0x22]) * 32
+NETWORK_SEED = bytes([0x33]) * 32
+AUTHORITY_SEED = bytes([0x44]) * 32
+NOSTR_SECRET = bytes([0x55]) * 32
+# Os 8 bytes de cada instante são distintos: um corte para 32 bits mudaria o vetor.
+CERT_CREATED_AT = 0x0102030405060708
+AUTHORITY_CREATED_AT = 0x1112131415161718
+REVOKED_AT = 0x2122232425262728
+CERT_SIGNATURE = bytes([0x5A]) * 64
+
+master = protobuf_public(ed_public(MASTER_SEED))
+signing = protobuf_public(ed_public(SIGNING_SEED))
+network = protobuf_public(ed_public(NETWORK_SEED))
+authority = protobuf_public(ed_public(AUTHORITY_SEED))
+nostr = nostr_public(NOSTR_SECRET)
+
+
+def sas(nonce):
+    framed = b"kin/pair-sas/v1" + b"".join(
+        len32(f) for f in (master, signing, network, nostr, nonce)
+    )
+    digits = int.from_bytes(hashlib.sha256(framed).digest()[:16], "big") % 10**24
+    text = f"{digits:024}"
+    return "-".join(text[i : i + 6] for i in range(0, 24, 6))
+
+
+# Os 16 bytes do nonce são distintos: usar só um pedaço dele mudaria o código.
+NONCE_BASE = 0x0102030405060708090A0B0C0D0E0F10
+
+
+def find_nonce(wanted):
+    for n in range(10_000):
+        nonce = (NONCE_BASE + n).to_bytes(16, "big")
+        if wanted(sas(nonce)):
+            return nonce
+    raise SystemExit("nenhum nonce serve")
+
+
+# O vetor comum começa com dígito diferente de zero: só assim ele vê um módulo 10 vezes menor.
+plain_nonce = find_nonce(lambda code: code[0] != "0")
+zero_nonce = find_nonce(lambda code: code[0] == "0")
+
+certificate = (
+    len16(master)
+    + len16(signing)
+    + len16(network)
+    + len16(nostr)
+    + CERT_CREATED_AT.to_bytes(8, "big")
+    + len16(CERT_SIGNATURE)
+)
+cert_hash = hashlib.sha256(
+    b"kin/device-revocation-cert-hash/v1" + len32(certificate)
+).digest()
+
+
+def revocation_payload(issuer_fields):
+    fields = issuer_fields + [
+        cert_hash,
+        signing,
+        network,
+        nostr,
+        REVOKED_AT.to_bytes(8, "big"),
+    ]
+    return b"kin/device-revocation/v1" + b"".join(len32(f) for f in fields)
+
+
+master_payload = revocation_payload([bytes([0]), master])
+authority_payload = revocation_payload(
+    [bytes([1]), master, authority, AUTHORITY_CREATED_AT.to_bytes(8, "big")]
+)
+
+
+def rust_hex(name, data):
+    text = data.hex()
+    lines = [text[i : i + 80] for i in range(0, len(text), 80)]
+    print(f'const {name}: &str = "\\')
+    for line in lines[:-1]:
+        print(f"    {line}\\")
+    print(f'    {lines[-1]}";')
+
+
+def rust_nonce(name, nonce):
+    print(f"const {name}: u128 = 0x{nonce.hex()};")
+
+
+rust_hex("MASTER_PUBLIC", master[4:])
+rust_hex("SIGNING_PUBLIC", signing[4:])
+rust_hex("NETWORK_PUBLIC", network[4:])
+rust_hex("AUTHORITY_PUBLIC", authority[4:])
+rust_hex("NOSTR_PUBLIC", nostr)
+rust_nonce("PLAIN_NONCE", plain_nonce)
+print(f'const PLAIN_SAS: &str = "{sas(plain_nonce)}";')
+rust_nonce("LEADING_ZERO_NONCE", zero_nonce)
+print(f'const LEADING_ZERO_SAS: &str = "{sas(zero_nonce)}";')
+rust_hex("CERT_HASH", cert_hash)
+rust_hex("MASTER_PAYLOAD", master_payload)
+rust_hex("AUTHORITY_PAYLOAD", authority_payload)

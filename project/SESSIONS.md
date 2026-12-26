@@ -3283,3 +3283,37 @@ Pedido: "segue a recomendação" da abertura (P31 (c)) e, depois do plano, "conf
 Anexo/testes executados:
 - `cargo fmt --all --check` e `cargo metadata --offline --format-version 1` na VM; vetores gerados por `project/vetores/torsao-ed25519.py` (saída ordenada igual ao `const WEAK`; premissa confirmada pelo `ed25519-dalek` no CI).
 - CI `CI` (fmt, clippy `-D warnings`, `cargo test --workspace --no-fail-fast`) e `CI Private Files`/`Lab` verdes no head de código `27bffea`; o commit de fechamento (só docs) roda o CI próprio no PR #836.
+
+### 2026-12-26 — Sessão 96: P31 (i) e (ag), vetores fixos do `sas_code`, do `cert_hash` e do payload do tombstone (1 PR só de teste, 15 mutações; individual)
+
+Pedido: "segue a recomendação" da abertura; plano aprovado em plan mode. **Quem usa:** ninguém (motor sem app); endurecimento, não conta para o produto da vez (`anchor`).
+
+- **PR #855** (`p31-vetores-de-formato`, base `b269363`): `crates/identity/tests/format_vectors.rs` (5 testes, só API pública), `project/vetores/formatos-identidade.py` (segunda implementação dos formatos; o CI não a roda), ADRs 0016 e 0022 e `PENDING.md`. Nenhum arquivo em `src/`.
+  - `0fe9e5c`: **não compilava** (`public_key_from_ed25519` recebe `&[u8]`; `E0277` no Clippy, run 51884852533). Nenhum teste rodou.
+  - `3d78ba3`: correção; CI verde (run 51885036460), 5 testes passando. **Não há rodada vermelha:** são testes de caracterização; a prova são as mutações.
+  - **Revisores** (literais no scratchpad da sessão, `p31/relatorio-*.md`): `security-auditor` 1 alta (o erro de compilação), 4 baixos, 2 sugestões; `adversarial-reviewer` 0 crítico, 3 importantes (compilação, cabeçalho com afirmações falsas, ADR/PENDING), 7 sugestões. Nenhum achou falso verde.
+  - `a3920a8` (base das mutações, CI verde, run 51888220026): nonces com 16 bytes distintos (os anteriores tinham 15 bytes zero), instantes com 8 bytes distintos (cabiam em 32 bits) e cabeçalho corrigido. Só teste e script; sem releitura dos revisores.
+  - **Não aplicado:** vetor de `cert_hash` para certificado v4 (o plano deixava v3/v4 fora de escopo) e campo com mais de 255 bytes; ficam como (ag1) e (ag2) no `PENDING.md`.
+- **Mutações** (#856 a #870, fechadas; todas no passo `Tests`, 0 sobreviventes; previsão escrita antes de ler o CI):
+
+| # | Mutação | Testes que caíram (`P` SAS comum, `Z` SAS com zero, `H` cert_hash, `Mp` payload mestra, `Ap` payload autoridade) |
+|---|---|---|
+| M01 | domínio do SAS v2 | P, Z |
+| M02 | rede e Nostr trocados no SAS | P, Z |
+| M03 | módulo do SAS dividido por 10 | P |
+| M04 | sem o zero de preenchimento | Z, mais `pair::tests::answer_and_record_registers_the_issued_certificate_for_devices_and_revoke` (CLI) |
+| M05 | little-endian no SAS | P, Z |
+| M06 | domínio do tombstone v2 | Mp, Ap, `the_signing_payload_is_bound_to_the_revocation_domain` (já existia) |
+| M07 | domínio do `cert_hash` v2 | H, Mp, Ap |
+| M08 | chaves MLS e rede trocadas no payload | Mp, Ap |
+| M09 | sem o byte de tipo da mestra | Mp |
+| M10 | sem o `created_at` da autoridade | Ap, `rewrapping_the_signature_in_another_valid_chain_of_the_same_authority_key_fails` (já existia) |
+| M11 | prefixo de 16 bits no `push` | H, Mp, Ap |
+| M12 | SAS usa só o último byte do nonce | P, Z |
+| M13 | `revoked_at` cortado em 32 bits | Mp, Ap, `flipping_any_bit_of_the_wire_form_is_never_accepted` (já existia) |
+| M14 | `created_at` da autoridade cortado em 32 bits | Ap |
+| M15 | `created_at` do certificado cortado em 32 bits | H, Mp, Ap |
+
+  - **Diferenças da previsão:** M03 não derruba o vetor com zero (a tabela do plano dizia os 2; corrigido antes de publicar). M04 derrubou também um teste da CLI, não previsto: ele usa chaves aleatórias e o código que começa com zero sai com espaço, recusado na confirmação (cerca de 10% das execuções). M13 caiu também num teste antigo não previsto. M15: eu previa testes antigos de ida e volta, e nenhum caiu.
+  - Onde um teste antigo já caía (M06, M10, M13), a mutação não mede sozinha o valor dos vetores.
+- **Aprendizado:** vetor fixo vindo de uma segunda implementação prova que o formato não mudou, não que o formato é bom: o script foi escrito lendo o mesmo código. A revisão externa do `KRV` (P31 (ah)) segue aberta.
