@@ -4042,7 +4042,6 @@ impl Chat {
                 Ok(true) => {
                     self.pending_approval.remove(&peer);
                     self.approved.remove(&peer);
-                    self.held_key_packages.remove(&peer);
                 }
                 Ok(false) => {}
                 Err(e) => self.drop_message(peer, e),
