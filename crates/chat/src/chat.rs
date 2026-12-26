@@ -5007,7 +5007,7 @@ impl Chat {
         if matches!(envelope, Envelope::KeyPackage(_)) {
             match self.presented_revoked(&peer) {
                 Ok(false) => {}
-                Ok(true) => return,
+                Ok(true) => {}
                 Err(e) => {
                     self.drop_message(peer, e);
                     return;
