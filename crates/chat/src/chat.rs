@@ -2852,11 +2852,7 @@ impl Chat {
         // leitura do `admits`, abaixo) e sobe o erro.
         match self.presented_revoked(&peer) {
             Ok(false) => {}
-            Ok(true) => {
-                self.held_key_packages.remove(&peer);
-                self.lost_state.remove(&peer);
-                return Ok(());
-            }
+            Ok(true) => {}
             Err(e) => {
                 self.hold_key_package(peer, key_package);
                 return Err(e);
