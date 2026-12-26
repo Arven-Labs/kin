@@ -110,9 +110,10 @@ SIGNING_SEED = bytes([0x22]) * 32
 NETWORK_SEED = bytes([0x33]) * 32
 AUTHORITY_SEED = bytes([0x44]) * 32
 NOSTR_SECRET = bytes([0x55]) * 32
-CERT_CREATED_AT = 1_700_000_000
-AUTHORITY_CREATED_AT = 1_710_000_000
-REVOKED_AT = 1_720_000_000
+# Os 8 bytes de cada instante são distintos: um corte para 32 bits mudaria o vetor.
+CERT_CREATED_AT = 0x0102030405060708
+AUTHORITY_CREATED_AT = 0x1112131415161718
+REVOKED_AT = 0x2122232425262728
 CERT_SIGNATURE = bytes([0x5A]) * 64
 
 master = protobuf_public(ed_public(MASTER_SEED))
@@ -131,9 +132,13 @@ def sas(nonce):
     return "-".join(text[i : i + 6] for i in range(0, 24, 6))
 
 
+# Os 16 bytes do nonce são distintos: usar só um pedaço dele mudaria o código.
+NONCE_BASE = 0x0102030405060708090A0B0C0D0E0F10
+
+
 def find_nonce(wanted):
     for n in range(10_000):
-        nonce = n.to_bytes(16, "big")
+        nonce = (NONCE_BASE + n).to_bytes(16, "big")
         if wanted(sas(nonce)):
             return nonce
     raise SystemExit("nenhum nonce serve")
@@ -183,7 +188,7 @@ def rust_hex(name, data):
 
 
 def rust_nonce(name, nonce):
-    print(f"const {name}: u128 = {int.from_bytes(nonce, 'big')};")
+    print(f"const {name}: u128 = 0x{nonce.hex()};")
 
 
 rust_hex("MASTER_PUBLIC", master[4:])

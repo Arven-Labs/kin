@@ -1,11 +1,16 @@
 //! Vetores fixos de formato (P31 (i) e (ag)): o código de comparação do pareamento, o `cert_hash`
-//! do tombstone e os bytes que o emissor assina. Os demais testes comparam valores gerados na mesma
-//! execução, então mudar um domínio, a ordem dos campos ou o módulo passava por todos eles.
+//! do tombstone e os bytes que o emissor assina. Antes deles, mudar o domínio do SAS ou o do
+//! `cert_hash`, a ordem dos campos ou usar um módulo menor passava pela suíte.
 //!
 //! Os valores esperados saem de `project/vetores/formatos-identidade.py`, uma segunda implementação
-//! dos formatos (o comando está no cabeçalho; o CI não a roda). Se um destes testes cair, o formato
-//! mudou: dois devices de versões diferentes deixam de se entender. Mudança intencional pede domínio
-//! ou versão nova.
+//! dos formatos (o comando está no cabeçalho; o CI não a roda). Uma queda por mudança de formato
+//! significa, em cada caso: no SAS, as telas de duas versões mostram códigos diferentes; no payload,
+//! a assinatura de uma versão não confere na outra; no `cert_hash`, muda só o registro de qual
+//! certificado foi revogado (quem recebe não o recalcula). Mudança intencional pede domínio ou
+//! versão nova.
+//!
+//! Limites: o `cert_hash` é fixado só para certificado v3 (emissor mestra), e nenhum campo daqui
+//! passa de 255 bytes, então os prefixos de tamanho só têm o byte baixo exercido.
 
 use kin_identity::{
     AuthorityIdentity, AuthorityKey, DeviceCertificate, IdentityId, IdentityProvider, Issuer,
@@ -15,9 +20,9 @@ use kin_identity::{
 // Sementes e instantes: os mesmos do script.
 const MASTER_SEED: [u8; 32] = [0x11; 32];
 const AUTHORITY_SEED: [u8; 32] = [0x44; 32];
-const CERT_CREATED_AT: u64 = 1_700_000_000;
-const AUTHORITY_CREATED_AT: u64 = 1_710_000_000;
-const REVOKED_AT: u64 = 1_720_000_000;
+const CERT_CREATED_AT: u64 = 0x0102_0304_0506_0708;
+const AUTHORITY_CREATED_AT: u64 = 0x1112_1314_1516_1718;
+const REVOKED_AT: u64 = 0x2122_2324_2526_2728;
 
 // Saída do script.
 const MASTER_PUBLIC: &str = "\
@@ -30,28 +35,28 @@ const AUTHORITY_PUBLIC: &str = "\
     d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48";
 const NOSTR_PUBLIC: &str = "\
     9ac20335eb38768d2052be1dbbc3c8f6178407458e51e6b4ad22f1d91758895b";
-const PLAIN_NONCE: u128 = 0;
-const PLAIN_SAS: &str = "798803-429271-648249-857193";
-const LEADING_ZERO_NONCE: u128 = 3;
-const LEADING_ZERO_SAS: &str = "010947-808480-437106-152231";
+const PLAIN_NONCE: u128 = 0x0102030405060708090a0b0c0d0e0f10;
+const PLAIN_SAS: &str = "167225-248173-382887-160854";
+const LEADING_ZERO_NONCE: u128 = 0x0102030405060708090a0b0c0d0e0f14;
+const LEADING_ZERO_SAS: &str = "053680-807971-667017-855357";
 const CERT_HASH: &str = "\
-    af16c8c7557fb9cebed7a20bcd372fc666fcaada0ce3e0f4c70873d5d85c0b27";
+    e7e9c4252d59c044ade56fbdc19cb0283c9dc961fb5d3645a712e5c982fb20ce";
 const MASTER_PAYLOAD: &str = "\
     6b696e2f6465766963652d7265766f636174696f6e2f763100000001000000002408011220d04ab2\
-    32742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c977873700000020af16c8c7557fb9\
-    cebed7a20bcd372fc666fcaada0ce3e0f4c70873d5d85c0b270000002408011220a09aa5f47a6759\
+    32742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c977873700000020e7e9c4252d59c0\
+    44ade56fbdc19cb0283c9dc961fb5d3645a712e5c982fb20ce0000002408011220a09aa5f47a6759\
     802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0000000240801122017cb79fb2b4120\
     f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce000000209ac20335eb38768d2052be\
-    1dbbc3c8f6178407458e51e6b4ad22f1d91758895b000000080000000066851e00";
+    1dbbc3c8f6178407458e51e6b4ad22f1d91758895b000000082122232425262728";
 const AUTHORITY_PAYLOAD: &str = "\
     6b696e2f6465766963652d7265766f636174696f6e2f763100000001010000002408011220d04ab2\
     32742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c97787370000002408011220d75979\
-    3bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48000000080000000065ec87\
-    8000000020af16c8c7557fb9cebed7a20bcd372fc666fcaada0ce3e0f4c70873d5d85c0b27000000\
+    3bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c480000000811121314151617\
+    1800000020e7e9c4252d59c044ade56fbdc19cb0283c9dc961fb5d3645a712e5c982fb20ce000000\
     2408011220a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0000000\
     240801122017cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce000000\
-    209ac20335eb38768d2052be1dbbc3c8f6178407458e51e6b4ad22f1d91758895b00000008000000\
-    0066851e00";
+    209ac20335eb38768d2052be1dbbc3c8f6178407458e51e6b4ad22f1d91758895b00000008212223\
+    2425262728";
 
 fn unhex(text: &str) -> Vec<u8> {
     assert_eq!(text.len() % 2, 0, "hex de tamanho ímpar");
@@ -66,7 +71,8 @@ fn ed25519_public(hex: &str) -> PublicKey {
 }
 
 /// Protobuf de um keypair Ed25519 do libp2p (`Type = 1`, `Data = semente || pública`). A leitura
-/// confere que a pública é a da semente, então também confere a derivação do script.
+/// confere que a pública é a da semente, então confere a derivação do script para a mestra e a
+/// autoridade (as demais chaves são só entradas dos vetores).
 fn keypair_bytes(seed: [u8; 32], public: &str) -> Vec<u8> {
     let mut out = vec![0x08, 0x01, 0x12, 0x40];
     out.extend_from_slice(&seed);
