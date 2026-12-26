@@ -7462,6 +7462,7 @@ mod tests {
         let mut s = live_peer(true);
         s.ana.dialed.insert(s.peer);
         hello_then_revoke(&mut s);
+        s.ana.untrust(&s.owner.id()).unwrap();
 
         send_hellos(&mut s.ana, s.peer, 1);
 
@@ -7695,6 +7696,7 @@ mod tests {
         say_hello(&mut s.ana, s.peer, &s.crypto);
         revoke_live(&mut s.ana, &s.owner, &s.crypto);
         s.ana.lost_state.insert(s.peer);
+        s.ana.held_key_packages.insert(s.peer, vec![1]);
         let key_package = s.crypto.key_package().unwrap();
 
         let result = s.ana.on_key_package(s.peer, &key_package);
@@ -7703,6 +7705,124 @@ mod tests {
         assert!(!s.ana.is_ready(&s.peer));
         assert!(!s.ana.held_key_packages.contains_key(&s.peer));
         assert!(!s.ana.lost_state.contains(&s.peer));
+    }
+
+    /// Grava o tombstone do certificado de `crypto` direto no store, sem a varredura.
+    fn store_tombstone(ana: &mut Chat, owner: &StandaloneIdentity, crypto: &CryptoDevice) {
+        let revocation = owner.revoke_device(crypto.certificate(), 2).unwrap();
+        ana.device.store_revocation(&revocation).unwrap();
+    }
+
+    /// P31 (au5 b): o `Hello` recusado por revogação (com o certificado ou sem ele) solta o `KeyPackage`
+    /// guardado e o `lost_state` do peer.
+    #[tokio::test]
+    async fn a_refused_revoked_hello_releases_what_was_waiting() {
+        for with_certificate in [true, false] {
+            let mut s = live_peer_with(true, false, None);
+            if !with_certificate {
+                say_hello(&mut s.ana, s.peer, &s.crypto);
+            }
+            store_tombstone(&mut s.ana, &s.owner, &s.crypto);
+            s.ana.held_key_packages.insert(s.peer, vec![1]);
+            s.ana.lost_state.insert(s.peer);
+
+            if with_certificate {
+                say_hello(&mut s.ana, s.peer, &s.crypto);
+            } else {
+                send_hellos(&mut s.ana, s.peer, 1);
+            }
+
+            assert!(
+                !s.ana.held_key_packages.contains_key(&s.peer),
+                "with_certificate={with_certificate}"
+            );
+            assert!(
+                !s.ana.lost_state.contains(&s.peer),
+                "with_certificate={with_certificate}"
+            );
+        }
+    }
+
+    /// P31 (au5 b): erro de leitura no `on_key_package` sobe, e o `KeyPackage` fica guardado.
+    #[tokio::test]
+    async fn an_unreadable_revocation_store_holds_the_key_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ana.db");
+        let mut s = live_peer_with(true, false, Some(&db));
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+        break_revocation_store(&db);
+
+        let result = s.ana.on_key_package(s.peer, &[1, 2, 3]);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(s.ana.held_key_packages.contains_key(&s.peer));
+    }
+
+    /// P31 (au5 b): sem poder ler o store, o `KeyPackage` não é reenviado, e isso aparece como `Dropped`.
+    #[tokio::test]
+    async fn an_unreadable_revocation_store_reports_the_skipped_resend() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ana.db");
+        let mut s = live_peer_with(true, true, Some(&db));
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+        let id = *s
+            .ana
+            .handshake
+            .iter()
+            .find(|(_, envelope)| matches!(envelope, Envelope::KeyPackage(_)))
+            .expect("premissa: o KeyPackage está em voo")
+            .0;
+        break_revocation_store(&db);
+        events(&mut s.ana);
+
+        fail_send(&mut s.ana, s.peer, id);
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 1);
+        assert!(
+            events(&mut s.ana)
+                .iter()
+                .any(|e| matches!(e, ChatEvent::Dropped { .. }))
+        );
+    }
+
+    /// P31 (au5 b), caracterização: sem poder ler o store, a varredura não esquece o pedido e avisa.
+    #[tokio::test]
+    async fn an_unreadable_revocation_store_forgets_no_pending_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ana.db");
+        let mut s = live_peer_with(true, true, Some(&db));
+        make_pending(&mut s);
+        break_revocation_store(&db);
+        events(&mut s.ana);
+
+        s.ana.forget_revoked_requests();
+
+        assert_eq!(s.ana.pending_approvals().len(), 1);
+        assert!(
+            events(&mut s.ana)
+                .iter()
+                .any(|e| matches!(e, ChatEvent::Dropped { .. }))
+        );
+    }
+
+    /// P31 (au5 b), caracterização: com o peer desconectado, a conversa que cai não deixa certificado (nada o
+    /// limparia).
+    #[tokio::test]
+    async fn a_conversation_dropped_while_disconnected_leaves_no_certificate() {
+        let mut s = live_peer(false);
+        let mut theirs = Conversation::create(&s.crypto).unwrap();
+        let invite = theirs
+            .invite(&s.ana.device.key_package().unwrap(), &Expected::default())
+            .unwrap();
+        let ours =
+            Conversation::join(&s.ana.device, &invite.welcome, &Expected::default()).unwrap();
+        s.ana.conversations.insert(s.peer, ours);
+        s.ana.connected.remove(&s.peer);
+
+        revoke_live(&mut s.ana, &s.owner, &s.crypto);
+
+        assert!(!s.ana.conversations.contains_key(&s.peer), "premissa");
+        assert!(s.ana.hello_certificate.is_empty());
     }
 
     /// P31 (au5 b): o `Welcome` do revogado é ignorado.
