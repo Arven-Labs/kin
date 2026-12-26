@@ -7895,8 +7895,7 @@ mod tests {
         let mut s = live_peer(true);
         hello_then_revoke(&mut s);
         let renewed = device_for(&s.owner, &s.device);
-        let certificate =
-            DeviceCertificate::from_bytes(&renewed.certificate().to_bytes()).unwrap();
+        let certificate = DeviceCertificate::from_bytes(&renewed.certificate().to_bytes()).unwrap();
         let link = Invite::new(
             certificate,
             vec!["/ip4/203.0.113.1/tcp/1".parse::<Multiaddr>().unwrap()],
