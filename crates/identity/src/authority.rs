@@ -130,7 +130,7 @@ impl AuthorityCertificate {
         out.push(FILE_VERSION);
         put(&mut out, &self.identity.public_key().encode_protobuf());
         put(&mut out, &self.authority_key.encode_protobuf());
-        out.extend_from_slice(&self.created_at.to_be_bytes());
+        out.extend_from_slice(&self.created_at.to_le_bytes());
         put(&mut out, &self.signature);
         out
     }
@@ -147,7 +147,7 @@ impl AuthorityCertificate {
         let identity = PublicKey::try_decode_protobuf(take(&mut cur).map_err(bad)?).map_err(bad)?;
         let identity = IdentityId::new(identity).map_err(bad)?;
         let authority_key = decode_public_key(take(&mut cur).map_err(bad)?).map_err(bad)?;
-        let created_at = u64::from_be_bytes(
+        let created_at = u64::from_le_bytes(
             cur.get(..8)
                 .ok_or(Error::InvalidAuthorityCertificate)?
                 .try_into()
