@@ -708,8 +708,8 @@ pub struct Chat {
     /// Certificado que o `Hello` desta conexão apresentou, com a cadeia conferida e o Peer ID de rede igual
     /// ao da conexão (P18 PR 3, ADR 0039). É pela identidade dele que o portão admite a minha identidade e as
     /// aceitas por `trust`, sem token. Guarda o certificado inteiro porque o tombstone pode chegar depois
-    /// (P31 au5 b): `presented_revoked` o reconfere a cada uso. Em memória: cai com a conexão e a conversa
-    /// pronta.
+    /// (P31 au5 b): `presented_revoked` o reconfere a cada uso. Em memória: cai com a conexão, com a conversa
+    /// pronta e no `accept` de um convite com outro certificado.
     hello_certificate: HashMap<PeerId, DeviceCertificate>,
     /// Peers que disseram no `Hello` que **não** têm a conversa que eu tenho com eles (P16): o `KeyPackage`
     /// ou o `Welcome` deles pode, então, substituir a conversa antiga (só com a mesma identidade). Em
@@ -769,10 +769,11 @@ pub struct Chat {
     held_key_packages: HashMap<PeerId, Vec<u8>>,
     /// P31 (au): peers cujo `KeyPackage` já foi recusado por **revogação** nesta conexão. Os seguintes são
     /// ignorados antes de criar o grupo (sem `create` + `invite` + `delete` nem `Dropped`). Em memória, com
-    /// teto ([`MAX_HELD_KEY_PACKAGES`], cheio = reprocessa, como antes); sai em `PeerDisconnected`.
-    /// Limites (auditoria): vale por Peer ID, não por certificado (um certificado novo do mesmo `device.key`
-    /// só é avaliado depois da queda de todas as conexões); e o retorno mudo não limpa o `lost_state`, que a
-    /// recusa comum limpava (só o próprio peer o remarca, e a fila vai à caixa postal na desconexão).
+    /// teto ([`MAX_HELD_KEY_PACKAGES`], cheio = reprocessa, como antes); sai em `PeerDisconnected` e no
+    /// `accept` de um convite dele. Limites (auditoria): vale por Peer ID, não por certificado (sem `accept`,
+    /// um certificado novo do mesmo `device.key` só é avaliado depois da queda de todas as conexões); e o
+    /// retorno mudo não limpa o `lost_state`, que a recusa comum limpava (só o próprio peer o remarca, e a
+    /// fila vai à caixa postal na desconexão).
     refused_key_packages: HashSet<PeerId>,
     /// P31 (au, lado `Hello`): quantos `KeyPackage` gerei em resposta a `Hello` de cada peer nesta conexão, até
     /// [`MAX_HELLO_KEY_PACKAGES`]; o excedente é ignorado em silêncio. Em memória, com teto de
@@ -1544,13 +1545,18 @@ impl Chat {
         if self.device.is_revoked(invite.certificate())? {
             return Err(Error::RevokedInvite);
         }
-        let remembered_revoked = self.presented_revoked(&peer)?;
         self.trust(invite.identity().clone())?;
-        // P31 (au5 b): o convite é de um certificado vivo, e o revogado lembrado nesta conexão recusaria o
-        // `Welcome` dele.
-        if remembered_revoked {
+        // P31 (au5 b): outro certificado lembrado nesta conexão, já revogado ou a revogar, recusaria o
+        // `KeyPackage` ou o `Welcome` do convidado, e a recusa anterior de um `KeyPackage` também. O do próprio
+        // convite fica, para o tombstone que chegar depois.
+        if self
+            .hello_certificate
+            .get(&peer)
+            .is_some_and(|certificate| certificate != invite.certificate())
+        {
             self.hello_certificate.remove(&peer);
         }
+        self.refused_key_packages.remove(&peer);
         self.expected.insert(peer, invite.identity().clone());
         // O token do link v3 vai no `Hello` a este peer (e só a ele) até a conversa ficar pronta.
         match invite.token() {
