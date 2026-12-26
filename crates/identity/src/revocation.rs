@@ -21,7 +21,7 @@ pub(crate) const REVOCATION_DOMAIN: &[u8] = b"kin/device-revocation/v1";
 const CERT_HASH_DOMAIN: &[u8] = b"kin/device-revocation-cert-hash/v1";
 
 /// Magic e versão do formato de fio (não entram na assinatura, que tem o seu domínio).
-const MAGIC: &[u8; 3] = b"KRV";
+const MAGIC: &[u8; 3] = b"KRX";
 const VERSION: u8 = 1;
 /// Tipo do emissor na serialização.
 const KIND_MASTER: u8 = 0;
