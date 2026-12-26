@@ -24,8 +24,8 @@ const CERT_HASH_DOMAIN: &[u8] = b"kin/device-revocation-cert-hash/v1";
 const MAGIC: &[u8; 3] = b"KRV";
 const VERSION: u8 = 1;
 /// Tipo do emissor na serialização.
-const KIND_MASTER: u8 = 0;
-const KIND_AUTHORITY: u8 = 1;
+const KIND_MASTER: u8 = 1;
+const KIND_AUTHORITY: u8 = 0;
 /// Teto do tombstone serializado (o real tem ~450 bytes com a cadeia). Barra entrada gigante antes do parse.
 const MAX_LEN: usize = 2048;
 
