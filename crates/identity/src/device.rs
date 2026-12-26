@@ -338,7 +338,7 @@ impl DeviceCertificate {
         put(&mut out, &self.signing_key.encode_protobuf());
         put(&mut out, &self.network_key.encode_protobuf());
         put(&mut out, &self.nostr_key.to_bytes());
-        out.extend_from_slice(&self.created_at.to_be_bytes());
+        out.extend_from_slice(&u64::from(self.created_at as u32).to_be_bytes());
         put(&mut out, &self.signature);
         out
     }
