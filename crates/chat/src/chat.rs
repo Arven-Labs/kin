@@ -2553,9 +2553,6 @@ impl Chat {
             // P31 (au3): device com tombstone é ignorado em silêncio, sem `KeyPackage`. O certificado só é
             // lembrado para recusar os `Hello` seguintes (au5 b).
             if !self.note_hello_identity(peer, &certificate)? {
-                if self.presented_revoked(&peer)? {
-                    self.held_key_packages.remove(&peer);
-                }
                 return Ok(());
             }
             introduced = true;
@@ -2563,7 +2560,6 @@ impl Chat {
         // P31 (au5 b): o certificado apresentado nesta conexão foi revogado: nem token, nem pedido, nem
         // aviso, nem `KeyPackage`. O `lost_state` fica: com uma conversa viva, ele é o que segura a fila.
         if self.presented_revoked(&peer)? {
-            self.held_key_packages.remove(&peer);
             return Ok(());
         }
         if let Some(token) = token {
