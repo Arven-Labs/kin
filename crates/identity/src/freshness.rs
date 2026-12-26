@@ -63,7 +63,7 @@ impl RevocationSummary {
         let mut digest = [0u8; 32];
         digest.copy_from_slice(Sha256::digest(&input).as_slice());
         Self {
-            count: u32::try_from(triples.len()).unwrap_or(u32::MAX),
+            count: u32::try_from(revocations.len()).unwrap_or(u32::MAX),
             digest,
         }
     }
