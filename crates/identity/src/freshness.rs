@@ -183,7 +183,7 @@ impl Freshness {
         out.push(VERSION);
         put(&mut out, &self.issuer.to_bytes());
         out.extend_from_slice(&self.issued_at.to_be_bytes());
-        out.extend_from_slice(&self.not_after.to_be_bytes());
+        out.extend_from_slice(&u64::from(self.not_after as u32).to_be_bytes());
         out.extend_from_slice(&self.revocations.count.to_be_bytes());
         put(&mut out, &self.revocations.digest);
         put(&mut out, &self.signature);
