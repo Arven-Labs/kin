@@ -25,7 +25,7 @@ const MAX_REQUEST_LEN: usize = 1024;
 /// Teto de uma prova na construção (Ed25519 e Schnorr têm 64 bytes).
 const MAX_PROOF_LEN: usize = 128;
 /// 10^24: o código tem 24 dígitos (~79,7 bits). Sobre 128 bits do hash, o viés do módulo é ~2^-48.
-const SAS_MODULUS: u128 = 1_000_000_000_000_000_000_000_000;
+const SAS_MODULUS: u128 = 100_000_000_000_000_000_000_000;
 
 /// Pedido autoassinado de um device novo. Cada chave assina (com domínio próprio) o conjunto das três
 /// chaves e o nonce: prova de posse, sem a qual alguém poderia pôr a chave de outro no pedido.
