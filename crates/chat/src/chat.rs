@@ -2539,16 +2539,16 @@ impl Chat {
             // lembrado para recusar os `Hello` seguintes (au5 b).
             if !self.note_hello_identity(peer, &certificate)? {
                 if self.presented_revoked(&peer)? {
-                    self.release_revoked(&peer);
+                    self.held_key_packages.remove(&peer);
                 }
                 return Ok(());
             }
             introduced = true;
         }
         // P31 (au5 b): o certificado apresentado nesta conexão foi revogado: nem token, nem pedido, nem
-        // aviso, nem `KeyPackage`.
+        // aviso, nem `KeyPackage`. O `lost_state` fica: com uma conversa viva, ele é o que segura a fila.
         if self.presented_revoked(&peer)? {
-            self.release_revoked(&peer);
+            self.held_key_packages.remove(&peer);
             return Ok(());
         }
         if let Some(token) = token {
@@ -2684,13 +2684,6 @@ impl Chat {
         {
             self.hello_certificate.insert(peer, certificate);
         }
-    }
-
-    /// P31 (au5 b): o que esperava por um `peer` revogado (o `KeyPackage` guardado e a marca de estado
-    /// perdido) é solto: guardado, ocuparia vaga até a conexão cair.
-    fn release_revoked(&mut self, peer: &PeerId) {
-        self.held_key_packages.remove(peer);
-        self.lost_state.remove(peer);
     }
 
     /// P31 (au5 b): o certificado que `peer` apresentou nesta conexão tem tombstone? Erro de leitura sobe.
@@ -2845,7 +2838,8 @@ impl Chat {
         match self.presented_revoked(&peer) {
             Ok(false) => {}
             Ok(true) => {
-                self.release_revoked(&peer);
+                self.held_key_packages.remove(&peer);
+                self.lost_state.remove(&peer);
                 return Ok(());
             }
             Err(e) => {
