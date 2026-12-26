@@ -4162,7 +4162,7 @@ impl Chat {
                 .into_iter()
                 .find(|certificate| certificate.network_peer_id() == peer);
             if let Some(certificate) = presented {
-                self.remember_certificate(peer, certificate);
+                let _ = certificate;
             }
         }
         self.expected.remove(&peer);
