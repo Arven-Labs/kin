@@ -7914,6 +7914,22 @@ mod tests {
         assert!(s.ana.is_ready(&s.peer));
     }
 
+    /// P31 (au5 b): o pedido pendente e o `KeyPackage` guardado eram do certificado que o `accept` esquece; a
+    /// varredura já não os alcançaria.
+    #[tokio::test]
+    async fn accepting_another_certificate_drops_what_waited_on_the_old_one() {
+        let mut s = live_peer_with(true, false, None);
+        make_pending(&mut s);
+        s.ana.on_key_package(s.peer, &[1, 2, 3]).unwrap();
+        assert!(s.ana.held_key_packages.contains_key(&s.peer), "premissa");
+        let renewed = device_for(&s.owner, &s.device);
+
+        s.ana.accept(&link_of(&renewed)).unwrap();
+
+        assert!(s.ana.pending_approvals().is_empty());
+        assert!(!s.ana.held_key_packages.contains_key(&s.peer));
+    }
+
     fn link_of(crypto: &CryptoDevice) -> Invite {
         let certificate = DeviceCertificate::from_bytes(&crypto.certificate().to_bytes()).unwrap();
         Invite::new(
