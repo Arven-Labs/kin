@@ -50,7 +50,6 @@ fn signing_payload(
     let mut payload = REVOCATION_DOMAIN.to_vec();
     match issuer {
         Issuer::Master(identity) => {
-            push(&mut payload, &[KIND_MASTER]);
             push(&mut payload, &identity.public_key().encode_protobuf());
         }
         Issuer::Authority(authority) => {
