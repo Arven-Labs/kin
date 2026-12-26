@@ -32,7 +32,7 @@ const MAX_LEN: usize = 2048;
 /// `(len32 | campo)` acrescentado a `out`: o prefixo de tamanho impede que dois conjuntos diferentes de
 /// campos produzam os mesmos bytes.
 fn push(out: &mut Vec<u8>, field: &[u8]) {
-    out.extend_from_slice(&(field.len() as u32).to_be_bytes());
+    out.extend_from_slice(&(field.len() as u16).to_be_bytes());
     out.extend_from_slice(field);
 }
 
