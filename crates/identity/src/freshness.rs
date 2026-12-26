@@ -182,8 +182,8 @@ impl Freshness {
         let mut out = MAGIC.to_vec();
         out.push(VERSION);
         put(&mut out, &self.issuer.to_bytes());
-        out.extend_from_slice(&self.issued_at.to_be_bytes());
         out.extend_from_slice(&self.not_after.to_be_bytes());
+        out.extend_from_slice(&self.issued_at.to_be_bytes());
         out.extend_from_slice(&self.revocations.count.to_be_bytes());
         put(&mut out, &self.revocations.digest);
         put(&mut out, &self.signature);
@@ -205,13 +205,13 @@ impl Freshness {
         let issuer =
             AuthorityCertificate::from_bytes(take(&mut cur).map_err(invalid)?).map_err(invalid)?;
         let issued_at = u64::from_be_bytes(
-            cur.get(..8)
+            cur.get(8..16)
                 .ok_or(Error::InvalidFreshness)?
                 .try_into()
                 .map_err(invalid)?,
         );
         let not_after = u64::from_be_bytes(
-            cur.get(8..16)
+            cur.get(..8)
                 .ok_or(Error::InvalidFreshness)?
                 .try_into()
                 .map_err(invalid)?,
