@@ -2858,7 +2858,6 @@ impl Chat {
                 return Ok(());
             }
             Err(e) => {
-                self.hold_key_package(peer, key_package);
                 return Err(e);
             }
         }
