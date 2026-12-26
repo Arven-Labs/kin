@@ -3395,3 +3395,14 @@ Pedido: "segue a recomendação" da abertura; receita das Sessões 96 e 97, sem 
 
 - **Verificações:** `cargo fmt --check` e o script (`python3 -I`, constantes idênticas às do teste na versão final das constantes) rodaram local; `cargo test` e clippy só no CI. O `Lab` das mutações foi cancelado.
 - **Aprendizado:** teste de ida e volta não vê um erro simétrico (um `as u32` na leitura, um campo little-endian dos dois lados); o vetor vê, desde que o valor use os bytes altos.
+
+### 2026-12-26 — Sessão 100: P31 (ag4), vetor fixo do resumo dos tombstones (1 PR só de teste, 11 mutações; individual)
+
+Pedido: "bora continuar" depois da Sessão 99; o item foi escolhido por mim (era o limite que apontei como o mais importante), então o merge fica para o ok do dono. **Quem usa:** ninguém (motor sem app); não conta para o produto da vez (`anchor`).
+
+- **PR #924** (`p31-ag4-vetor-resumo`, base `5045920`): 2 testes de `RevocationSummary::of` em `format_vectors.rs` (três triplas e nenhum tombstone), o script de vetores estendido e o `PENDING.md`. Nenhum arquivo em `src/`.
+  - `3e34535`: caracterização, sem rodada vermelha. `8889b62` (base das mutações, `CI` verde, run 52006843779).
+  - **Revisor** (`adversarial-reviewer`, sobre `3e34535`): 0 crítico; o vetor de duas triplas deixava passar ordenar ou deduplicar por parte da tripla. Entraram a terceira tripla (só a chave Nostr difere), a repetida com `revoked_at` e `cert_hash` diferentes, e os comentários sobre o efeito de mudar o resumo. O delta (teste e comentários) não foi relido. Sem `security-auditor`: nada de produção mudou.
+- **Mutações** (#925 a #935, fechadas; todas no passo `Tests`, 0 sobreviventes; todos os previstos caíram): domínio (os 2 novos); MLS e rede trocadas, Nostr fora, ordem invertida, sem prefixo de tamanho, ordenar só pela MLS, deduplicar só pela MLS ou por MLS e rede (só o de três triplas); sem ordenar, sem deduplicar e `count` pela entrada (o de três triplas e o unitário antigo).
+  - **Fora da previsão:** um teste do `chat` caiu a mais em cada uma de três (sem ordenar: `broadcasting_a_freshness_proof_stores_it_and_sends_it_to_every_target`; sem deduplicar e `count` pela entrada: `a_reissued_tombstone_of_the_same_device_still_matches_and_counts_once`). Eu só tinha procurado no crate `identity`.
+- **Segue sem vetor:** `KPR` serializado (ag5) e bytes assinados (ag6).
