@@ -5,16 +5,20 @@
 //! Os valores esperados saem de `project/vetores/formatos-identidade.py`, uma segunda implementação
 //! dos formatos (o comando está no cabeçalho; o CI não a roda). Uma queda por mudança de formato
 //! significa, em cada caso: no SAS, as telas de duas versões mostram códigos diferentes; no payload,
-//! a assinatura de uma versão não confere na outra; no `cert_hash`, muda só o registro de qual
-//! certificado foi revogado (quem recebe não o recalcula). Mudança intencional pede domínio ou
-//! versão nova.
+//! a assinatura de uma versão não confere na outra; no `cert_hash`, depende da causa. Se mudou só o
+//! domínio ou o enquadramento do hash, muda só o registro de qual certificado foi revogado (quem
+//! recebe não o recalcula). Se mudaram os bytes do certificado (inclusive o de autoridade, no v4),
+//! versões diferentes deixam de ler o certificado uma da outra, e o já gravado também. Mudança
+//! intencional pede domínio ou versão nova.
 //!
-//! Limites: o `cert_hash` é fixado só para certificado v3 (emissor mestra), e nenhum campo daqui
-//! passa de 255 bytes, então os prefixos de tamanho só têm o byte baixo exercido.
+//! Limites: o `cert_hash` é fixado para os certificados v3 e v4; o v4 passa de 255 bytes, e é o
+//! único campo daqui que exercita mais que o byte baixo de um prefixo de tamanho (o `len32` do
+//! hash). Nenhum vetor cobre os bytes que a mestra ou a autoridade assinam num certificado.
 
 use kin_identity::{
-    AuthorityIdentity, AuthorityKey, DeviceCertificate, IdentityId, IdentityProvider, Issuer,
-    NostrPublicKey, PairRequest, PublicKey, StandaloneIdentity, public_key_from_ed25519,
+    AuthorityCertificate, AuthorityIdentity, AuthorityKey, DeviceCertificate, IdentityId,
+    IdentityProvider, Issuer, NostrPublicKey, PairRequest, PublicKey, StandaloneIdentity,
+    public_key_from_ed25519,
 };
 
 // Sementes e instantes: os mesmos do script.
@@ -41,6 +45,8 @@ const LEADING_ZERO_NONCE: u128 = 0x0102030405060708090a0b0c0d0e0f14;
 const LEADING_ZERO_SAS: &str = "053680-807971-667017-855357";
 const CERT_HASH: &str = "\
     e7e9c4252d59c044ade56fbdc19cb0283c9dc961fb5d3645a712e5c982fb20ce";
+const CERT_HASH_V4: &str = "\
+    a6ebb43ed9855c45b2e579a4aaeb813b7316fa9d6c238c48b09bd41ab7d0a9bd";
 const MASTER_PAYLOAD: &str = "\
     6b696e2f6465766963652d7265766f636174696f6e2f763100000001000000002408011220d04ab2\
     32742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c977873700000020e7e9c4252d59c0\
@@ -101,6 +107,21 @@ fn certificate() -> DeviceCertificate {
     }
 }
 
+/// Certificado v4, o que o pareamento emite, com o certificado de autoridade dentro. As duas
+/// assinaturas são de enchimento, e diferentes entre si.
+fn certificate_v4() -> DeviceCertificate {
+    let chain = AuthorityCertificate {
+        identity: master().id(),
+        authority_key: ed25519_public(AUTHORITY_PUBLIC),
+        created_at: AUTHORITY_CREATED_AT,
+        signature: vec![0x6b; 64],
+    };
+    DeviceCertificate {
+        issuer: Issuer::Authority(Box::new(chain)),
+        ..certificate()
+    }
+}
+
 fn pair_request(nonce: u128) -> PairRequest {
     PairRequest {
         signing_key: ed25519_public(SIGNING_PUBLIC),
@@ -136,6 +157,14 @@ fn the_tombstone_records_the_fixed_certificate_hash() {
         .revoke_device(&certificate(), REVOKED_AT)
         .expect("a própria identidade revoga");
     assert_eq!(tombstone.cert_hash.to_vec(), unhex(CERT_HASH));
+}
+
+#[test]
+fn the_tombstone_records_the_fixed_v4_certificate_hash() {
+    let tombstone = master()
+        .revoke_device(&certificate_v4(), REVOKED_AT)
+        .expect("a própria identidade revoga");
+    assert_eq!(tombstone.cert_hash.to_vec(), unhex(CERT_HASH_V4));
 }
 
 /// A assinatura Ed25519 só confere para a mensagem exata: se o código assinou outros bytes (outro

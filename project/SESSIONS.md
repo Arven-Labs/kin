@@ -3317,3 +3317,28 @@ Pedido: "segue a recomendação" da abertura; plano aprovado em plan mode. **Que
   - **Diferenças da previsão:** M03 não derruba o vetor com zero (a tabela do plano dizia os 2; corrigido antes de publicar). M04 derrubou também um teste da CLI, não previsto: ele usa chaves aleatórias e o código que começa com zero sai com espaço, recusado na confirmação (cerca de 10% das execuções). M13 caiu também num teste antigo não previsto. M15: eu previa testes antigos de ida e volta, e nenhum caiu.
   - Onde um teste antigo já caía (M06, M10, M13), a mutação não mede sozinha o valor dos vetores.
 - **Aprendizado:** vetor fixo vindo de uma segunda implementação prova que o formato não mudou, não que o formato é bom: o script foi escrito lendo o mesmo código. A revisão externa do `KRV` (P31 (ah)) segue aberta.
+
+### 2026-12-26 — Sessão 97: P31 (ag1), vetor fixo do `cert_hash` de certificado v4 (1 PR só de teste, 7 mutações; individual)
+
+Pedido: seguir no kin (a tarefa proposta na abertura); receita da Sessão 96, sem plan mode. **Quem usa:** ninguém (motor sem app); não conta para o produto da vez (`anchor`).
+
+- **PR #871** (`p31-vetor-cert-v4`, base `7b58929`): teste `the_tombstone_records_the_fixed_v4_certificate_hash` e `CERT_HASH_V4`, gerado por `project/vetores/formatos-identidade.py`; assinaturas de enchimento (`0x6B` na autoridade, `0x5A` no device). Nenhum arquivo em `src/`.
+  - `29b9bdc`: teste de caracterização, sem rodada vermelha. `25e3330` (base das mutações, `CI` verde, run 51956605555): cabeçalho corrigido.
+  - Script rodado em `29b9bdc` (`python3 -I`): 13 constantes, todas idênticas às do teste.
+  - **Revisor** (`adversarial-reviewer`, sobre `29b9bdc`; literal no scratchpad, `p31b/relatorio-adversarial.md`): 0 crítico; I1 o cabeçalho minimizava a queda do `cert_hash` (mudar os bytes do certificado quebra a leitura entre versões), corrigido em `25e3330`; I2 registro, feito aqui. S2 aplicado; S1 virou o limite do (ag2). O delta é só comentário e um nome de função auxiliar, sem releitura. Sem `security-auditor`: nada de produção mudou.
+- **Mutações** (#872 a #878, fechadas; todas no passo `Tests`, previsão escrita antes; o teste novo caiu nas 7 e nenhum dos 5 vetores antigos caiu):
+
+| # | Mutação | Testes antigos que caíram junto |
+|---|---|---|
+| m1 | versão do `KDC` 4 → 5 | `an_unknown_version_or_magic_is_refused`, `a_paired_device_belongs_to_the_master`, `a_v4_certificate_survives_serialization_and_starts_with_its_magic`, `the_primary_certifies_the_keys_of_a_valid_request_in_v4` |
+| m2 | magic `KDC` | os 3 últimos da m1 |
+| m3 | versão do `KAUT` | 4 de chave fraca, 2 de `authority::tests`, `freshness::tests::a_non_canonical_encoding_of_a_valid_proof_is_refused` |
+| m4 | magic `KAUT` | `a_damaged_authority_certificate_inside_a_v4_is_refused_on_read`, 4 de chave fraca, 1 de `authority::tests`, o de `freshness::tests` |
+| m5 | identidade e chave de autoridade trocadas no `KAUT` | só o de `freshness::tests` |
+| m6 | `created_at` do `KAUT` little-endian | só o de `freshness::tests` |
+| m7 | `len32` do hash só com o byte baixo | **nenhum** |
+
+  - Só a m7 é pega apenas pelo teste novo. Nas outras 6 um teste antigo já caía, então elas não medem sozinhas o valor do vetor.
+- **Fechamento das mutações:** primeira vez com o `fechar-mutacoes.sh` cancelando os runs (workspace#611): pediu o cancelamento de 7 `Lab` na fila.
+- **Limites:** o vetor não cobre os bytes que a mestra ou a autoridade assinam num certificado, nem a autoridade revogando um v4 (o hash não depende do emissor).
+- **Aprendizado:** um hash sobre os bytes serializados fixa de tabela o formato inteiro do que está dentro (`KDC` e `KAUT`), mas só a escrita, não a leitura.
