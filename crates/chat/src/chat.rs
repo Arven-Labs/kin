@@ -755,7 +755,7 @@ pub struct Chat {
     /// P18 (d): com a aprovação ligada, o token vivo não basta: o convidante confirma cada entrada.
     require_approval: bool,
     /// Pedidos aguardando `approve`/`deny` (peer e identidade do `Hello`), com teto. Em memória; some com a
-    /// conexão.
+    /// conexão ou com a revogação do certificado apresentado.
     pending_approval: HashMap<PeerId, IdentityId>,
     /// Peers cujo pedido eu aprovei nesta conexão: o token deles passa pelo portão.
     approved: HashSet<PeerId>,
@@ -2535,9 +2535,12 @@ impl Chat {
         // Um certificado inválido, ou de outro Peer ID, é recusado inteiro (nem o token vale): quem o manda
         // está forjando ou com defeito.
         if let Some(certificate) = certificate {
-            // P31 (au3): device com tombstone é ignorado em silêncio, sem `KeyPackage` nem identidade
-            // guardada (o portão admitiria o device pela identidade, que continua aceita).
+            // P31 (au3): device com tombstone é ignorado em silêncio, sem `KeyPackage`. O certificado só é
+            // lembrado para recusar os `Hello` seguintes (au5 b).
             if !self.note_hello_identity(peer, &certificate)? {
+                if self.presented_revoked(&peer)? {
+                    self.release_revoked(&peer);
+                }
                 return Ok(());
             }
             introduced = true;
@@ -2545,6 +2548,7 @@ impl Chat {
         // P31 (au5 b): o certificado apresentado nesta conexão foi revogado: nem token, nem pedido, nem
         // aviso, nem `KeyPackage`.
         if self.presented_revoked(&peer)? {
+            self.release_revoked(&peer);
             return Ok(());
         }
         if let Some(token) = token {
@@ -2682,6 +2686,13 @@ impl Chat {
         }
     }
 
+    /// P31 (au5 b): o que esperava por um `peer` revogado (o `KeyPackage` guardado e a marca de estado
+    /// perdido) é solto: guardado, ocuparia vaga até a conexão cair.
+    fn release_revoked(&mut self, peer: &PeerId) {
+        self.held_key_packages.remove(peer);
+        self.lost_state.remove(peer);
+    }
+
     /// P31 (au5 b): o certificado que `peer` apresentou nesta conexão tem tombstone? Erro de leitura sobe.
     fn presented_revoked(&self, peer: &PeerId) -> Result<bool, Error> {
         match self.hello_certificate.get(peer) {
@@ -2713,7 +2724,8 @@ impl Chat {
     }
 
     /// `peer` pode abrir conversa comigo? Nunca, se o certificado que ele apresentou nesta conexão foi
-    /// revogado (P31 au5 b). Senão: sem a exigência, sempre. Com ela, só quem já tem conversa, quem
+    /// revogado (P31 au5 b; com o mapa de 64 cheio ele não é guardado). Senão: sem a exigência, sempre. Com
+    /// ela, só quem já tem conversa, quem
     /// eu discei (por convite ou por `dial` com Peer ID fixado), os devices de uma identidade confiável
     /// (por lista ou pelo certificado autenticado do `Hello`: a minha identidade e as aceitas por `trust`),
     /// ou quem apresentou um token que **ainda** está vivo (outro peer pode tê-lo gastado ou eu o ter
@@ -2828,11 +2840,18 @@ impl Chat {
         if self.refused_key_packages.contains(&peer) {
             return Ok(());
         }
-        // P31 (au5 b): revogado depois do `Hello`: descarta (guardado, ocuparia vaga até a conexão cair).
-        if self.presented_revoked(&peer)? {
-            self.held_key_packages.remove(&peer);
-            self.lost_state.remove(&peer);
-            return Ok(());
+        // P31 (au5 b): revogado depois do `Hello`: descarta. Sem poder ler o store, guarda (como o erro de
+        // leitura do `admits`, abaixo) e sobe o erro.
+        match self.presented_revoked(&peer) {
+            Ok(false) => {}
+            Ok(true) => {
+                self.release_revoked(&peer);
+                return Ok(());
+            }
+            Err(e) => {
+                self.hold_key_package(peer, key_package);
+                return Err(e);
+            }
         }
         // P16: com a conversa antiga e `peer` dizendo que a perdeu, este `KeyPackage` pode substituí-la.
         let replacing = self.lost_state.contains(&peer) && self.conversations.contains_key(&peer);
@@ -2870,7 +2889,7 @@ impl Chat {
             Ok(invite) => invite,
             Err(e) => {
                 // O grupo já está no banco: sem isto, um `KeyPackage` recusado (revogado, identidade errada)
-                // deixaria um grupo órfão por tentativa (P31 am). Provado por `revoked_reopen.rs` (P31 aw): conta `openmls_group_data`.
+                // deixaria um grupo órfão por tentativa (P31 am). Provado por `a_refused_key_package_without_a_hello_leaves_no_group_behind` (P31 aw): conta `openmls_group_data`.
                 if let Err(delete) = conversation.delete() {
                     self.drop_message(peer, delete.into());
                 }
@@ -4127,12 +4146,13 @@ impl Chat {
             && self.connected.contains(&peer)
             && let Some(conversation) = self.conversations.get(&peer)
         {
-            let revoked = conversation
+            // Sem perguntar ao store de novo: `presented_revoked` pergunta a cada uso e falha fechado.
+            let presented = conversation
                 .peer_certificates()
                 .unwrap_or_default()
                 .into_iter()
-                .find(|certificate| matches!(self.device.is_revoked(certificate), Ok(true)));
-            if let Some(certificate) = revoked {
+                .find(|certificate| certificate.network_peer_id() == peer);
+            if let Some(certificate) = presented {
                 self.remember_certificate(peer, certificate);
             }
         }
@@ -4973,11 +4993,17 @@ impl Chat {
         if !self.connected.contains(&peer) || is_welcome != self.conversations.contains_key(&peer) {
             return;
         }
-        // P31 (au5 b): o `KeyPackage` não volta a quem foi revogado depois dele; sem saber, não reenvia.
-        if matches!(envelope, Envelope::KeyPackage(_))
-            && !matches!(self.presented_revoked(&peer), Ok(false))
-        {
-            return;
+        // P31 (au5 b): o `KeyPackage` não volta a quem foi revogado depois dele; sem saber, não reenvia e
+        // avisa.
+        if matches!(envelope, Envelope::KeyPackage(_)) {
+            match self.presented_revoked(&peer) {
+                Ok(false) => {}
+                Ok(true) => return,
+                Err(e) => {
+                    self.drop_message(peer, e);
+                    return;
+                }
+            }
         }
         let retries = self
             .handshake_retries

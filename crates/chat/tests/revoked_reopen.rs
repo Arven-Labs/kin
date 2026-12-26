@@ -322,9 +322,9 @@ async fn an_accepted_key_package_leaves_the_group_in_the_database() {
 }
 
 /// P31 (aw): o `KeyPackage` de um device revogado não abre conversa nem deixa grupo no banco. Desde o
-/// P31 (au5 b) o `Hello` dele, revogado, é lembrado e a recusa vem antes de o grupo ser criado; a prova do
-/// `delete` (recusa depois do grupo) é `a_refused_key_package_without_a_hello_leaves_no_group_behind`, em
-/// `chat.rs`.
+/// P31 (au5 b) o `Hello` dele, revogado, é lembrado e a recusa costuma vir antes de o grupo ser criado (se o
+/// `KeyPackage` chegar primeiro, o grupo é criado e apagado); a prova do `delete` é
+/// `a_refused_key_package_without_a_hello_leaves_no_group_behind`, em `chat.rs`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_key_package_leaves_no_group_in_the_database() {
     let (rows, connected) = key_package_flow(true).await;
