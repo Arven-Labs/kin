@@ -1553,7 +1553,7 @@ impl Chat {
         if self
             .hello_certificate
             .get(&peer)
-            .is_some_and(|certificate| certificate != invite.certificate())
+            .is_some_and(|certificate| certificate == invite.certificate())
         {
             self.hello_certificate.remove(&peer);
             self.held_key_packages.remove(&peer);
