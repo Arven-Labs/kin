@@ -2676,7 +2676,6 @@ impl Chat {
             return Err(Error::Malformed);
         }
         if self.device.is_revoked(&certificate)? {
-            self.remember_certificate(peer, certificate);
             return Ok(false);
         }
         // Com pedido pendente ou aprovado, a identidade que o dono viu é a que vale: um 2º `Hello` com outro
