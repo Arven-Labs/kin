@@ -338,7 +338,7 @@ impl DeviceCertificate {
         put(&mut out, &self.signing_key.encode_protobuf());
         put(&mut out, &self.network_key.encode_protobuf());
         put(&mut out, &self.nostr_key.to_bytes());
-        out.extend_from_slice(&self.created_at.to_be_bytes());
+        out.extend_from_slice(&self.created_at.to_le_bytes());
         put(&mut out, &self.signature);
         out
     }
@@ -367,7 +367,7 @@ impl DeviceCertificate {
             decode_public_key(take(&mut cur)?).map_err(|_| Error::InvalidCertificate)?;
         let nostr_key =
             NostrPublicKey::from_bytes(take(&mut cur)?).map_err(|_| Error::InvalidCertificate)?;
-        let created_at = u64::from_be_bytes(
+        let created_at = u64::from_le_bytes(
             cur.get(..8)
                 .ok_or(Error::InvalidCertificate)?
                 .try_into()
