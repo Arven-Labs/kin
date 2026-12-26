@@ -7888,6 +7888,30 @@ mod tests {
         assert!(!s.ana.is_ready(&s.peer));
     }
 
+    /// P31 (au5 b): aceitar o convite de um certificado vivo esquece o revogado lembrado na conexão. Sem
+    /// isso o `Welcome` dele seria ignorado, e o que o outro lado mandasse se perderia.
+    #[tokio::test]
+    async fn accepting_a_live_invite_forgets_the_revoked_certificate() {
+        let mut s = live_peer(true);
+        hello_then_revoke(&mut s);
+        let renewed = device_for(&s.owner, &s.device);
+        let certificate =
+            DeviceCertificate::from_bytes(&renewed.certificate().to_bytes()).unwrap();
+        let link = Invite::new(
+            certificate,
+            vec!["/ip4/203.0.113.1/tcp/1".parse::<Multiaddr>().unwrap()],
+        );
+
+        s.ana.accept(&link).unwrap();
+
+        let mut theirs = Conversation::create(&renewed).unwrap();
+        let invite = theirs
+            .invite(&s.ana.device.key_package().unwrap(), &Expected::default())
+            .unwrap();
+        s.ana.on_welcome(s.peer, &invite.welcome).unwrap();
+        assert!(s.ana.is_ready(&s.peer));
+    }
+
     /// P31 (aw), caracterização: sem `Hello`, o `KeyPackage` revogado chega ao `invite`, é recusado depois de
     /// o grupo ser criado, e o grupo não fica órfão no banco. (Com `Hello`, `admits` recusa antes do grupo.)
     #[tokio::test]
