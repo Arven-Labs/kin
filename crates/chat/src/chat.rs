@@ -1559,7 +1559,6 @@ impl Chat {
             self.held_key_packages.remove(&peer);
             self.forget_approval(&peer);
         }
-        self.refused_key_packages.remove(&peer);
         self.expected.insert(peer, invite.identity().clone());
         // O token do link v3 vai no `Hello` a este peer (e só a ele) até a conversa ficar pronta.
         match invite.token() {
