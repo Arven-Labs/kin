@@ -1556,7 +1556,6 @@ impl Chat {
             .is_some_and(|certificate| certificate != invite.certificate())
         {
             self.hello_certificate.remove(&peer);
-            self.held_key_packages.remove(&peer);
             self.forget_approval(&peer);
         }
         self.refused_key_packages.remove(&peer);
