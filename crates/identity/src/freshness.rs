@@ -74,7 +74,6 @@ fn key_triple(revocation: &DeviceRevocation) -> Vec<u8> {
     let mut triple = Vec::new();
     push(&mut triple, &revocation.signing_key.encode_protobuf());
     push(&mut triple, &revocation.network_key.encode_protobuf());
-    push(&mut triple, &revocation.nostr_key.to_bytes());
     triple
 }
 
