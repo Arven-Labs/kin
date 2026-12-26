@@ -134,5 +134,5 @@ O auditor **não** achou bypass do portão: `on_hello`, `on_key_package` e `on_w
 
 - **Muda o que as seções acima dizem de `hello_identity`:** o campo agora é `hello_certificate` e guarda o certificado inteiro. `admits`, `on_hello`, `on_key_package`, `approve` e o reenvio perguntam ao store de tombstones se ele foi revogado (`presented_revoked`); erro de leitura falha fechado. Motivo: o tombstone pode chegar depois do `Hello`.
 - **Descartado:** apagar a entrada quando o tombstone chega. O tombstone vale por identidade e três chaves, o mapa por Peer ID; a tentativa anterior derrubou a admissão de outro device.
-- **`accept` (decisão do dono, 2026-12-26):** aceitar o convite de **outro** certificado do mesmo Peer ID esquece o lembrado, o pedido e o `KeyPackage` dele, e a recusa de `KeyPackage` da conexão. O do próprio convite continua lembrado. Alternativa descartada pelo dono: deixar como limite escrito.
+- **`accept` (decisão do dono, 2026-12-26):** aceitar o convite de **outro** certificado do mesmo Peer ID esquece o lembrado, o pedido e o `KeyPackage` dele. O do próprio convite continua lembrado. Todo `accept` limpa a recusa de `KeyPackage` da conexão. Alternativa descartada pelo dono: deixar como limite escrito.
 - **Limites:** em `PENDING.md`, P31 (au5).
