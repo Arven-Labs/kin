@@ -210,8 +210,8 @@ authority_payload = revocation_payload(
 # --- Formatos serializados (P31 (ag3)): o que `to_bytes` grava e `from_bytes` lê ---
 #
 # Certificados v3 (`certificate`), v4 (`certificate_v4`) e de autoridade (`authority_certificate`,
-# `KAUT`) são os de cima. A prova de frescor (`KFR`) e o tombstone no fio (`KRV`) vêm aqui, com as
-# mesmas assinaturas de enchimento (ler não as confere), uma diferente por formato.
+# `KAUT`) são os de cima. A prova de frescor (`KFR`) e o tombstone no fio (`KRV`) vêm aqui, também
+# com assinatura de enchimento (ler não a confere), de valor diferente em cada formato.
 
 ISSUED_AT = 0x3132333435363738
 NOT_AFTER = 0x4142434445464748

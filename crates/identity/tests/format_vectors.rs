@@ -1,8 +1,10 @@
 //! Vetores fixos de formato (P31 (i) e (ag)): o código de comparação do pareamento, o `cert_hash`
 //! do tombstone, os bytes que o emissor do tombstone assina e a serialização dos certificados (v3,
 //! v4 e `KAUT`), da prova de frescor (`KFR`) e do tombstone (`KRV`). Antes deles, mudar o domínio
-//! do SAS ou o do `cert_hash`, a ordem dos campos (na escrita e na leitura juntas) ou usar um
-//! módulo menor passava pela suíte.
+//! do SAS ou o do `cert_hash`, a ordem dos campos do certificado de device (na escrita e na leitura
+//! juntas) ou usar um módulo menor passava pela suíte. No `KAUT`, no `KFR` e no `KRV` a ordem já
+//! era presa pelos testes de forma canônica; os vetores acrescentam os valores que eles não
+//! exercem, como instantes acima de 32 bits e a contagem.
 //!
 //! Os valores esperados saem de `project/vetores/formatos-identidade.py`, uma segunda implementação
 //! dos formatos (o comando está no cabeçalho; o CI não a roda). Uma queda por mudança de formato
@@ -11,12 +13,15 @@
 //! domínio ou o enquadramento do hash, muda só o registro de qual certificado foi revogado (quem
 //! recebe não o recalcula). Se mudaram os bytes do certificado (inclusive o de autoridade, no v4),
 //! versões diferentes deixam de ler o certificado uma da outra, e o já gravado também. Mudança
-//! intencional pede domínio ou versão nova.
+//! intencional pede domínio ou versão nova. Na prova de frescor e no tombstone serializados, a
+//! queda quer dizer que outra versão recusa o que esta emite, e que o já gravado deixa de ser lido.
 //!
 //! Limites: o `cert_hash` é fixado para os certificados v3 e v4; o v4 passa de 255 bytes, e é o
 //! único campo daqui que exercita mais que o byte baixo de um prefixo de tamanho (o `len32` do
 //! hash). Os vetores serializados usam assinaturas de enchimento (ler não as confere): nenhum vetor
 //! cobre os bytes que a mestra ou a autoridade assinam num certificado ou numa prova de frescor.
+//! O `digest` da prova também é de enchimento: o cálculo do resumo dos tombstones
+//! (`RevocationSummary::of`) não tem vetor, nem o pedido de pareamento (`KPR`) serializado.
 
 use kin_identity::{
     AuthorityCertificate, AuthorityIdentity, AuthorityKey, DeviceCertificate, DeviceRevocation,
