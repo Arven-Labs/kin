@@ -335,8 +335,8 @@ impl DeviceCertificate {
                 put(&mut out, &authority.to_bytes());
             }
         }
-        put(&mut out, &self.signing_key.encode_protobuf());
         put(&mut out, &self.network_key.encode_protobuf());
+        put(&mut out, &self.signing_key.encode_protobuf());
         put(&mut out, &self.nostr_key.to_bytes());
         out.extend_from_slice(&self.created_at.to_be_bytes());
         put(&mut out, &self.signature);
@@ -361,9 +361,9 @@ impl DeviceCertificate {
                 Issuer::Master(IdentityId::new(identity).map_err(|_| Error::InvalidCertificate)?)
             }
         };
-        let signing_key =
-            decode_public_key(take(&mut cur)?).map_err(|_| Error::InvalidCertificate)?;
         let network_key =
+            decode_public_key(take(&mut cur)?).map_err(|_| Error::InvalidCertificate)?;
+        let signing_key =
             decode_public_key(take(&mut cur)?).map_err(|_| Error::InvalidCertificate)?;
         let nostr_key =
             NostrPublicKey::from_bytes(take(&mut cur)?).map_err(|_| Error::InvalidCertificate)?;
