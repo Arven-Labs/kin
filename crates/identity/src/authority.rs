@@ -20,7 +20,7 @@ use crate::{
 pub(crate) const AUTHORITY_DOMAIN: &[u8] = b"kin/authority-cert/v1";
 
 /// Magic e versão do arquivo `authority.cert` (não entram na assinatura, que tem o seu domínio).
-const FILE_MAGIC: &[u8; 4] = b"KAUT";
+const FILE_MAGIC: &[u8; 4] = b"KAUX";
 const FILE_VERSION: u8 = 1;
 
 /// Chave de autoridade (Ed25519): faz o trabalho diário no primário enquanto a mestra fica fria.
