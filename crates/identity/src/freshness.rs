@@ -55,7 +55,7 @@ impl RevocationSummary {
         // Ordenada e sem repetição: a mesma lista em outra ordem, ou com o mesmo tombstone duas vezes, dá o
         // mesmo resumo (o store guarda uma linha por tripla).
         triples.sort();
-        triples.dedup();
+        triples.dedup_by_key(|t| t[..40].to_vec());
         let mut input = SUMMARY_DOMAIN.to_vec();
         for triple in &triples {
             push(&mut input, triple);
