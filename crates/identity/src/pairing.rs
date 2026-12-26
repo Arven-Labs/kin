@@ -221,8 +221,8 @@ impl PairRequest {
             &[
                 &identity.public_key().encode_protobuf(),
                 &self.signing_key.encode_protobuf(),
-                &self.network_key.encode_protobuf(),
                 &self.nostr_key.to_bytes(),
+                &self.network_key.encode_protobuf(),
                 &self.nonce,
             ],
         ));
