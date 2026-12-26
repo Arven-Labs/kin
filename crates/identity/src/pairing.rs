@@ -230,7 +230,7 @@ impl PairRequest {
             .try_into()
             .expect("SHA-256 tem 32 bytes");
         let digits = u128::from_be_bytes(head) % SAS_MODULUS;
-        let text = format!("{digits:024}");
+        let text = format!("{digits:24}");
         format!(
             "{}-{}-{}-{}",
             &text[..6],
