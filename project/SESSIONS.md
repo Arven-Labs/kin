@@ -3366,3 +3366,32 @@ Pedido: seguir no kin e fechar o P31 (au5 b), com plan mode. **Quem usa:** ningu
 
 - **Não verificado:** o `held_key_packages.remove` de um só retorno do `on_hello`; `lost_state.remove` reposto no 2º retorno; o teto de 64 em `remember_certificate`; o filtro por Peer ID no `drop_peer`; `forget_approval` trocado por `pending_approval.remove` no `accept` (nenhum teste monta `approved` antes); os limites do P31 (au5) no `PENDING.md`, só por leitura. Só `cargo fmt` rodou local.
 - **Aprendizado:** estado guardado por Peer ID e conferido por certificado precisa de resposta para cada ordem de eventos (aceitar antes ou depois do tombstone), não só para a ordem do cenário que originou o item.
+
+### 2026-12-26 — Sessão 99: P31 (ag3), vetores fixos dos formatos serializados (1 PR só de teste, 18 mutações; individual)
+
+Pedido: "segue a recomendação" da abertura; receita das Sessões 96 e 97, sem plan mode. **Quem usa:** ninguém (motor sem app); não conta para o produto da vez (`anchor`).
+
+- **PR #905** (`p31-ag3-vetores-formatos`, base `629e0b4`): 6 testes em `crates/identity/tests/format_vectors.rs` (certificado v3 e v4, `KAUT`, `KFR`, `KRV` mestra e autoridade), cada um conferindo escrita e leitura; `project/vetores/formatos-identidade.py` estendido; ADR 0022 e `PENDING.md`. Nenhum arquivo em `src/`.
+  - `2799e0d`: teste de caracterização, sem rodada vermelha. `aa4a289` (base das mutações, `CI` verde, run 51998160353): cabeçalho corrigido. O `CI` de `2799e0d` foi cancelado pelo push seguinte.
+  - **Revisor** (`adversarial-reviewer`, sobre `2799e0d`): 0 crítico, 4 importantes, 5 sugestões; nenhum falso verde. O cabeçalho dizia que a troca de ordem passava pela suíte, o que era falso para `KAUT`, `KFR` e `KRV`; as mutações óbvias caíam também em testes antigos (entraram m14 a m18). Sem `security-auditor`: nada de produção mudou. O delta (comentários e docs) não foi relido.
+  - **Não aplicado:** vetor do resumo dos tombstones e do `KPR` (ag4, ag5), bytes assinados (ag6), assinaturas com bytes distintos.
+- **Mutações** (#906 a #923, fechadas; base `aa4a289`, previsão escrita antes; todas no passo `Tests`, 0 sobreviventes, cada uma exatamente nos testes previstos):
+
+| # | Mutação | Testes que caíram |
+|---|---|---|
+| m01, m02 | chaves MLS e rede trocadas no certificado; `created_at` little-endian | v3, v4, os 2 de `cert_hash`, os 2 de payload |
+| m03 | magic `KDC` | v4, `cert_hash` v4 e 3 antigos |
+| m04, m05 | identidade e autoridade trocadas no `KAUT`; `created_at` little-endian | `KAUT`, v4, `KFR`, `KRV` de autoridade, `cert_hash` v4, 1 antigo de `freshness` |
+| m06 | magic `KAUT` | os mesmos e 6 antigos |
+| m07 | `issued_at` e `not_after` trocados | `KFR` e 1 antigo |
+| m08 | `count` little-endian | só `KFR` |
+| m09 | magic `KFR` | `KFR` e 2 antigos |
+| m10, m11 | chaves trocadas no `KRV`; `revoked_at` little-endian | os 2 `KRV` e 1 antigo |
+| m12, m13 | magic `KRV`; bytes de tipo trocados | os 2 `KRV` (m13 também os 2 de payload) e 3 antigos |
+| m14, m15 | `issued_at` e `not_after` cortados em 32 bits na escrita | só `KFR` |
+| m16 | `revoked_at` cortado em 32 bits na escrita do `KRV` | só os 2 `KRV` |
+| m17 | `created_at` do certificado cortado em 32 bits na leitura | só v3 e v4 |
+| m18 | `created_at` do `KAUT` cortado em 32 bits na leitura | só os novos: `KAUT`, v4, `KFR`, `KRV` de autoridade |
+
+- **Verificações:** `cargo fmt --check` e o script (`python3 -I`, constantes idênticas às do teste na versão final das constantes) rodaram local; `cargo test` e clippy só no CI. O `Lab` das mutações foi cancelado.
+- **Aprendizado:** teste de ida e volta não vê um erro simétrico (um `as u32` na leitura, um campo little-endian dos dois lados); o vetor vê, desde que o valor use os bytes altos.
