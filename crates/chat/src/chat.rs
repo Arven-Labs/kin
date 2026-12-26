@@ -705,10 +705,12 @@ pub struct Chat {
     /// Peers que apresentaram, no `Hello`, um token vivo de convite meu. O token só é gasto em `ready`.
     /// Em memória: cai com a conexão, e o `Hello` seguinte o apresenta de novo.
     admitted: HashMap<PeerId, [u8; 16]>,
-    /// Identidade de quem se apresentou no `Hello` com um certificado cuja cadeia confere e cujo Peer ID de
-    /// rede é o da conexão (P18 PR 3, ADR 0039). É por ela que o portão admite a minha identidade e as
-    /// aceitas por `trust`, sem token. Em memória: cai com a conexão e a conversa pronta.
-    hello_identity: HashMap<PeerId, IdentityId>,
+    /// Certificado que o `Hello` desta conexão apresentou, com a cadeia conferida e o Peer ID de rede igual
+    /// ao da conexão (P18 PR 3, ADR 0039). É pela identidade dele que o portão admite a minha identidade e as
+    /// aceitas por `trust`, sem token. Guarda o certificado inteiro porque o tombstone pode chegar depois
+    /// (P31 au5 b): `presented_revoked` o reconfere a cada uso. Em memória: cai com a conexão e a conversa
+    /// pronta.
+    hello_certificate: HashMap<PeerId, DeviceCertificate>,
     /// Peers que disseram no `Hello` que **não** têm a conversa que eu tenho com eles (P16): o `KeyPackage`
     /// ou o `Welcome` deles pode, então, substituir a conversa antiga (só com a mesma identidade). Em
     /// memória: cai com a conexão e a conversa pronta.
@@ -1099,7 +1101,7 @@ impl Chat {
             require_invite: false,
             hello_tokens: HashMap::new(),
             admitted: HashMap::new(),
-            hello_identity: HashMap::new(),
+            hello_certificate: HashMap::new(),
             lost_state: HashSet::new(),
             hello_pending: HashSet::new(),
             reset_done: HashSet::new(),
@@ -1321,9 +1323,10 @@ impl Chat {
     /// Aprova o pedido pendente de `peer` e retoma o handshake: com o `KeyPackage` dele guardado (eu de menor
     /// Peer ID) a conversa nasce agora; sendo eu o de maior Peer ID, mando o meu `KeyPackage`, que não saiu
     /// enquanto o pedido esperava. `Ok(false)` se `peer` não tem pedido pendente ou o token dele já não vale
-    /// (gasto por outro, revogado): nada é aprovado.
+    /// (gasto por outro, revogado) ou o certificado apresentado foi revogado: nada é aprovado.
     pub fn approve(&mut self, peer: PeerId) -> Result<bool, Error> {
-        if !self.pending_approval.contains_key(&peer) {
+        // P31 (au5 b): revogado não é aprovado; a pergunta vem antes de consumir o pedido (erro de leitura).
+        if !self.pending_approval.contains_key(&peer) || self.presented_revoked(&peer)? {
             return Ok(false);
         }
         let live = match self.admitted.get(&peer) {
@@ -2298,7 +2301,7 @@ impl Chat {
                 self.retry.remove(&peer);
                 // O token apresentado vale por conexão: o `Hello` seguinte o apresenta de novo.
                 self.admitted.remove(&peer);
-                self.hello_identity.remove(&peer);
+                self.hello_certificate.remove(&peer);
                 self.lost_state.remove(&peer);
                 // Discar vale para esta conexão: se não virou conversa, a permissão não fica aberta
                 // para o peer me discar depois (auditoria, baixo 3). Com conversa, `admits` já passa.
@@ -2539,6 +2542,11 @@ impl Chat {
             }
             introduced = true;
         }
+        // P31 (au5 b): o certificado apresentado nesta conexão foi revogado: nem token, nem pedido, nem
+        // aviso, nem `KeyPackage`.
+        if self.presented_revoked(&peer)? {
+            return Ok(());
+        }
         if let Some(token) = token {
             self.note_invite_token(peer, token)?;
         }
@@ -2636,10 +2644,11 @@ impl Chat {
 
     /// O `Hello` de `peer` trouxe `certificate`. Só vale se a cadeia confere (`verify`) e o Peer ID de rede
     /// certificado é o da conexão, que o libp2p já autenticou: sem isso, qualquer um repetiria o certificado
-    /// de uma identidade confiável. Guarda a identidade para o portão (`admits`).
+    /// de uma identidade confiável. Guarda o certificado para o portão (`admits`).
     ///
-    /// Devolve `false` se o certificado tem tombstone (P31 au3): nada é guardado e o chamador ignora o
-    /// `Hello`. Erro de leitura do store falha fechado (`Err`). A revogação também é conferida depois, no
+    /// Devolve `false` se o certificado tem tombstone (P31 au3): o chamador ignora o `Hello`, e o certificado
+    /// só é lembrado se não havia outro (au5 b), para o `Hello` seguinte, sem certificado, também ser
+    /// recusado. Erro de leitura do store falha fechado (`Err`). A revogação também é conferida depois, no
     /// `Conversation::invite`/`join`.
     fn note_hello_identity(&mut self, peer: PeerId, certificate: &[u8]) -> Result<bool, Error> {
         let certificate =
@@ -2648,6 +2657,7 @@ impl Chat {
             return Err(Error::Malformed);
         }
         if self.device.is_revoked(&certificate)? {
+            self.remember_certificate(peer, certificate);
             return Ok(false);
         }
         // Com pedido pendente ou aprovado, a identidade que o dono viu é a que vale: um 2º `Hello` com outro
@@ -2655,13 +2665,29 @@ impl Chat {
         if self.pending_approval.contains_key(&peer) || self.approved.contains(&peer) {
             return Ok(true);
         }
-        if self.hello_identity.contains_key(&peer)
-            || self.hello_identity.len() < MAX_HELD_KEY_PACKAGES
+        if self.hello_certificate.contains_key(&peer)
+            || self.hello_certificate.len() < MAX_HELD_KEY_PACKAGES
         {
-            self.hello_identity
-                .insert(peer, certificate.identity().clone());
+            self.hello_certificate.insert(peer, certificate);
         }
         Ok(true)
+    }
+
+    /// Guarda (com teto) o certificado revogado de `peer`, sem substituir o que já está lá.
+    fn remember_certificate(&mut self, peer: PeerId, certificate: DeviceCertificate) {
+        if !self.hello_certificate.contains_key(&peer)
+            && self.hello_certificate.len() < MAX_HELD_KEY_PACKAGES
+        {
+            self.hello_certificate.insert(peer, certificate);
+        }
+    }
+
+    /// P31 (au5 b): o certificado que `peer` apresentou nesta conexão tem tombstone? Erro de leitura sobe.
+    fn presented_revoked(&self, peer: &PeerId) -> Result<bool, Error> {
+        match self.hello_certificate.get(peer) {
+            Some(certificate) => Ok(self.device.is_revoked(certificate)?),
+            None => Ok(false),
+        }
     }
 
     /// O `Hello` de `peer` trouxe `token`. Se é de um convite meu ainda vivo: quem **já é contato** (já tem
@@ -2686,18 +2712,22 @@ impl Chat {
         Ok(())
     }
 
-    /// `peer` pode abrir conversa comigo? Sem a exigência, sempre. Com ela, só quem já tem conversa, quem
+    /// `peer` pode abrir conversa comigo? Nunca, se o certificado que ele apresentou nesta conexão foi
+    /// revogado (P31 au5 b). Senão: sem a exigência, sempre. Com ela, só quem já tem conversa, quem
     /// eu discei (por convite ou por `dial` com Peer ID fixado), os devices de uma identidade confiável
     /// (por lista ou pelo certificado autenticado do `Hello`: a minha identidade e as aceitas por `trust`),
     /// ou quem apresentou um token que **ainda** está vivo (outro peer pode tê-lo gastado ou eu o ter
     /// revogado desde o `Hello`).
     fn admits(&self, peer: &PeerId) -> Result<bool, Error> {
+        if self.presented_revoked(peer)? {
+            return Ok(false);
+        }
         if !self.require_invite
             || self.knows(peer)
             || self
-                .hello_identity
+                .hello_certificate
                 .get(peer)
-                .is_some_and(|identity| self.is_trusted(identity))
+                .is_some_and(|certificate| self.is_trusted(certificate.identity()))
         {
             return Ok(true);
         }
@@ -2726,7 +2756,9 @@ impl Chat {
         }
         let (Some(token), Some(identity)) = (
             self.admitted.get(&peer).copied(),
-            self.hello_identity.get(&peer).cloned(),
+            self.hello_certificate
+                .get(&peer)
+                .map(|certificate| certificate.identity().clone()),
         ) else {
             return false;
         };
@@ -2769,9 +2801,11 @@ impl Chat {
     /// um certificado de outra identidade (auditoria, médio 1). A revogação é conferida no `credential::verify`
     /// que o `invite`/`join` fazem sobre esse mesmo certificado.
     fn expected_identity(&self, peer: &PeerId) -> Option<&IdentityId> {
-        self.expected
-            .get(peer)
-            .or_else(|| self.hello_identity.get(peer))
+        self.expected.get(peer).or_else(|| {
+            self.hello_certificate
+                .get(peer)
+                .map(DeviceCertificate::identity)
+        })
     }
 
     /// Guarda (com teto) o `KeyPackage` de `peer` até chegar o `Hello` que o torna utilizável: o `Hello` e o
@@ -2792,6 +2826,12 @@ impl Chat {
         }
         // P31 (au): já recusado por revogação nesta conexão: nada de grupo no banco nem de outro `Dropped`.
         if self.refused_key_packages.contains(&peer) {
+            return Ok(());
+        }
+        // P31 (au5 b): revogado depois do `Hello`: descarta (guardado, ocuparia vaga até a conexão cair).
+        if self.presented_revoked(&peer)? {
+            self.held_key_packages.remove(&peer);
+            self.lost_state.remove(&peer);
             return Ok(());
         }
         // P16: com a conversa antiga e `peer` dizendo que a perdeu, este `KeyPackage` pode substituí-la.
@@ -3680,7 +3720,7 @@ impl Chat {
         // `Hello`, para um handshake que falha no meio não queimar o link de quem convidei.
         self.hello_tokens.remove(&peer);
         self.held_key_packages.remove(&peer);
-        self.hello_identity.remove(&peer);
+        self.hello_certificate.remove(&peer);
         self.dialed.remove(&peer);
         self.forget_approval(&peer);
         self.lost_state.remove(&peer);
@@ -3956,6 +3996,30 @@ impl Chat {
             }
         }
         self.forget_revoked_listed_devices();
+        self.forget_revoked_requests();
+    }
+
+    /// P31 (au5 b): o pedido de entrada (P18 d), a aprovação e o `KeyPackage` guardado de um certificado
+    /// revogado saem. Um erro de leitura do store não esquece e vira `Dropped`; a próxima varredura repete.
+    fn forget_revoked_requests(&mut self) {
+        let waiting: HashSet<PeerId> = self
+            .pending_approval
+            .keys()
+            .chain(self.approved.iter())
+            .chain(self.held_key_packages.keys())
+            .copied()
+            .collect();
+        for peer in waiting {
+            match self.presented_revoked(&peer) {
+                Ok(true) => {
+                    self.pending_approval.remove(&peer);
+                    self.approved.remove(&peer);
+                    self.held_key_packages.remove(&peer);
+                }
+                Ok(false) => {}
+                Err(e) => self.drop_message(peer, e),
+            }
+        }
     }
 
     /// P31 (au5 c, d): o device revogado que só está listado (`household`, `contact_devices`), sem conversa,
@@ -4057,6 +4121,21 @@ impl Chat {
         // tenta de novo) e nada foi esquecido ainda. É outro arquivo SQLite, então não há atomicidade com o
         // banco do `crypto`: por isso a ordem, e não uma transação.
         let failed = self.outbox.forget_peer(&peer)?;
+        // P31 (au5 b): a conversa que nasceu nesta conexão apagou o certificado do `Hello`. Repõe o revogado
+        // antes de ela sumir, para o `Hello` seguinte, sem certificado, ser recusado.
+        if matches!(reason, Reason::Revoked)
+            && self.connected.contains(&peer)
+            && let Some(conversation) = self.conversations.get(&peer)
+        {
+            let revoked = conversation
+                .peer_certificates()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|certificate| matches!(self.device.is_revoked(certificate), Ok(true)));
+            if let Some(certificate) = revoked {
+                self.remember_certificate(peer, certificate);
+            }
+        }
         self.expected.remove(&peer);
         self.future.remove(&peer);
         self.handshake_retries.retain(|(p, _), _| *p != peer);
@@ -4892,6 +4971,12 @@ impl Chat {
         // par, o grupo some e o convite não vale mais).
         let is_welcome = matches!(envelope, Envelope::Welcome(_));
         if !self.connected.contains(&peer) || is_welcome != self.conversations.contains_key(&peer) {
+            return;
+        }
+        // P31 (au5 b): o `KeyPackage` não volta a quem foi revogado depois dele; sem saber, não reenvia.
+        if matches!(envelope, Envelope::KeyPackage(_))
+            && !matches!(self.presented_revoked(&peer), Ok(false))
+        {
             return;
         }
         let retries = self
@@ -7235,10 +7320,10 @@ mod tests {
 
     /// P31 (au3): a recusa do `Hello` COM certificado revogado não depende do portão. Com `require_invite`
     /// desligado (o portão não recusaria por "sem identidade"), o device revogado também não recebe
-    /// `KeyPackage`. Limites abertos, sem teste (PENDING P31 au5): um `Hello` SEM certificado ainda recebe
-    /// (não dá para saber qual device é) com o portão desligado, ou ligado e o device em `knows` só por
-    /// `dialed`, ou com a identidade deixada por um `Hello` vivo anterior ao tombstone. Listado e `expected`
-    /// estão fechados (P31 au5 c, d), exceto o peer em recuperação (P9 c), que mantém o pino até
+    /// `KeyPackage`. Limite aberto, sem teste (PENDING P31 au5 a): numa conexão nova, um `Hello` SEM
+    /// certificado ainda recebe (não dá para saber qual device é) com o portão desligado, ou ligado e o device
+    /// em `knows` só por `dialed`. Na mesma conexão do certificado está fechado (P31 au5 b). Listado e
+    /// `expected` estão fechados (P31 au5 c, d), exceto o peer em recuperação (P9 c), que mantém o pino até
     /// `RECOVERING_TTL`.
     #[tokio::test]
     async fn a_hello_from_a_revoked_device_gets_no_key_package_with_the_gate_off() {
@@ -10497,7 +10582,7 @@ mod tests {
         );
     }
 
-    /// P34: o teto de peers avisados vale; acima dele, recusa sem aviso (como `hello_identity`).
+    /// P34: o teto de peers avisados vale; acima dele, recusa sem aviso (como `hello_certificate`).
     #[tokio::test]
     async fn the_announced_set_is_capped() {
         let mut ana = chat(&StandaloneIdentity::generate(), &DeviceKey::generate());
@@ -10533,11 +10618,16 @@ mod tests {
 
         let forged = bia.on_hello(PeerId::random(), None, Some(certificate.to_bytes()), None);
         assert!(matches!(forged, Err(Error::Malformed)), "{forged:?}");
-        assert!(bia.hello_identity.is_empty());
+        assert!(bia.hello_certificate.is_empty());
 
         bia.on_hello(owner, None, Some(certificate.to_bytes()), None)
             .unwrap();
-        assert_eq!(bia.hello_identity.get(&owner), Some(&ana_key.id()));
+        assert_eq!(
+            bia.hello_certificate
+                .get(&owner)
+                .map(DeviceCertificate::identity),
+            Some(&ana_key.id())
+        );
     }
 
     /// P18 PR 3: certificado de bytes inválidos é recusado, sem pânico.
@@ -10548,7 +10638,7 @@ mod tests {
             let peer = PeerId::random();
             let result = bia.on_hello(peer, None, Some(bytes), None);
             assert!(matches!(result, Err(Error::Malformed)), "{result:?}");
-            assert!(bia.hello_identity.is_empty());
+            assert!(bia.hello_certificate.is_empty());
         }
     }
 
@@ -10597,7 +10687,12 @@ mod tests {
             .unwrap();
 
         assert_eq!(bia.pending_approvals(), vec![(peer, x.id())]);
-        assert_eq!(bia.hello_identity.get(&peer), Some(&x.id()));
+        assert_eq!(
+            bia.hello_certificate
+                .get(&peer)
+                .map(DeviceCertificate::identity),
+            Some(&x.id())
+        );
         let asked = events(&mut bia)
             .into_iter()
             .filter(|e| matches!(e, ChatEvent::AdmissionRequested { .. }))
