@@ -4040,7 +4040,6 @@ impl Chat {
         for peer in waiting {
             match self.presented_revoked(&peer) {
                 Ok(true) => {
-                    self.pending_approval.remove(&peer);
                     self.approved.remove(&peer);
                     self.held_key_packages.remove(&peer);
                 }
