@@ -58,7 +58,7 @@ impl RevocationSummary {
         triples.dedup();
         let mut input = SUMMARY_DOMAIN.to_vec();
         for triple in &triples {
-            push(&mut input, triple);
+            input.extend_from_slice(triple);
         }
         let mut digest = [0u8; 32];
         digest.copy_from_slice(Sha256::digest(&input).as_slice());
