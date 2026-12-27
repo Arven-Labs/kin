@@ -465,6 +465,38 @@ mod tests {
         assert!(uncertified.verify().is_err());
     }
 
+    /// P31 (ag7): a identidade e o `created_at` do emissor entram no payload. Trocar a cadeia por
+    /// **outra válida da mesma chave de autoridade** (certificada por outra mestra no mesmo instante, ou
+    /// pela mesma em outro) tem de quebrar a assinatura da prova. Mexer em um campo solto da cadeia
+    /// quebra a própria cadeia primeiro e não isola isto.
+    #[test]
+    fn rewrapping_the_signature_in_another_valid_chain_of_the_same_authority_key_fails() {
+        let master = StandaloneIdentity::generate();
+        let good = proof(&authority_of(&master), NOW, DAY);
+        good.verify().unwrap();
+        let key = &good.issuer.authority_key;
+        let created_at = good.issuer.created_at;
+        let other_master = StandaloneIdentity::generate().certify_authority(key, created_at);
+        let other_time = master.certify_authority(key, created_at + 1);
+
+        let mut accepted = Vec::new();
+        for (name, chain) in [
+            ("outra mestra", other_master.unwrap()),
+            ("outro instante", other_time.unwrap()),
+        ] {
+            chain.verify().unwrap(); // a cadeia nova é válida por si só
+            let mut copy = good.clone();
+            copy.issuer = chain;
+            if copy.verify().is_ok() {
+                accepted.push(name);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "reembrulhou numa cadeia válida: {accepted:?}"
+        );
+    }
+
     // ---- T9: o resumo dos tombstones ----
 
     #[test]
