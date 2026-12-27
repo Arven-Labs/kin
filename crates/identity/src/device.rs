@@ -5,7 +5,7 @@ use secp256k1::{Keypair as SchnorrKeypair, Secp256k1, XOnlyPublicKey};
 
 use crate::{AuthorityCertificate, Error, IdentityId, KdfParams, store};
 
-const CERT_DOMAIN: &[u8] = b"kin/device-cert/v3";
+const CERT_DOMAIN: &[u8] = b"kin/device-cert/v5";
 /// Domínio do certificado v4 (assinado pela autoridade, ADR 0014). Nenhum domínio do Kin é prefixo
 /// de outro.
 const CERT_DOMAIN_V4: &[u8] = b"kin/device-cert/v4";
