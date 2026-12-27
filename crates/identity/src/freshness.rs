@@ -100,10 +100,6 @@ fn signing_payload(
     summary: &RevocationSummary,
 ) -> Vec<u8> {
     let mut payload = FRESHNESS_DOMAIN.to_vec();
-    push(
-        &mut payload,
-        &issuer.identity.public_key().encode_protobuf(),
-    );
     push(&mut payload, &issuer.authority_key.encode_protobuf());
     push(&mut payload, &issuer.created_at.to_be_bytes());
     push(&mut payload, &issued_at.to_be_bytes());
