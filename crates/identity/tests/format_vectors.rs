@@ -1,7 +1,8 @@
 //! Vetores fixos de formato (P31 (i) e (ag)): o código de comparação do pareamento, o `cert_hash`
 //! do tombstone, os bytes assinados (tombstone, certificados v3, v4 e `KAUT`, prova de frescor) e a
 //! serialização dos certificados, da prova (`KFR`) e do tombstone (`KRV`), e o resumo dos
-//! tombstones que a prova carrega. Antes deles, mudar o domínio
+//! tombstones que a prova carrega, e a serialização e os bytes assinados do pedido de pareamento
+//! (`KPR`). Antes deles, mudar o domínio da prova de posse do pedido, o domínio
 //! do SAS ou o do `cert_hash`, o domínio ou a ordem do que se assina num certificado ou numa prova,
 //! a ordem dos campos do certificado de device (na escrita e na leitura juntas) ou usar um módulo
 //! menor passava pela suíte. No `KAUT`, no `KFR` e no `KRV` a ordem serializada já era presa pelos
@@ -29,18 +30,23 @@
 //! (`RevocationSummary::of`) tem vetores próprios. Uma queda ali quer dizer que duas versões dão
 //! resumos diferentes para os mesmos tombstones: a prova segue com assinatura válida, mas quem a
 //! recebe pode concluir que falta um tombstone seu quando não falta. Mudança intencional no resumo
-//! pede versão nova do `KFR`, não só domínio novo. O pedido de pareamento (`KPR`) serializado não
-//! tem vetor.
+//! pede versão nova do `KFR`, não só domínio novo. No pedido de pareamento, uma queda no payload
+//! quer dizer que o primário de uma versão recusa o pedido do device de outra; na serialização, que
+//! não o lê ou o recusa. Nos dois casos, o mesmo vale para o pedido pendente que o device novo
+//! gravou antes de atualizar, até o prazo dele vencer.
 
 use kin_identity::{
-    AuthorityCertificate, AuthorityIdentity, AuthorityKey, DeviceCertificate, DeviceRevocation,
-    Freshness, IdentityId, IdentityProvider, Issuer, NostrPublicKey, PairRequest, PublicKey,
-    RevocationSummary, StandaloneIdentity, public_key_from_ed25519,
+    AuthorityCertificate, AuthorityIdentity, AuthorityKey, DeviceCertificate, DeviceKey,
+    DeviceRevocation, Freshness, IdentityId, IdentityProvider, Issuer, NostrPublicKey, PairRequest,
+    PublicKey, RevocationSummary, StandaloneIdentity, public_key_from_ed25519,
 };
 
 // Sementes e instantes: os mesmos do script.
 const MASTER_SEED: [u8; 32] = [0x11; 32];
+const SIGNING_SEED: [u8; 32] = [0x22; 32];
+const NETWORK_SEED: [u8; 32] = [0x33; 32];
 const AUTHORITY_SEED: [u8; 32] = [0x44; 32];
+const NOSTR_SECRET: [u8; 32] = [0x55; 32];
 const CERT_CREATED_AT: u64 = 0x0102_0304_0506_0708;
 const AUTHORITY_CREATED_AT: u64 = 0x1112_1314_1516_1718;
 const REVOKED_AT: u64 = 0x2122_2324_2526_2728;
@@ -160,6 +166,21 @@ const FRESHNESS_PAYLOAD: &str = "\
     a49aee007f49f2d0992d99b825ad2c48000000081112131415161718000000083132333435363738\
     00000008313233343537393b000000040000000300000020c132369d541fd3f2008b03de2fc89164\
     d031e4134685bf259b88d1026bf32274";
+const PAIR_REQUEST_PAYLOAD: &str = "\
+    6b696e2f706169722d726571756573742f76310000002408011220a09aa5f47a6759802ff955f8dc\
+    2d2a14a5c99d23be97f864127ff9383455a4f0000000240801122017cb79fb2b4120f2b1ec65e419\
+    8d6e08b28e813feb01e4a400839b85e18080ce000000209ac20335eb38768d2052be1dbbc3c8f617\
+    8407458e51e6b4ad22f1d91758895b000000100102030405060708090a0b0c0d0e0f10";
+const PAIR_REQUEST_BYTES: &str = "\
+    4b505201002408011220a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455\
+    a4f000240801122017cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce\
+    00209ac20335eb38768d2052be1dbbc3c8f6178407458e51e6b4ad22f1d91758895b010203040506\
+    0708090a0b0c0d0e0f100040a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\
+    a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10040b2b2\
+    b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\
+    b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b20040c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\
+    c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\
+    c3c3c3c3c3c3c3c3";
 
 /// Validade da prova assinada: dentro do teto de 7 dias de `issue_freshness` (o mesmo do script).
 const TTL: u64 = 0x0001_0203;
@@ -177,8 +198,8 @@ fn ed25519_public(hex: &str) -> PublicKey {
 }
 
 /// Protobuf de um keypair Ed25519 do libp2p (`Type = 1`, `Data = semente || pública`). A leitura
-/// confere que a pública é a da semente, então confere a derivação do script para a mestra e a
-/// autoridade (as demais chaves são só entradas dos vetores).
+/// confere que a pública é a da semente, então confere a derivação do script para as chaves Ed25519
+/// que passam por aqui. A Nostr é conferida no teste do pedido; `OTHER_NOSTR_PUBLIC` é só entrada.
 fn keypair_bytes(seed: [u8; 32], public: &str) -> Vec<u8> {
     let mut out = vec![0x08, 0x01, 0x12, 0x40];
     out.extend_from_slice(&seed);
@@ -404,6 +425,62 @@ fn a_freshness_proof_signs_the_fixed_payload() {
         .expect("o próprio código confere o que emitiu");
 }
 
+/// `DeviceKey` montado à mão (`versão 1 | len16 | keypair de rede | secreta Nostr`), para o pedido
+/// sair com chaves fixas. A secreta Nostr é a do script.
+fn device_key(seed: [u8; 32], public: &str) -> DeviceKey {
+    let network = keypair_bytes(seed, public);
+    let mut bytes = vec![1];
+    bytes.extend_from_slice(&(network.len() as u16).to_be_bytes());
+    bytes.extend_from_slice(&network);
+    bytes.extend_from_slice(&NOSTR_SECRET);
+    DeviceKey::from_bytes(&bytes).expect("chave de device do script")
+}
+
+/// As três chaves assinam os mesmos bytes: a MLS os recebe no callback, e as provas de rede e Nostr
+/// são conferidas aqui contra o vetor.
+#[test]
+fn a_pair_request_signs_the_fixed_payload() {
+    let mls = device_key(SIGNING_SEED, SIGNING_PUBLIC);
+    let device = device_key(NETWORK_SEED, NETWORK_PUBLIC);
+    let mut signed = Vec::new();
+    let request = PairRequest::new(
+        &device,
+        &mls.public_key(),
+        PLAIN_NONCE.to_be_bytes(),
+        |payload| {
+            signed = payload.to_vec();
+            Ok(mls.keypair().sign(payload)?)
+        },
+    )
+    .expect("pedido com as chaves do script");
+    assert_eq!(
+        request.nostr_key,
+        nostr_key(),
+        "premissa: a Nostr do script"
+    );
+    assert_eq!(signed, unhex(PAIR_REQUEST_PAYLOAD));
+    assert!(
+        request
+            .network_key
+            .verify(&unhex(PAIR_REQUEST_PAYLOAD), &request.network_proof),
+        "a chave de rede não assinou os bytes do vetor"
+    );
+    // Direto pela biblioteca: o `verify` do pedido mudaria junto com a assinatura.
+    let nostr_public = unhex(NOSTR_PUBLIC).try_into().expect("32 bytes");
+    let nostr_public = secp256k1::XOnlyPublicKey::from_byte_array(&nostr_public).expect("x-only");
+    let proof = request.nostr_proof.as_slice().try_into().expect("64 bytes");
+    let proof = secp256k1::schnorr::Signature::from_byte_array(proof);
+    assert!(
+        secp256k1::Secp256k1::verification_only()
+            .verify_schnorr(&proof, &unhex(PAIR_REQUEST_PAYLOAD), &nostr_public)
+            .is_ok(),
+        "a chave Nostr não assinou os bytes do vetor"
+    );
+    request
+        .verify()
+        .expect("o próprio código confere o que emitiu");
+}
+
 // Serialização: cada teste confere os dois sentidos contra o vetor, porque escrita e leitura mudando
 // juntas passam num teste de ida e volta.
 
@@ -454,6 +531,21 @@ fn an_authority_tombstone_keeps_its_fixed_bytes() {
     let bytes = unhex(AUTHORITY_TOMBSTONE_BYTES);
     assert_eq!(expected.to_bytes(), bytes);
     let read = DeviceRevocation::from_bytes(&bytes).expect("o vetor é legível");
+    assert_eq!(read, expected);
+}
+
+/// Cada prova tem um enchimento próprio, para uma troca de lugar entre elas aparecer.
+#[test]
+fn a_pair_request_keeps_its_fixed_bytes() {
+    let expected = PairRequest {
+        signing_proof: vec![0xa1; 64],
+        network_proof: vec![0xb2; 64],
+        nostr_proof: vec![0xc3; 64],
+        ..pair_request(PLAIN_NONCE)
+    };
+    let bytes = unhex(PAIR_REQUEST_BYTES);
+    assert_eq!(expected.to_bytes(), bytes);
+    let read = PairRequest::from_bytes(&bytes).expect("o vetor é legível");
     assert_eq!(read, expected);
 }
 

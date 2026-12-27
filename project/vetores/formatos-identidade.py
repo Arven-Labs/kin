@@ -3,7 +3,8 @@
 # bytes que o emissor do tombstone assina (emissor mestra e emissor autoridade) e a serialização dos
 # certificados (v3, v4 e `KAUT`), da prova de frescor (`KFR`) e do tombstone (`KRV`), e o resumo
 # dos tombstones que a prova carrega, e os bytes assinados dos certificados (v3, v4 e de
-# autoridade) e da prova de frescor.
+# autoridade) e da prova de frescor, e os do pedido de pareamento (`KPR`): a serialização e os
+# bytes que as três chaves assinam como prova de posse.
 #
 # Comando: python3 -I project/vetores/formatos-identidade.py
 # Saída: as constantes de `crates/identity/tests/format_vectors.rs`, já na sintaxe Rust. Só usa a
@@ -319,6 +320,28 @@ freshness_payload = framed32(
 )
 
 
+# --- Pedido de pareamento (`KPR`, P31 (ag5)) ---
+#
+# Os bytes assinados não levam a identidade nem as provas: domínio e `len32` nas três chaves e no
+# nonce. As provas do vetor serializado são de enchimento (ler não as confere) e diferentes entre si,
+# para uma troca de lugar aparecer. O nonce é o do vetor comum do SAS.
+
+pair_request_payload = framed32(
+    b"kin/pair-request/v1", [signing, network, nostr, plain_nonce]
+)
+pair_request = (
+    b"KPR"
+    + bytes([1])
+    + len16(signing)
+    + len16(network)
+    + len16(nostr)
+    + plain_nonce
+    + len16(bytes([0xA1]) * 64)
+    + len16(bytes([0xB2]) * 64)
+    + len16(bytes([0xC3]) * 64)
+)
+
+
 def rust_hex(name, data):
     text = data.hex()
     lines = [text[i : i + 80] for i in range(0, len(text), 80)]
@@ -360,3 +383,5 @@ rust_hex("CERTIFICATE_V3_PAYLOAD", certificate_v3_payload)
 rust_hex("CERTIFICATE_V4_PAYLOAD", certificate_v4_payload)
 rust_hex("AUTHORITY_CERTIFICATE_PAYLOAD", authority_certificate_payload)
 rust_hex("FRESHNESS_PAYLOAD", freshness_payload)
+rust_hex("PAIR_REQUEST_PAYLOAD", pair_request_payload)
+rust_hex("PAIR_REQUEST_BYTES", pair_request)

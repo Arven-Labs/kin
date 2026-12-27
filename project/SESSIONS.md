@@ -3428,3 +3428,21 @@ Pedido: "segue a recomendação" da abertura. **Quem usa:** ninguém (motor sem 
 - **Verificações:** `cargo fmt --check` e o script (`python3 -I`, 26 constantes idênticas às do teste) rodaram local na primeira versão; `cargo test` e clippy só no CI. O CI não roda o script.
 - **Aprendizado:** assinar e conferir usam a mesma função, então um erro nela passa em qualquer teste de ida e volta; e conferir só a emissão contra o vetor deixa o `verify` sem prova.
 - **Segue sem vetor:** `KPR` serializado (ag5). **Novo:** teste de reembrulho da prova de frescor (ag7).
+
+### 2026-12-27 — Sessão 102: P31 (ag5), vetores fixos do pedido de pareamento (1 PR só de teste, 10 mutações; individual)
+
+Pedido: "faz o vetor do KPR". **Quem usa:** ninguém (motor sem app); não conta para o produto da vez (`anchor`). O item falava só da serialização; os bytes da prova de posse (`kin/pair-request/v1`) também não tinham vetor, e o dono escolheu incluir os dois.
+
+- **PR #956** (`test/vetores-kpr-ag5`): 2 testes em `format_vectors.rs`; o script de vetores estendido; `PENDING.md`. Nenhum arquivo em `src/`.
+  - `0eee917`: caracterização, sem rodada vermelha; o `CI` dele foi cancelado pelo push seguinte (run 52052406033). `c137909` (base das mutações, `CI` verde, run 52052679526).
+  - **Revisor** (`adversarial-reviewer`, sobre `0eee917`): 0 crítico, 1 importante, 3 sugestões, todas aplicadas. O importante: a prova Nostr só passava pelo `verify` do próprio pedido, que mudaria junto com a assinatura, e o comentário a dava como presa; agora é conferida contra o vetor direto pela `secp256k1`. O delta (`c137909`: 1 asserção e comentários) não foi relido. Sem `security-auditor`: nada de produção mudou.
+- **Mutações** (#957 a #966, fechadas; base `c137909`, previsão escrita antes; todas no passo `Tests`, 0 sobreviventes, só os testes previstos):
+
+| # | Mutação | Teste que caiu |
+|---|---|---|
+| m01 a m04 | domínio v2; MLS e rede trocadas; nonce antes da Nostr; nonce sem prefixo de tamanho | bytes assinados |
+| m05 | prefixo de tamanho com 2 bytes no enquadramento (comum ao SAS) | bytes assinados e os 2 do SAS |
+| m06 a m09 | na escrita e na leitura juntas: chaves trocadas; provas de rede e Nostr; provas MLS e de rede; nonce invertido | serialização |
+| m10 | a Nostr assina e confere outros bytes | bytes assinados |
+
+- **Verificações:** `cargo fmt --check` e o script (`python3 -I`) rodaram local; na primeira versão as 28 constantes do script eram idênticas às do teste. `cargo test` e clippy só no CI. O CI não roda o script.
