@@ -17,7 +17,7 @@ use crate::{
 
 /// Domínio de assinatura do certificado de autoridade. Diferente do de `DeviceCertificate`, para uma
 /// assinatura de um nunca valer como a do outro.
-pub(crate) const AUTHORITY_DOMAIN: &[u8] = b"kin/authority-cert/v1";
+pub(crate) const AUTHORITY_DOMAIN: &[u8] = b"kin/authority-cert/v2";
 
 /// Magic e versão do arquivo `authority.cert` (não entram na assinatura, que tem o seu domínio).
 const FILE_MAGIC: &[u8; 4] = b"KAUT";
