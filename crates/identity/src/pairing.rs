@@ -163,7 +163,7 @@ impl PairRequest {
         put(&mut out, &self.signing_key.encode_protobuf());
         put(&mut out, &self.network_key.encode_protobuf());
         put(&mut out, &self.nostr_key.to_bytes());
-        out.extend_from_slice(&self.nonce);
+        out.extend(self.nonce.iter().rev());
         put(&mut out, &self.signing_proof);
         put(&mut out, &self.network_proof);
         put(&mut out, &self.nostr_proof);
@@ -192,6 +192,8 @@ impl PairRequest {
             .and_then(|n| n.try_into().ok())
             .ok_or(Error::InvalidPairRequest)?;
         cur = &cur[PAIR_NONCE_LEN..];
+        let mut nonce = nonce;
+        nonce.reverse();
         let signing_proof = take(&mut cur).map_err(invalid)?.to_vec();
         let network_proof = take(&mut cur).map_err(invalid)?.to_vec();
         let nostr_proof = take(&mut cur).map_err(invalid)?.to_vec();
