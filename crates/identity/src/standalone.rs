@@ -140,7 +140,7 @@ impl IdentityProvider for StandaloneIdentity {
             signing_key: signing_key.clone(),
             network_key: network_key.clone(),
             nostr_key: *nostr_key,
-            created_at,
+            created_at: u64::from(created_at as u32),
             signature: self.master.sign(&payload)?,
         })
     }
