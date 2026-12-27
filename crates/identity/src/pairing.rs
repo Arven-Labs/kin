@@ -65,15 +65,16 @@ fn proof_payload(
     nostr_key: &NostrPublicKey,
     nonce: &[u8; PAIR_NONCE_LEN],
 ) -> Vec<u8> {
-    framed(
+    let mut out = framed(
         PROOF_DOMAIN,
         &[
             &signing_key.encode_protobuf(),
             &network_key.encode_protobuf(),
             &nostr_key.to_bytes(),
-            nonce,
         ],
-    )
+    );
+    out.extend_from_slice(nonce);
+    out
 }
 
 impl PairRequest {
