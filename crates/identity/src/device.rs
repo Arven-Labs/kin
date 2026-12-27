@@ -272,7 +272,9 @@ impl DeviceCertificate {
         for encoded in [
             identity.public_key().encode_protobuf(),
             authority_key.encode_protobuf(),
-            authority_created_at.to_be_bytes().to_vec(),
+            u64::from(authority_created_at as u32)
+                .to_be_bytes()
+                .to_vec(),
             signing_key.encode_protobuf(),
             network_key.encode_protobuf(),
             nostr_key.to_bytes().to_vec(),
