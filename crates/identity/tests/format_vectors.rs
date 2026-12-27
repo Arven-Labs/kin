@@ -32,7 +32,8 @@
 //! recebe pode concluir que falta um tombstone seu quando não falta. Mudança intencional no resumo
 //! pede versão nova do `KFR`, não só domínio novo. No pedido de pareamento, uma queda no payload
 //! quer dizer que o primário de uma versão recusa o pedido do device de outra; na serialização, que
-//! não o lê.
+//! não o lê ou o recusa. Nos dois casos, o mesmo vale para o pedido pendente que o device novo
+//! gravou antes de atualizar, até o prazo dele vencer.
 
 use kin_identity::{
     AuthorityCertificate, AuthorityIdentity, AuthorityKey, DeviceCertificate, DeviceKey,
@@ -197,8 +198,8 @@ fn ed25519_public(hex: &str) -> PublicKey {
 }
 
 /// Protobuf de um keypair Ed25519 do libp2p (`Type = 1`, `Data = semente || pública`). A leitura
-/// confere que a pública é a da semente, então confere a derivação do script para a mestra e a
-/// autoridade (as demais chaves são só entradas dos vetores).
+/// confere que a pública é a da semente, então confere a derivação do script para as chaves Ed25519
+/// que passam por aqui. A Nostr é conferida no teste do pedido; `OTHER_NOSTR_PUBLIC` é só entrada.
 fn keypair_bytes(seed: [u8; 32], public: &str) -> Vec<u8> {
     let mut out = vec![0x08, 0x01, 0x12, 0x40];
     out.extend_from_slice(&seed);
@@ -435,8 +436,8 @@ fn device_key(seed: [u8; 32], public: &str) -> DeviceKey {
     DeviceKey::from_bytes(&bytes).expect("chave de device do script")
 }
 
-/// As três chaves assinam os mesmos bytes: a MLS os recebe no callback, a de rede é conferida aqui
-/// contra o vetor, e a Nostr pelo `verify` do pedido.
+/// As três chaves assinam os mesmos bytes: a MLS os recebe no callback, e as provas de rede e Nostr
+/// são conferidas aqui contra o vetor.
 #[test]
 fn a_pair_request_signs_the_fixed_payload() {
     let mls = device_key(SIGNING_SEED, SIGNING_PUBLIC);
@@ -463,6 +464,17 @@ fn a_pair_request_signs_the_fixed_payload() {
             .network_key
             .verify(&unhex(PAIR_REQUEST_PAYLOAD), &request.network_proof),
         "a chave de rede não assinou os bytes do vetor"
+    );
+    // Direto pela biblioteca: o `verify` do pedido mudaria junto com a assinatura.
+    let nostr_public = unhex(NOSTR_PUBLIC).try_into().expect("32 bytes");
+    let nostr_public = secp256k1::XOnlyPublicKey::from_byte_array(&nostr_public).expect("x-only");
+    let proof = request.nostr_proof.as_slice().try_into().expect("64 bytes");
+    let proof = secp256k1::schnorr::Signature::from_byte_array(proof);
+    assert!(
+        secp256k1::Secp256k1::verification_only()
+            .verify_schnorr(&proof, &unhex(PAIR_REQUEST_PAYLOAD), &nostr_public)
+            .is_ok(),
+        "a chave Nostr não assinou os bytes do vetor"
     );
     request
         .verify()
