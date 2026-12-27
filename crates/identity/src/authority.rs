@@ -105,7 +105,7 @@ impl AuthorityCertificate {
         let mut payload = AUTHORITY_DOMAIN.to_vec();
         let encoded = authority_key.encode_protobuf();
         // Prefixo de tamanho, como no `DeviceCertificate`.
-        payload.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+        payload.extend_from_slice(&(encoded.len() as u16).to_be_bytes());
         payload.extend_from_slice(&encoded);
         payload.extend_from_slice(&created_at.to_be_bytes());
         payload
