@@ -468,7 +468,8 @@ mod tests {
     /// P31 (ag7): a identidade e o `created_at` do emissor entram no payload. Trocar a cadeia por
     /// **outra válida da mesma chave de autoridade** (certificada por outra mestra no mesmo instante, ou
     /// pela mesma em outro) tem de quebrar a assinatura da prova. Mexer em um campo solto da cadeia
-    /// quebra a própria cadeia primeiro e não isola isto.
+    /// quebra a própria cadeia primeiro e não isola isto. A chave de autoridade no payload e a
+    /// codificação dos campos ficam com o vetor de `tests/format_vectors.rs`.
     #[test]
     fn rewrapping_the_signature_in_another_valid_chain_of_the_same_authority_key_fails() {
         let master = StandaloneIdentity::generate();
