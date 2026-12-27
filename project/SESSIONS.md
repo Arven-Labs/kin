@@ -3406,3 +3406,25 @@ Pedido: "bora continuar" depois da Sessão 99; o item foi escolhido por mim (era
 - **Mutações** (#925 a #935, fechadas; todas no passo `Tests`, 0 sobreviventes; todos os previstos caíram): domínio (os 2 novos); MLS e rede trocadas, Nostr fora, ordem invertida, sem prefixo de tamanho, ordenar só pela MLS, deduplicar só pela MLS ou por MLS e rede (só o de três triplas); sem ordenar, sem deduplicar e `count` pela entrada (o de três triplas e o unitário antigo).
   - **Fora da previsão:** um teste do `chat` caiu a mais em cada uma de três (sem ordenar: `broadcasting_a_freshness_proof_stores_it_and_sends_it_to_every_target`; sem deduplicar e `count` pela entrada: `a_reissued_tombstone_of_the_same_device_still_matches_and_counts_once`). Eu só tinha procurado no crate `identity`.
 - **Segue sem vetor:** `KPR` serializado (ag5) e bytes assinados (ag6).
+
+### 2026-12-26 — Sessão 101: P31 (ag6), vetores fixos dos bytes assinados (1 PR só de teste, 19 mutações; individual)
+
+Pedido: "segue a recomendação" da abertura. **Quem usa:** ninguém (motor sem app); não conta para o produto da vez (`anchor`).
+
+- **PR #936** (`p31-ag6-vetores-assinados`): 4 testes em `format_vectors.rs` (certificados v3, v4 e `KAUT`, prova de frescor), cada um conferindo contra o vetor a assinatura que a API pública emite; o script de vetores estendido; `PENDING.md`. Nenhum arquivo em `src/`.
+  - `e1258be`: caracterização, sem rodada vermelha (`CI` verde, run 52037147605). `73016e0` (base das mutações, `CI` verde, run 52039382897).
+  - **Revisor** (`adversarial-reviewer`, sobre `e1258be`): 0 crítico, 1 importante, 5 sugestões. O importante: os testes novos só provavam a emissão, e nenhum teste chamava `verify()` com instante acima de 32 bits; entrou o `verify()` nos três (o `KAUT` já passava por ele em `authority()`). Aplicadas S1 a S4 (cabeçalho e docstring). O delta (`73016e0`: 3 asserções e comentários) não foi relido. Sem `security-auditor`: nada de produção mudou.
+- **Mutações** (#937 a #955, fechadas; base `73016e0`, previsão escrita antes; todas no passo `Tests`, 0 sobreviventes, cada uma só no teste previsto):
+
+| # | Mutação | Teste que caiu |
+|---|---|---|
+| m01 a m03 | domínio v3; MLS e rede trocadas; `created_at` cortado em 32 bits | v3 |
+| m04 a m07 | domínio v4 igual ao v3; identidade e autoridade trocadas; `created_at` da autoridade cortado; `created_at` little-endian | v4 |
+| m08 a m10 | domínio do `KAUT`; prefixo de tamanho com 2 bytes; `created_at` cortado | `KAUT` |
+| m11 a m15 | domínio da prova; sem o `created_at` do emissor; sem a identidade; `issued_at` e `not_after` trocados; `digest` antes de `count` | prova |
+| m16, m17, m18 | `verify` corta o instante em 32 bits (v3, v4, prova) | v3, v4, prova |
+| m19 | a emissão da mestra devolve o `created_at` cortado | v3 |
+
+- **Verificações:** `cargo fmt --check` e o script (`python3 -I`, 26 constantes idênticas às do teste) rodaram local na primeira versão; `cargo test` e clippy só no CI. O CI não roda o script.
+- **Aprendizado:** assinar e conferir usam a mesma função, então um erro nela passa em qualquer teste de ida e volta; e conferir só a emissão contra o vetor deixa o `verify` sem prova.
+- **Segue sem vetor:** `KPR` serializado (ag5). **Novo:** teste de reembrulho da prova de frescor (ag7).
