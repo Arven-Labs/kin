@@ -270,8 +270,8 @@ impl DeviceCertificate {
     ) -> Vec<u8> {
         let mut payload = CERT_DOMAIN_V4.to_vec();
         for encoded in [
-            identity.public_key().encode_protobuf(),
             authority_key.encode_protobuf(),
+            identity.public_key().encode_protobuf(),
             authority_created_at.to_be_bytes().to_vec(),
             signing_key.encode_protobuf(),
             network_key.encode_protobuf(),
