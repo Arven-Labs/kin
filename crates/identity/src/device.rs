@@ -311,7 +311,7 @@ impl DeviceCertificate {
             &self.signing_key,
             &self.network_key,
             &self.nostr_key,
-            self.created_at,
+            u64::from(self.created_at as u32),
         );
         if identity.public_key().verify(&payload, &self.signature) {
             Ok(())
