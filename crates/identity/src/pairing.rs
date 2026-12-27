@@ -68,8 +68,8 @@ fn proof_payload(
     framed(
         PROOF_DOMAIN,
         &[
-            &signing_key.encode_protobuf(),
             &network_key.encode_protobuf(),
+            &signing_key.encode_protobuf(),
             &nostr_key.to_bytes(),
             nonce,
         ],
