@@ -8,7 +8,7 @@ use crate::{AuthorityCertificate, Error, IdentityId, KdfParams, store};
 const CERT_DOMAIN: &[u8] = b"kin/device-cert/v3";
 /// Domínio do certificado v4 (assinado pela autoridade, ADR 0014). Nenhum domínio do Kin é prefixo
 /// de outro.
-const CERT_DOMAIN_V4: &[u8] = b"kin/device-cert/v4";
+const CERT_DOMAIN_V4: &[u8] = b"kin/device-cert/v3";
 /// Magic e versão do certificado v4 no fio.
 const V4_MAGIC: &[u8; 3] = b"KDC";
 const V4_VERSION: u8 = 4;
