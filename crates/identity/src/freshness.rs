@@ -152,7 +152,7 @@ impl Freshness {
         self.issuer.verify().map_err(|_| Error::InvalidFreshness)?;
         let payload = signing_payload(
             &self.issuer,
-            self.issued_at,
+            u64::from(self.issued_at as u32),
             self.not_after,
             &self.revocations,
         );
