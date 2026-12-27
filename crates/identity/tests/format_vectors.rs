@@ -1,7 +1,7 @@
 //! Vetores fixos de formato (P31 (i) e (ag)): o código de comparação do pareamento, o `cert_hash`
-//! do tombstone, os bytes que o emissor do tombstone assina e a serialização dos certificados (v3,
-//! v4 e `KAUT`), da prova de frescor (`KFR`) e do tombstone (`KRV`), e o resumo dos tombstones que
-//! a prova carrega. Antes deles, mudar o domínio
+//! do tombstone, os bytes assinados (tombstone, certificados v3, v4 e `KAUT`, prova de frescor) e a
+//! serialização dos certificados, da prova (`KFR`) e do tombstone (`KRV`), e o resumo dos
+//! tombstones que a prova carrega. Antes deles, mudar o domínio
 //! do SAS ou o do `cert_hash`, a ordem dos campos do certificado de device (na escrita e na leitura
 //! juntas) ou usar um módulo menor passava pela suíte. No `KAUT`, no `KFR` e no `KRV` a ordem já
 //! era presa pelos testes de forma canônica; os vetores acrescentam os valores que eles não
@@ -19,8 +19,10 @@
 //!
 //! Limites: o `cert_hash` é fixado para os certificados v3 e v4; o v4 passa de 255 bytes, e é o
 //! único campo daqui que exercita mais que o byte baixo de um prefixo de tamanho (o `len32` do
-//! hash). Os vetores serializados usam assinaturas de enchimento (ler não as confere): nenhum vetor
-//! cobre os bytes que a mestra ou a autoridade assinam num certificado ou numa prova de frescor.
+//! hash). Os vetores serializados usam assinaturas de enchimento (ler não as confere); os bytes
+//! assinados têm vetores próprios, conferidos com a assinatura que a API pública emite. Uma queda
+//! ali quer dizer que a assinatura de uma versão não confere na outra, inclusive em certificado já
+//! gravado. Na prova assinada, a contagem é 3 e só o byte baixo dos prefixos de tamanho é exercido.
 //! O `digest` do vetor serializado da prova também é de enchimento; o cálculo do resumo
 //! (`RevocationSummary::of`) tem vetores próprios. Uma queda ali quer dizer que duas versões dão
 //! resumos diferentes para os mesmos tombstones: a prova segue com assinatura válida, mas quem a
@@ -135,6 +137,30 @@ const SUMMARY_DIGEST_OF_THREE: &str = "\
     c132369d541fd3f2008b03de2fc89164d031e4134685bf259b88d1026bf32274";
 const SUMMARY_DIGEST_OF_NONE: &str = "\
     727d2adb5ff7249b3614cdc0b17339ebabd9b02ecb86f544e7c5e6392a4b7c80";
+const CERTIFICATE_V3_PAYLOAD: &str = "\
+    6b696e2f6465766963652d636572742f76330000002408011220a09aa5f47a6759802ff955f8dc2d\
+    2a14a5c99d23be97f864127ff9383455a4f0000000240801122017cb79fb2b4120f2b1ec65e4198d\
+    6e08b28e813feb01e4a400839b85e18080ce000000209ac20335eb38768d2052be1dbbc3c8f61784\
+    07458e51e6b4ad22f1d91758895b0102030405060708";
+const CERTIFICATE_V4_PAYLOAD: &str = "\
+    6b696e2f6465766963652d636572742f76340000002408011220d04ab232742bb4ab3a1368bd4615\
+    e4e6d0224ab71a016baf8520a332c97787370000002408011220d759793bbc13a2819a827c76adb6\
+    fba8a49aee007f49f2d0992d99b825ad2c480000000811121314151617180000002408011220a09a\
+    a5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0000000240801122017cb\
+    79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce000000209ac20335eb38\
+    768d2052be1dbbc3c8f6178407458e51e6b4ad22f1d91758895b0102030405060708";
+const AUTHORITY_CERTIFICATE_PAYLOAD: &str = "\
+    6b696e2f617574686f726974792d636572742f76310000002408011220d759793bbc13a2819a827c\
+    76adb6fba8a49aee007f49f2d0992d99b825ad2c481112131415161718";
+const FRESHNESS_PAYLOAD: &str = "\
+    6b696e2f66726573686e6573732f76310000002408011220d04ab232742bb4ab3a1368bd4615e4e6\
+    d0224ab71a016baf8520a332c97787370000002408011220d759793bbc13a2819a827c76adb6fba8\
+    a49aee007f49f2d0992d99b825ad2c48000000081112131415161718000000083132333435363738\
+    00000008313233343537393b000000040000000300000020c132369d541fd3f2008b03de2fc89164\
+    d031e4134685bf259b88d1026bf32274";
+
+/// Validade da prova assinada: dentro do teto de 7 dias de `issue_freshness` (o mesmo do script).
+const TTL: u64 = 0x0001_0203;
 
 fn unhex(text: &str) -> Vec<u8> {
     assert_eq!(text.len() % 2, 0, "hex de tamanho ímpar");
@@ -161,6 +187,15 @@ fn keypair_bytes(seed: [u8; 32], public: &str) -> Vec<u8> {
 fn master() -> StandaloneIdentity {
     StandaloneIdentity::from_bytes(&keypair_bytes(MASTER_SEED, MASTER_PUBLIC))
         .expect("par mestra do script")
+}
+
+fn authority() -> AuthorityIdentity {
+    let key = AuthorityKey::from_bytes(&keypair_bytes(AUTHORITY_SEED, AUTHORITY_PUBLIC))
+        .expect("par de autoridade do script");
+    let chain = master()
+        .certify_authority(&key.public_key(), AUTHORITY_CREATED_AT)
+        .expect("certificado de autoridade");
+    AuthorityIdentity::new(key, chain).expect("autoridade coerente")
 }
 
 fn nostr_key() -> NostrPublicKey {
@@ -288,17 +323,72 @@ fn a_master_tombstone_signs_the_fixed_payload() {
 
 #[test]
 fn an_authority_tombstone_signs_the_fixed_payload() {
-    let key = AuthorityKey::from_bytes(&keypair_bytes(AUTHORITY_SEED, AUTHORITY_PUBLIC))
-        .expect("par de autoridade do script");
-    let chain = master()
-        .certify_authority(&key.public_key(), AUTHORITY_CREATED_AT)
-        .expect("certificado de autoridade");
-    let authority = AuthorityIdentity::new(key, chain).expect("autoridade coerente");
+    let authority = authority();
     let tombstone = authority
         .revoke_device(&certificate(), REVOKED_AT)
         .expect("a autoridade revoga a própria identidade");
     assert!(
         ed25519_public(AUTHORITY_PUBLIC).verify(&unhex(AUTHORITY_PAYLOAD), &tombstone.signature),
+        "a autoridade não assinou os bytes do vetor"
+    );
+}
+
+#[test]
+fn a_v3_device_certificate_signs_the_fixed_payload() {
+    let certificate = master()
+        .authorize_device(
+            &ed25519_public(SIGNING_PUBLIC),
+            &ed25519_public(NETWORK_PUBLIC),
+            &nostr_key(),
+            CERT_CREATED_AT,
+        )
+        .expect("a mestra certifica o device");
+    assert!(
+        ed25519_public(MASTER_PUBLIC)
+            .verify(&unhex(CERTIFICATE_V3_PAYLOAD), &certificate.signature),
+        "a mestra não assinou os bytes do vetor"
+    );
+}
+
+#[test]
+fn a_v4_device_certificate_signs_the_fixed_payload() {
+    let certificate = authority()
+        .authorize_device(
+            &ed25519_public(SIGNING_PUBLIC),
+            &ed25519_public(NETWORK_PUBLIC),
+            &nostr_key(),
+            CERT_CREATED_AT,
+        )
+        .expect("a autoridade certifica o device");
+    assert!(
+        ed25519_public(AUTHORITY_PUBLIC)
+            .verify(&unhex(CERTIFICATE_V4_PAYLOAD), &certificate.signature),
+        "a autoridade não assinou os bytes do vetor"
+    );
+}
+
+#[test]
+fn an_authority_certificate_signs_the_fixed_payload() {
+    let certificate = master()
+        .certify_authority(&ed25519_public(AUTHORITY_PUBLIC), AUTHORITY_CREATED_AT)
+        .expect("certificado de autoridade");
+    assert!(
+        ed25519_public(MASTER_PUBLIC).verify(
+            &unhex(AUTHORITY_CERTIFICATE_PAYLOAD),
+            &certificate.signature
+        ),
+        "a mestra não assinou os bytes do vetor"
+    );
+}
+
+/// Os três tombstones são os do vetor do resumo.
+#[test]
+fn a_freshness_proof_signs_the_fixed_payload() {
+    let proof = authority()
+        .issue_freshness(ISSUED_AT, TTL, &three_tombstones())
+        .expect("validade e tombstones aceitos");
+    assert!(
+        ed25519_public(AUTHORITY_PUBLIC).verify(&unhex(FRESHNESS_PAYLOAD), &proof.signature),
         "a autoridade não assinou os bytes do vetor"
     );
 }
@@ -356,10 +446,9 @@ fn an_authority_tombstone_keeps_its_fixed_bytes() {
     assert_eq!(read, expected);
 }
 
-/// Três triplas passadas no inverso da ordem do resumo. A terceira só difere da primeira na chave
-/// Nostr, e a segunda volta com outro `revoked_at` e outro `cert_hash`, que não entram no resumo.
-#[test]
-fn the_revocation_summary_of_three_key_triples_is_fixed() {
+/// Três triplas distintas, fora da ordem do resumo. A terceira só difere da primeira na chave
+/// Nostr.
+fn three_tombstones() -> [DeviceRevocation; 3] {
     let first = tombstone(Issuer::Master(master().id()));
     let second = DeviceRevocation {
         signing_key: ed25519_public(AUTHORITY_PUBLIC),
@@ -370,6 +459,14 @@ fn the_revocation_summary_of_three_key_triples_is_fixed() {
         nostr_key: NostrPublicKey::from_bytes(&unhex(OTHER_NOSTR_PUBLIC)).expect("x-only válida"),
         ..first.clone()
     };
+    [second, first, third]
+}
+
+/// As três triplas passadas no inverso da ordem do resumo, e a segunda volta com outro
+/// `revoked_at` e outro `cert_hash`, que não entram no resumo.
+#[test]
+fn the_revocation_summary_of_three_key_triples_is_fixed() {
+    let [second, first, third] = three_tombstones();
     let second_reissued = DeviceRevocation {
         cert_hash: [0; 32],
         revoked_at: ISSUED_AT,

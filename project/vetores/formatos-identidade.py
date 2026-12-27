@@ -2,7 +2,8 @@
 # o código de comparação do pareamento (`PairRequest::sas_code`), o `cert_hash` do tombstone, os
 # bytes que o emissor do tombstone assina (emissor mestra e emissor autoridade) e a serialização dos
 # certificados (v3, v4 e `KAUT`), da prova de frescor (`KFR`) e do tombstone (`KRV`), e o resumo
-# dos tombstones que a prova carrega.
+# dos tombstones que a prova carrega, e os bytes assinados dos certificados (v3, v4 e de
+# autoridade) e da prova de frescor.
 #
 # Comando: python3 -I project/vetores/formatos-identidade.py
 # Saída: as constantes de `crates/identity/tests/format_vectors.rs`, já na sintaxe Rust. Só usa a
@@ -279,6 +280,45 @@ assert sorted([second_triple, first_triple, third_triple]) == [
 ]
 
 
+# --- Bytes assinados dos certificados e da prova de frescor (P31 (ag6)) ---
+#
+# O que a mestra ou a autoridade assinam, e não o que se grava: domínio próprio de cada formato,
+# `len32` em cada campo e, nos certificados, o `created_at` no fim, sem prefixo.
+
+# Validade em segundos, dentro do teto de 7 dias que a emissão pública exige (por isso o `NOT_AFTER`
+# do vetor serializado não serve aqui). Os três bytes usados são distintos.
+TTL = 0x00010203
+
+
+def framed32(domain, fields):
+    return domain + b"".join(len32(f) for f in fields)
+
+
+certificate_v3_payload = framed32(
+    b"kin/device-cert/v3", [signing, network, nostr]
+) + CERT_CREATED_AT.to_bytes(8, "big")
+certificate_v4_payload = framed32(
+    b"kin/device-cert/v4",
+    [master, authority, AUTHORITY_CREATED_AT.to_bytes(8, "big"), signing, network, nostr],
+) + CERT_CREATED_AT.to_bytes(8, "big")
+authority_certificate_payload = framed32(
+    b"kin/authority-cert/v1", [authority]
+) + AUTHORITY_CREATED_AT.to_bytes(8, "big")
+# Os tombstones da prova são os três do resumo (ag4).
+freshness_payload = framed32(
+    b"kin/freshness/v1",
+    [
+        master,
+        authority,
+        AUTHORITY_CREATED_AT.to_bytes(8, "big"),
+        ISSUED_AT.to_bytes(8, "big"),
+        (ISSUED_AT + TTL).to_bytes(8, "big"),
+        (3).to_bytes(4, "big"),
+        summary_digest([first_triple, second_triple, third_triple]),
+    ],
+)
+
+
 def rust_hex(name, data):
     text = data.hex()
     lines = [text[i : i + 80] for i in range(0, len(text), 80)]
@@ -316,3 +356,7 @@ rust_hex(
     "SUMMARY_DIGEST_OF_THREE", summary_digest([second_triple, first_triple, third_triple])
 )
 rust_hex("SUMMARY_DIGEST_OF_NONE", summary_digest([]))
+rust_hex("CERTIFICATE_V3_PAYLOAD", certificate_v3_payload)
+rust_hex("CERTIFICATE_V4_PAYLOAD", certificate_v4_payload)
+rust_hex("AUTHORITY_CERTIFICATE_PAYLOAD", authority_certificate_payload)
+rust_hex("FRESHNESS_PAYLOAD", freshness_payload)
