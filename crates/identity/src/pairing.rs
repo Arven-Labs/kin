@@ -15,7 +15,7 @@ use crate::{DeviceCertificate, DeviceKey, Error, IdentityId, NostrPublicKey};
 pub const PAIR_NONCE_LEN: usize = 16;
 
 /// Domínio da prova de posse. Nenhum domínio do Kin é prefixo de outro.
-const PROOF_DOMAIN: &[u8] = b"kin/pair-request/v1";
+const PROOF_DOMAIN: &[u8] = b"kin/pair-request/v2";
 /// Domínio do código de comparação.
 const SAS_DOMAIN: &[u8] = b"kin/pair-sas/v1";
 const MAGIC: &[u8; 3] = b"KPR";
