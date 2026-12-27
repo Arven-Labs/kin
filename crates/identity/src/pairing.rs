@@ -53,7 +53,7 @@ pub struct PairRequest {
 fn framed(domain: &[u8], fields: &[&[u8]]) -> Vec<u8> {
     let mut out = domain.to_vec();
     for field in fields {
-        out.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        out.extend_from_slice(&(field.len() as u16).to_be_bytes());
         out.extend_from_slice(field);
     }
     out
