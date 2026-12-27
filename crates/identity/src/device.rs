@@ -245,8 +245,8 @@ impl DeviceCertificate {
         let mut payload = CERT_DOMAIN.to_vec();
         // Prefixo de tamanho: evita que duas chaves diferentes produzam o mesmo payload.
         for encoded in [
-            signing_key.encode_protobuf(),
             network_key.encode_protobuf(),
+            signing_key.encode_protobuf(),
             nostr_key.to_bytes().to_vec(),
         ] {
             payload.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
