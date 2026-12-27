@@ -3446,3 +3446,12 @@ Pedido: "faz o vetor do KPR". **Quem usa:** ninguém (motor sem app); não conta
 | m10 | a Nostr assina e confere outros bytes | bytes assinados |
 
 - **Verificações:** `cargo fmt --check` e o script (`python3 -I`) rodaram local; na primeira versão as 28 constantes do script eram idênticas às do teste. `cargo test` e clippy só no CI. O CI não roda o script.
+
+### 2026-12-27 — Sessão 103: P31 (ag7), reembrulho da prova de frescor (1 PR só de teste, 2 mutações; individual)
+
+Pedido: "bora continuar" (o ag7 era o item aberto citado no fecho anterior). **Quem usa:** ninguém (motor sem app); não conta para o produto da vez (`anchor`).
+
+- **PR #967** (`test/frescor-reembrulho-ag7`): 1 teste em `freshness.rs` (módulo de testes), no molde do reembrulho do tombstone; `PENDING.md`. Nenhum código de produção mudou.
+  - `a9439c5`: caracterização, sem rodada vermelha (`CI` verde, run 52060625988). `785e5b1` (só o docstring; base das mutações, `CI` verde, run 52061500181).
+  - **Revisor** (`adversarial-reviewer`, sobre `a9439c5`): 0 crítico, 0 importante, 2 sugestões. Aplicada a S1 (o docstring diz o que fica com o vetor); a S2 (comentário do teste vizinho fala em `created_at` e o código altera a assinatura da cadeia) não foi mexida, é anterior ao PR. Sem `security-auditor`: nada de produção mudou.
+- **Mutações** (#968 e #969, fechadas; base `785e5b1`, previsão escrita antes; passo `Tests`, 0 sobreviventes): tirar a identidade e tirar o `created_at` do emissor no payload derrubaram, cada uma, o teste novo e `a_freshness_proof_signs_the_fixed_payload`, como previsto.
