@@ -2,10 +2,11 @@
 //! do tombstone, os bytes assinados (tombstone, certificados v3, v4 e `KAUT`, prova de frescor) e a
 //! serialização dos certificados, da prova (`KFR`) e do tombstone (`KRV`), e o resumo dos
 //! tombstones que a prova carrega. Antes deles, mudar o domínio
-//! do SAS ou o do `cert_hash`, a ordem dos campos do certificado de device (na escrita e na leitura
-//! juntas) ou usar um módulo menor passava pela suíte. No `KAUT`, no `KFR` e no `KRV` a ordem já
-//! era presa pelos testes de forma canônica; os vetores acrescentam os valores que eles não
-//! exercem, como instantes acima de 32 bits e a contagem.
+//! do SAS ou o do `cert_hash`, o domínio ou a ordem do que se assina num certificado ou numa prova,
+//! a ordem dos campos do certificado de device (na escrita e na leitura juntas) ou usar um módulo
+//! menor passava pela suíte. No `KAUT`, no `KFR` e no `KRV` a ordem serializada já era presa pelos
+//! testes de forma canônica; os vetores acrescentam os valores que eles não exercem, como instantes
+//! acima de 32 bits e a contagem.
 //!
 //! Os valores esperados saem de `project/vetores/formatos-identidade.py`, uma segunda implementação
 //! dos formatos (o comando está no cabeçalho; o CI não a roda). Uma queda por mudança de formato
@@ -21,8 +22,9 @@
 //! único campo daqui que exercita mais que o byte baixo de um prefixo de tamanho (o `len32` do
 //! hash). Os vetores serializados usam assinaturas de enchimento (ler não as confere); os bytes
 //! assinados têm vetores próprios, conferidos com a assinatura que a API pública emite. Uma queda
-//! ali quer dizer que a assinatura de uma versão não confere na outra, inclusive em certificado já
-//! gravado. Na prova assinada, a contagem é 3 e só o byte baixo dos prefixos de tamanho é exercido.
+//! ali por mudança de formato quer dizer que a assinatura de uma versão não confere na outra,
+//! inclusive em certificado ou prova já gravados. Em todos os bytes assinados só o byte baixo dos
+//! prefixos de tamanho é exercido, e na prova a contagem é 3.
 //! O `digest` do vetor serializado da prova também é de enchimento; o cálculo do resumo
 //! (`RevocationSummary::of`) tem vetores próprios. Uma queda ali quer dizer que duas versões dão
 //! resumos diferentes para os mesmos tombstones: a prova segue com assinatura válida, mas quem a
@@ -348,6 +350,9 @@ fn a_v3_device_certificate_signs_the_fixed_payload() {
             .verify(&unhex(CERTIFICATE_V3_PAYLOAD), &certificate.signature),
         "a mestra não assinou os bytes do vetor"
     );
+    certificate
+        .verify()
+        .expect("o próprio código confere o que emitiu");
 }
 
 #[test]
@@ -365,6 +370,9 @@ fn a_v4_device_certificate_signs_the_fixed_payload() {
             .verify(&unhex(CERTIFICATE_V4_PAYLOAD), &certificate.signature),
         "a autoridade não assinou os bytes do vetor"
     );
+    certificate
+        .verify()
+        .expect("o próprio código confere o que emitiu");
 }
 
 #[test]
@@ -391,6 +399,9 @@ fn a_freshness_proof_signs_the_fixed_payload() {
         ed25519_public(AUTHORITY_PUBLIC).verify(&unhex(FRESHNESS_PAYLOAD), &proof.signature),
         "a autoridade não assinou os bytes do vetor"
     );
+    proof
+        .verify()
+        .expect("o próprio código confere o que emitiu");
 }
 
 // Serialização: cada teste confere os dois sentidos contra o vetor, porque escrita e leitura mudando
@@ -447,7 +458,8 @@ fn an_authority_tombstone_keeps_its_fixed_bytes() {
 }
 
 /// Três triplas distintas, fora da ordem do resumo. A terceira só difere da primeira na chave
-/// Nostr.
+/// Nostr. A ordem devolvida (segunda, primeira, terceira) é o inverso da do resumo, e o teste do
+/// resumo depende dela.
 fn three_tombstones() -> [DeviceRevocation; 3] {
     let first = tombstone(Issuer::Master(master().id()));
     let second = DeviceRevocation {
