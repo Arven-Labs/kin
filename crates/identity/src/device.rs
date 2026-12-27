@@ -280,7 +280,7 @@ impl DeviceCertificate {
             payload.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
             payload.extend_from_slice(&encoded);
         }
-        payload.extend_from_slice(&created_at.to_be_bytes());
+        payload.extend_from_slice(&created_at.to_le_bytes());
         payload
     }
 
