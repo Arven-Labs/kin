@@ -544,7 +544,8 @@ impl std::error::Error for RelayProtectRefused {}
 /// A conferência de antes do `--protect` falhou ao abrir `file` (P31 f3). Roda antes de qualquer escrita:
 /// "nada foi alterado" vale em todos os casos (num diretório misto de uma rodada anterior, um arquivo já pode
 /// estar selado; por isso o texto diz "nesta execução"). Embrulha o erro de origem (acessível por `source`:
-/// quem decide pelo tipo percorre a cadeia, como `assert_wrong_passphrase`).
+/// quem decide pelo tipo percorre a cadeia, como `assert_wrong_passphrase`). Também carrega o erro do par
+/// `authority.key`/`authority.cert` (P31 (f)): aí o arquivo abriu, e o texto ignora `file` e `sealed`.
 struct ProtectCheckFailed {
     file: String,
     /// `true`: o arquivo está selado e não abriu com a senha digitada; `false`: está em claro e não abre.
@@ -563,7 +564,7 @@ impl std::fmt::Display for ProtectCheckFailed {
         if matches!(source, kin_identity::Error::AuthorityIsMaster) {
             write!(
                 f,
-                "authority.key é a própria mestra, e a mestra não pode ficar no primário: nada foi alterado nesta execução; tire os dois arquivos e gere uma autoridade com `kin cold rotate-authority`"
+                "authority.key é a própria mestra, e a mestra não pode ficar no primário: nada foi alterado nesta execução; guarde os dois arquivos fora daqui (não apague: o authority.key é a mestra)"
             )
         } else if matches!(
             source,
@@ -4061,7 +4062,7 @@ mod tests {
         std::fs::write(dir.path().join(AUTHORITY_KEY_FILE), &bytes).unwrap();
         std::fs::write(dir.path().join(AUTHORITY_CERT_FILE), chain.to_bytes()).unwrap();
 
-        let expected = "authority.key é a própria mestra, e a mestra não pode ficar no primário: nada foi alterado nesta execução; tire os dois arquivos e gere uma autoridade com `kin cold rotate-authority`";
+        let expected = "authority.key é a própria mestra, e a mestra não pode ficar no primário: nada foi alterado nesta execução; guarde os dois arquivos fora daqui (não apague: o authority.key é a mestra)";
         assert_protect_refuses_untouched(dir.path(), PASS, false, expected);
     }
 
@@ -4093,6 +4094,25 @@ mod tests {
             false,
             "senha errada ou authority.key corrompido: nada foi alterado nesta execução",
         );
+    }
+
+    /// Caracterização: com as duas chaves já seladas não há o que cifrar, o par não é conferido e o relay
+    /// segue subindo mesmo com o `authority.cert` ilegível (ele não usa a autoridade).
+    #[test]
+    fn the_relay_with_protect_and_sealed_keys_ignores_the_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        plain_primary(dir.path());
+        let key_path = dir.path().join(AUTHORITY_KEY_FILE);
+        kin_identity::AuthorityKey::generate()
+            .save_sealed(&key_path, PASS, KdfParams::MIN)
+            .unwrap();
+        DeviceKey::protect(&dev_path(dir.path()), PASS, KdfParams::MIN).unwrap();
+        std::fs::write(dir.path().join(AUTHORITY_CERT_FILE), b"isto nao e um cert").unwrap();
+        let before = std::fs::read(&key_path).unwrap();
+
+        load_device_only(dir.path(), Some(PASS), true, KdfParams::MIN).unwrap();
+
+        assert_eq!(std::fs::read(&key_path).unwrap(), before);
     }
 
     /// Caracterização: um par válido em claro segue sendo selado, pelo chat e pelo relay.
