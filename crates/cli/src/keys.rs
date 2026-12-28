@@ -817,6 +817,7 @@ fn protect_primary_dir(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if protect {
         let pass = passphrase.ok_or("--protect exige uma senha")?;
+        AuthorityCertificate::from_bytes(certificate_bytes)?;
         check_passphrase_before_sealing(key_path, device_path, pass, verifier, |path, p| {
             // A chave primeiro: com a senha errada o erro é o da senha, não o do certificado.
             let key = AuthorityKey::load_with(path, p)?;
