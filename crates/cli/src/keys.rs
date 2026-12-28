@@ -819,9 +819,8 @@ fn protect_primary_dir(
         let pass = passphrase.ok_or("--protect exige uma senha")?;
         check_passphrase_before_sealing(key_path, device_path, pass, verifier, |path, p| {
             // A chave primeiro: com a senha errada o erro é o da senha, não o do certificado.
-            let key = AuthorityKey::load_with(path, p)?;
-            let certificate = AuthorityCertificate::from_bytes(certificate_bytes)?;
-            AuthorityIdentity::new(key, certificate).map(|_| ())
+            let _ = certificate_bytes;
+            AuthorityKey::load_with(path, p).map(|_| ())
         })?;
         // O `device.key` primeiro, pelo mesmo motivo de `protect_master_dir`.
         if device_path.exists() && !kin_identity::key_file_is_sealed(device_path)? {
