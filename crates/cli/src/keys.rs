@@ -561,7 +561,7 @@ impl std::fmt::Display for ProtectCheckFailed {
             source,
         } = self;
         // Os erros do par `authority.key`/`authority.cert` (P31 (f)): o arquivo abriu, o par é que não serve.
-        if matches!(source, kin_identity::Error::AuthorityIsMaster) {
+        if matches!(source, kin_identity::Error::AuthorityIsMaster) && file.is_empty() {
             write!(
                 f,
                 "authority.key é a própria mestra, e a mestra não pode ficar no primário: nada foi alterado nesta execução; guarde os dois arquivos fora daqui (não apague: o authority.key é a mestra)"
