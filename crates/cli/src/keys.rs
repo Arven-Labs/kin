@@ -401,7 +401,8 @@ enum Verifier {
 /// Só o `device.key` selado confere a senha para o relay; se o único selado é `key_path` (mestra ou
 /// autoridade), o relay recusa em vez de abri-lo.
 ///
-/// `read_key` lê a mestra ou a autoridade (em claro com `None`, selada com a senha); só lê.
+/// `read_key` lê a mestra ou a autoridade (em claro com `None`, selada com a senha); só lê. No primário também
+/// confere o par com o `authority.cert` (P31 (f)), senão o arquivo seria selado antes de o par ser recusado.
 fn check_passphrase_before_sealing(
     key_path: &Path,
     device_path: &Path,
@@ -462,7 +463,8 @@ fn check_passphrase_before_sealing(
 /// Abre só o `device.key` para o `--serve-relay` (P31 (g)): o relay não usa a mestra nem a autoridade, então
 /// não as abre, não as cria e não as decifra (o `--protect` ainda lê e sela as que estão em claro, conferindo a
 /// senha só contra o `device.key`: com a mestra ou a autoridade seladas e o `device.key` em claro ele recusa,
-/// P31 (g1)). Mesmo despacho por modo de `load` e as mesmas recusas.
+/// P31 (g1)). Com `--protect`, um `authority.key` em claro também é conferido contra o `authority.cert` (P31 (f)).
+/// Mesmo despacho por modo de `load` e as mesmas recusas.
 ///
 /// Como a senha é conferida **abrindo** um arquivo, sem a mestra ou a autoridade o `device.key` é o único
 /// verificador. Com senha, se ele não existe e há `identity.key` ou `authority.key`, o relay recusa criá-lo:
@@ -479,10 +481,11 @@ pub fn load_device_only(
         return paired_device(dir, passphrase, protect, params).map(|(_, device)| device);
     }
     if present(&dir.join(AUTHORITY_KEY_FILE))? || present(&dir.join(AUTHORITY_CERT_FILE))? {
-        let (key_path, _certificate, device_path) = primary_files(dir)?;
+        let (key_path, certificate_bytes, device_path) = primary_files(dir)?;
         refuse_device_creation_without_verifier(&device_path, AUTHORITY_KEY_FILE, passphrase)?;
         protect_primary_dir(
             &key_path,
+            &certificate_bytes,
             &device_path,
             passphrase,
             protect,
@@ -541,7 +544,8 @@ impl std::error::Error for RelayProtectRefused {}
 /// A conferência de antes do `--protect` falhou ao abrir `file` (P31 f3). Roda antes de qualquer escrita:
 /// "nada foi alterado" vale em todos os casos (num diretório misto de uma rodada anterior, um arquivo já pode
 /// estar selado; por isso o texto diz "nesta execução"). Embrulha o erro de origem (acessível por `source`:
-/// quem decide pelo tipo percorre a cadeia, como `assert_wrong_passphrase`).
+/// quem decide pelo tipo percorre a cadeia, como `assert_wrong_passphrase`). Também carrega o erro do par
+/// `authority.key`/`authority.cert` (P31 (f)): aí o arquivo abriu, e o texto ignora `file` e `sealed`.
 struct ProtectCheckFailed {
     file: String,
     /// `true`: o arquivo está selado e não abriu com a senha digitada; `false`: está em claro e não abre.
@@ -556,7 +560,22 @@ impl std::fmt::Display for ProtectCheckFailed {
             sealed,
             source,
         } = self;
-        if !*sealed {
+        // Os erros do par `authority.key`/`authority.cert` (P31 (f)): o arquivo abriu, o par é que não serve.
+        if matches!(source, kin_identity::Error::AuthorityIsMaster) {
+            write!(
+                f,
+                "authority.key é a própria mestra, e a mestra não pode ficar no primário: nada foi alterado nesta execução; guarde os dois arquivos fora daqui (não apague: o authority.key é a mestra)"
+            )
+        } else if matches!(
+            source,
+            kin_identity::Error::AuthorityKeyMismatch
+                | kin_identity::Error::InvalidAuthorityCertificate
+        ) {
+            write!(
+                f,
+                "authority.key e authority.cert não formam um par válido ({source}): nada foi alterado nesta execução; restaure os dois arquivos da mesma cópia"
+            )
+        } else if !*sealed {
             write!(
                 f,
                 "{file} em claro não abre ({source}): nada foi alterado nesta execução; corrija ou restaure o arquivo"
@@ -750,6 +769,7 @@ fn load_primary(
     let (key_path, certificate_bytes, device_path) = primary_files(dir)?;
     protect_primary_dir(
         &key_path,
+        &certificate_bytes,
         &device_path,
         passphrase,
         protect,
@@ -788,6 +808,7 @@ fn primary_files(dir: &Path) -> Result<(PathBuf, Vec<u8>, PathBuf), Box<dyn std:
 /// `--protect` no primário: cifra no lugar o `authority.key` e o `device.key` que ainda estão em claro.
 fn protect_primary_dir(
     key_path: &Path,
+    certificate_bytes: &[u8],
     device_path: &Path,
     passphrase: Option<&[u8]>,
     protect: bool,
@@ -797,7 +818,10 @@ fn protect_primary_dir(
     if protect {
         let pass = passphrase.ok_or("--protect exige uma senha")?;
         check_passphrase_before_sealing(key_path, device_path, pass, verifier, |path, p| {
-            AuthorityKey::load_with(path, p).map(|_| ())
+            // A chave primeiro: com a senha errada o erro é o da senha, não o do certificado.
+            let key = AuthorityKey::load_with(path, p)?;
+            let certificate = AuthorityCertificate::from_bytes(certificate_bytes)?;
+            AuthorityIdentity::new(key, certificate).map(|_| ())
         })?;
         // O `device.key` primeiro, pelo mesmo motivo de `protect_master_dir`.
         if device_path.exists() && !kin_identity::key_file_is_sealed(device_path)? {
@@ -3909,5 +3933,209 @@ mod tests {
 
         assert!(kin_identity::key_file_is_sealed(&id_path(dir.path())).unwrap());
         assert!(kin_identity::key_file_is_sealed(&dev_path(dir.path())).unwrap());
+    }
+
+    // ---- P31 (f): `--protect` confere o par `authority.key`/`authority.cert` ANTES de selar ----
+
+    /// Primário em claro e válido: `authority.key`, `authority.cert` e `device.key`. Devolve a mestra.
+    fn plain_primary(dir: &Path) -> StandaloneIdentity {
+        let master = StandaloneIdentity::generate();
+        let key = kin_identity::AuthorityKey::generate();
+        let chain = master.certify_authority(&key.public_key(), 1).unwrap();
+        std::fs::write(dir.join(AUTHORITY_KEY_FILE), key.to_bytes().unwrap()).unwrap();
+        std::fs::write(dir.join(AUTHORITY_CERT_FILE), chain.to_bytes()).unwrap();
+        std::fs::write(dev_path(dir), DeviceKey::generate().to_bytes().unwrap()).unwrap();
+        master
+    }
+
+    /// Troca o `authority.key` por outro em claro: o `authority.cert` deixa de ser o dele.
+    fn replace_authority_key(dir: &Path) {
+        let other = kin_identity::AuthorityKey::generate();
+        std::fs::write(dir.join(AUTHORITY_KEY_FILE), other.to_bytes().unwrap()).unwrap();
+    }
+
+    fn invalid_pair_message(reason: Error) -> String {
+        format!(
+            "authority.key e authority.cert não formam um par válido ({reason}): nada foi alterado nesta execução; restaure os dois arquivos da mesma cópia"
+        )
+    }
+
+    /// O `--protect` recusa com `expected` e não muda um byte de nenhum dos três arquivos.
+    fn assert_protect_refuses_untouched(dir: &Path, pass: &[u8], relay: bool, expected: &str) {
+        let paths = [
+            dir.join(AUTHORITY_KEY_FILE),
+            dir.join(AUTHORITY_CERT_FILE),
+            dev_path(dir),
+        ];
+        let before: Vec<Vec<u8>> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
+
+        let err = protect_error(dir, pass, relay);
+
+        for (path, bytes) in paths.iter().zip(&before) {
+            assert_eq!(
+                &std::fs::read(path).unwrap(),
+                bytes,
+                "{path:?} mudou: {err}"
+            );
+        }
+        assert_eq!(err.to_string(), expected);
+        assert_eq!(format!("{err:?}"), expected);
+    }
+
+    #[test]
+    fn protect_refuses_a_certificate_for_another_authority_key_before_sealing() {
+        let dir = tempfile::tempdir().unwrap();
+        plain_primary(dir.path());
+        replace_authority_key(dir.path());
+
+        let expected = invalid_pair_message(Error::AuthorityKeyMismatch);
+        assert_protect_refuses_untouched(dir.path(), PASS, false, &expected);
+    }
+
+    #[test]
+    fn protect_refuses_a_bad_pair_without_sealing_the_authority_next_to_a_sealed_device() {
+        let dir = tempfile::tempdir().unwrap();
+        plain_primary(dir.path());
+        replace_authority_key(dir.path());
+        DeviceKey::protect(&dev_path(dir.path()), PASS, KdfParams::MIN).unwrap();
+
+        let expected = invalid_pair_message(Error::AuthorityKeyMismatch);
+        assert_protect_refuses_untouched(dir.path(), PASS, false, &expected);
+    }
+
+    #[test]
+    fn protect_refuses_a_bad_pair_without_sealing_the_device_next_to_a_sealed_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        plain_primary(dir.path());
+        kin_identity::AuthorityKey::generate()
+            .save_sealed(&dir.path().join(AUTHORITY_KEY_FILE), PASS, KdfParams::MIN)
+            .unwrap();
+
+        let expected = invalid_pair_message(Error::AuthorityKeyMismatch);
+        assert_protect_refuses_untouched(dir.path(), PASS, false, &expected);
+    }
+
+    #[test]
+    fn the_relay_with_protect_refuses_a_bad_pair_before_sealing() {
+        let dir = tempfile::tempdir().unwrap();
+        plain_primary(dir.path());
+        replace_authority_key(dir.path());
+
+        let expected = invalid_pair_message(Error::AuthorityKeyMismatch);
+        assert_protect_refuses_untouched(dir.path(), PASS, true, &expected);
+    }
+
+    #[test]
+    fn protect_refuses_an_unreadable_authority_certificate_before_sealing() {
+        let dir = tempfile::tempdir().unwrap();
+        plain_primary(dir.path());
+        std::fs::write(dir.path().join(AUTHORITY_CERT_FILE), b"isto nao e um cert").unwrap();
+
+        let expected = invalid_pair_message(Error::InvalidAuthorityCertificate);
+        assert_protect_refuses_untouched(dir.path(), PASS, false, &expected);
+    }
+
+    /// Certificado que se lê mas cuja assinatura não confere (o último byte é da assinatura).
+    #[test]
+    fn protect_refuses_a_tampered_authority_certificate_before_sealing() {
+        let dir = tempfile::tempdir().unwrap();
+        plain_primary(dir.path());
+        let cert_path = dir.path().join(AUTHORITY_CERT_FILE);
+        let mut bytes = std::fs::read(&cert_path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(AuthorityCertificate::from_bytes(&bytes).is_ok());
+        std::fs::write(&cert_path, bytes).unwrap();
+
+        let expected = invalid_pair_message(Error::InvalidAuthorityCertificate);
+        assert_protect_refuses_untouched(dir.path(), PASS, false, &expected);
+    }
+
+    #[test]
+    fn protect_refuses_the_master_as_its_own_authority_before_sealing() {
+        let dir = tempfile::tempdir().unwrap();
+        let master = plain_primary(dir.path());
+        let bytes = master.to_bytes().unwrap();
+        let as_authority = kin_identity::AuthorityKey::from_bytes(&bytes).unwrap();
+        let chain = master
+            .certify_authority(&as_authority.public_key(), 1)
+            .unwrap();
+        std::fs::write(dir.path().join(AUTHORITY_KEY_FILE), &bytes).unwrap();
+        std::fs::write(dir.path().join(AUTHORITY_CERT_FILE), chain.to_bytes()).unwrap();
+
+        let expected = "authority.key é a própria mestra, e a mestra não pode ficar no primário: nada foi alterado nesta execução; guarde os dois arquivos fora daqui (não apague: o authority.key é a mestra)";
+        assert_protect_refuses_untouched(dir.path(), PASS, false, expected);
+    }
+
+    #[test]
+    fn the_relay_with_protect_refuses_a_bad_pair_next_to_a_sealed_device() {
+        let dir = tempfile::tempdir().unwrap();
+        plain_primary(dir.path());
+        replace_authority_key(dir.path());
+        DeviceKey::protect(&dev_path(dir.path()), PASS, KdfParams::MIN).unwrap();
+
+        let expected = invalid_pair_message(Error::AuthorityKeyMismatch);
+        assert_protect_refuses_untouched(dir.path(), PASS, true, &expected);
+    }
+
+    /// Caracterização: a chave selada é aberta antes de o certificado ser lido, então a senha errada
+    /// continua sendo o erro.
+    #[test]
+    fn protect_with_a_wrong_passphrase_blames_the_passphrase_and_not_the_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        plain_primary(dir.path());
+        kin_identity::AuthorityKey::generate()
+            .save_sealed(&dir.path().join(AUTHORITY_KEY_FILE), PASS, KdfParams::MIN)
+            .unwrap();
+        std::fs::write(dir.path().join(AUTHORITY_CERT_FILE), b"isto nao e um cert").unwrap();
+
+        assert_protect_refuses_untouched(
+            dir.path(),
+            OTHER_PASS,
+            false,
+            "senha errada ou authority.key corrompido: nada foi alterado nesta execução",
+        );
+    }
+
+    /// Caracterização: com as duas chaves já seladas não há o que cifrar, o par não é conferido e o relay
+    /// segue subindo mesmo com o `authority.cert` ilegível (ele não usa a autoridade).
+    #[test]
+    fn the_relay_with_protect_and_sealed_keys_ignores_the_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        plain_primary(dir.path());
+        let key_path = dir.path().join(AUTHORITY_KEY_FILE);
+        kin_identity::AuthorityKey::generate()
+            .save_sealed(&key_path, PASS, KdfParams::MIN)
+            .unwrap();
+        DeviceKey::protect(&dev_path(dir.path()), PASS, KdfParams::MIN).unwrap();
+        std::fs::write(dir.path().join(AUTHORITY_CERT_FILE), b"isto nao e um cert").unwrap();
+        let before = std::fs::read(&key_path).unwrap();
+
+        load_device_only(dir.path(), Some(PASS), true, KdfParams::MIN).unwrap();
+
+        assert_eq!(std::fs::read(&key_path).unwrap(), before);
+    }
+
+    /// Caracterização: um par válido em claro segue sendo selado, pelo chat e pelo relay.
+    #[test]
+    fn protect_seals_a_plain_primary_with_a_valid_pair() {
+        for relay in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            plain_primary(dir.path());
+
+            if relay {
+                load_device_only(dir.path(), Some(PASS), true, KdfParams::MIN).unwrap();
+            } else {
+                load(dir.path(), Some(PASS), true, KdfParams::MIN).unwrap();
+            }
+
+            for path in [dir.path().join(AUTHORITY_KEY_FILE), dev_path(dir.path())] {
+                assert!(
+                    kin_identity::key_file_is_sealed(&path).unwrap(),
+                    "relay={relay} {path:?}"
+                );
+            }
+            let (loaded, _) = load(dir.path(), Some(PASS), false, KdfParams::MIN).unwrap();
+            assert!(matches!(loaded, LocalIdentity::Primary(_)), "relay={relay}");
+        }
     }
 }

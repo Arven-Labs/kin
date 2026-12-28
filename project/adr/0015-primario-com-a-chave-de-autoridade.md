@@ -58,7 +58,7 @@ Sem críticos. Confirmou a ordem das recusas no `load_primary`, a interação co
 | 1: o primário reaproveitava o certificado guardado sem conferir o emissor; o aviso de v4 podia ser falso | importante | **feito**: `ensure_current_issuer` recusa (decisão do dono); 2 testes que falharam antes |
 | 2: teto do `authority.cert` só no `stat` (`/dev/zero`, FIFO, troca entre `stat` e leitura) | sugestão | **feito**: só arquivo regular e `take(LIMITE+1)`; teste sem prova de vermelho |
 | 3: `device.key` criado antes de uma recusa do `Chat::open` | sugestão | comentário corrigido; **pendência** (P31), igual no modo mestra |
-| 4: `--protect` regrava antes de validar | sugestão | **pendência** (P31), igual no modo mestra |
+| 4: `--protect` regrava antes de validar | sugestão | **feito**: a senha e o conteúdo na Sessão 78 (PR #692), o par `authority.key`/`authority.cert` na Sessão 104 (PR #970); a corrida de dois `--protect` segue no P31 |
 | 5: `exists()` trata link quebrado como ausente e o diretório ganha uma mestra nova | sugestão | **feito**: `symlink_metadata`; teste que falhou antes |
 | 6: `--serve-relay` decifra a autoridade sem precisar | sugestão | **fechado na Sessão 76 (PR #677)**: o relay abre só o `device.key` (`keys::load_device_only`), no primário e no modo mestra |
 | 7: ADR 0015 citado e inexistente | sugestão | este arquivo |
