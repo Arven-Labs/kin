@@ -401,7 +401,8 @@ enum Verifier {
 /// Só o `device.key` selado confere a senha para o relay; se o único selado é `key_path` (mestra ou
 /// autoridade), o relay recusa em vez de abri-lo.
 ///
-/// `read_key` lê a mestra ou a autoridade (em claro com `None`, selada com a senha); só lê.
+/// `read_key` lê a mestra ou a autoridade (em claro com `None`, selada com a senha); só lê. No primário também
+/// confere o par com o `authority.cert` (P31 (f)), senão o arquivo seria selado antes de o par ser recusado.
 fn check_passphrase_before_sealing(
     key_path: &Path,
     device_path: &Path,
@@ -462,7 +463,8 @@ fn check_passphrase_before_sealing(
 /// Abre só o `device.key` para o `--serve-relay` (P31 (g)): o relay não usa a mestra nem a autoridade, então
 /// não as abre, não as cria e não as decifra (o `--protect` ainda lê e sela as que estão em claro, conferindo a
 /// senha só contra o `device.key`: com a mestra ou a autoridade seladas e o `device.key` em claro ele recusa,
-/// P31 (g1)). Mesmo despacho por modo de `load` e as mesmas recusas.
+/// P31 (g1)). Com `--protect`, um `authority.key` em claro também é conferido contra o `authority.cert` (P31 (f)).
+/// Mesmo despacho por modo de `load` e as mesmas recusas.
 ///
 /// Como a senha é conferida **abrindo** um arquivo, sem a mestra ou a autoridade o `device.key` é o único
 /// verificador. Com senha, se ele não existe e há `identity.key` ou `authority.key`, o relay recusa criá-lo:
@@ -479,10 +481,11 @@ pub fn load_device_only(
         return paired_device(dir, passphrase, protect, params).map(|(_, device)| device);
     }
     if present(&dir.join(AUTHORITY_KEY_FILE))? || present(&dir.join(AUTHORITY_CERT_FILE))? {
-        let (key_path, _certificate, device_path) = primary_files(dir)?;
+        let (key_path, certificate_bytes, device_path) = primary_files(dir)?;
         refuse_device_creation_without_verifier(&device_path, AUTHORITY_KEY_FILE, passphrase)?;
         protect_primary_dir(
             &key_path,
+            &certificate_bytes,
             &device_path,
             passphrase,
             protect,
@@ -556,7 +559,22 @@ impl std::fmt::Display for ProtectCheckFailed {
             sealed,
             source,
         } = self;
-        if !*sealed {
+        // Os erros do par `authority.key`/`authority.cert` (P31 (f)): o arquivo abriu, o par é que não serve.
+        if matches!(source, kin_identity::Error::AuthorityIsMaster) {
+            write!(
+                f,
+                "authority.key é a própria mestra, e a mestra não pode ficar no primário: nada foi alterado nesta execução; tire os dois arquivos e gere uma autoridade com `kin cold rotate-authority`"
+            )
+        } else if matches!(
+            source,
+            kin_identity::Error::AuthorityKeyMismatch
+                | kin_identity::Error::InvalidAuthorityCertificate
+        ) {
+            write!(
+                f,
+                "authority.key e authority.cert não formam um par válido ({source}): nada foi alterado nesta execução; restaure os dois arquivos da mesma cópia"
+            )
+        } else if !*sealed {
             write!(
                 f,
                 "{file} em claro não abre ({source}): nada foi alterado nesta execução; corrija ou restaure o arquivo"
@@ -750,6 +768,7 @@ fn load_primary(
     let (key_path, certificate_bytes, device_path) = primary_files(dir)?;
     protect_primary_dir(
         &key_path,
+        &certificate_bytes,
         &device_path,
         passphrase,
         protect,
@@ -788,6 +807,7 @@ fn primary_files(dir: &Path) -> Result<(PathBuf, Vec<u8>, PathBuf), Box<dyn std:
 /// `--protect` no primário: cifra no lugar o `authority.key` e o `device.key` que ainda estão em claro.
 fn protect_primary_dir(
     key_path: &Path,
+    certificate_bytes: &[u8],
     device_path: &Path,
     passphrase: Option<&[u8]>,
     protect: bool,
@@ -797,7 +817,10 @@ fn protect_primary_dir(
     if protect {
         let pass = passphrase.ok_or("--protect exige uma senha")?;
         check_passphrase_before_sealing(key_path, device_path, pass, verifier, |path, p| {
-            AuthorityKey::load_with(path, p).map(|_| ())
+            // A chave primeiro: com a senha errada o erro é o da senha, não o do certificado.
+            let key = AuthorityKey::load_with(path, p)?;
+            let certificate = AuthorityCertificate::from_bytes(certificate_bytes)?;
+            AuthorityIdentity::new(key, certificate).map(|_| ())
         })?;
         // O `device.key` primeiro, pelo mesmo motivo de `protect_master_dir`.
         if device_path.exists() && !kin_identity::key_file_is_sealed(device_path)? {
