@@ -821,7 +821,11 @@ fn protect_primary_dir(
             // A chave primeiro: com a senha errada o erro é o da senha, não o do certificado.
             let key = AuthorityKey::load_with(path, p)?;
             let certificate = AuthorityCertificate::from_bytes(certificate_bytes)?;
-            AuthorityIdentity::new(key, certificate).map(|_| ())
+            AuthorityIdentity::new(key, certificate)?;
+            if p.is_none() {
+                return Err(kin_identity::Error::InvalidAuthorityKey);
+            }
+            Ok(())
         })?;
         // O `device.key` primeiro, pelo mesmo motivo de `protect_master_dir`.
         if device_path.exists() && !kin_identity::key_file_is_sealed(device_path)? {
