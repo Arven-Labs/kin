@@ -3455,3 +3455,28 @@ Pedido: "bora continuar" (o ag7 era o item aberto citado no fecho anterior). **Q
   - `a9439c5`: caracterização, sem rodada vermelha (`CI` verde, run 52060625988). `785e5b1` (só o docstring; base das mutações, `CI` verde, run 52061500181).
   - **Revisor** (`adversarial-reviewer`, sobre `a9439c5`): 0 crítico, 0 importante, 2 sugestões. Aplicada a S1 (o docstring diz o que fica com o vetor); a S2 (comentário do teste vizinho fala em `created_at` e o código altera a assinatura da cadeia) não foi mexida, é anterior ao PR. Sem `security-auditor`: nada de produção mudou.
 - **Mutações** (#968 e #969, fechadas; base `785e5b1`, previsão escrita antes; passo `Tests`, 0 sobreviventes): tirar a identidade e tirar o `created_at` do emissor no payload derrubaram, cada uma, o teste novo e `a_freshness_proof_signs_the_fixed_payload`, como previsto.
+
+### 2026-12-28 — Sessão 104: P31 (f), `--protect` confere o par de autoridade antes de selar (1 PR; individual)
+
+Pedido: seguir a recomendação da abertura (P31 (f)). **Quem usa:** ninguém (motor sem app); não conta para o produto da vez (`anchor`). Planejado em plan mode, com o `security-auditor` lendo o plano.
+
+- **PR #970** (`fix/protect-par-autoridade`): o `--protect` no primário selava o `authority.key` e só depois recusava um `authority.cert` que não forma par com ele. Agora confere antes do 1º selo (`crates/cli/src/keys.rs`); o relay também recusa (**mudança de comportamento**: com a chave em claro e par errado ele antes selava e subia). Dois textos de erro novos, escolhidos pelo dono; o da mestra foi trocado depois das revisões (o `kin cold rotate-authority` recusa mestra em claro). `PENDING.md` e ADR 0015.
+  - Vermelho `18f21fd` (só testes; run 52398087930): 8 testes falharam, os previstos. `97e1c56` (correção; run cancelado pelo push seguinte). `f2c1b4d` (achados das revisões; base das mutações): run 52400944578, **tentativa 1 falhou** em `messages_queued_for_a_peer_that_lost_its_database_still_arrive` (`kin-chat`, fora do diff, `sem mensagem`), **tentativa 2 verde**; causa não conhecida.
+  - São 11 testes novos: 8 vermelhos antes e 3 de caracterização. O texto esperado do teste da mestra mudou depois da rodada vermelha, então esse texto não teve vermelho próprio (a mutação m4 o prende).
+  - **Revisões** (`security-auditor` e `adversarial-reviewer`, `97e1c56` e delta `f2c1b4d`): 0 crítico, 0 médio; o importante era o registro, feito aqui. Os limites ficaram no P31 (f6 a f9).
+- **Mutações** (#971 a #979, fechadas; base `f2c1b4d`, previsão escrita antes; passo `Tests`, 0 sobreviventes, só os testes previstos):
+
+| # | Mutação | Testes que caíram |
+|---|---|---|
+| m1 | tirar a conferência do par | os 8 da rodada vermelha |
+| m2 | texto do par sem o erro de chave trocada | os 5 de chave trocada |
+| m3 | texto do par sem o erro de certificado inválido | o ilegível e o adulterado |
+| m4 | texto da mestra nunca escolhido | o da mestra |
+| m5 | relay sem a conferência | os 2 do relay |
+| m6 | conferir só com a chave em claro | o da chave selada |
+| m7 | ler o certificado antes da chave | o da senha errada |
+| m8 | par válido em claro recusado | o do par válido |
+| m9 | ler o certificado mesmo sem nada a selar | o ilegível, o da senha errada e o do relay com tudo selado |
+
+  - A m2 e a m3 foram barradas pelo `cargo fmt --check` na 1ª tentativa (nada publicado) e refeitas trocando a variante em vez de tirá-la.
+- **Não verificado:** nenhuma prova ao vivo com o binário. Os limites f7 e f8 vêm de leitura.
