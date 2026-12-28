@@ -820,6 +820,9 @@ fn protect_primary_dir(
         check_passphrase_before_sealing(key_path, device_path, pass, verifier, |path, p| {
             // A chave primeiro: com a senha errada o erro é o da senha, não o do certificado.
             let key = AuthorityKey::load_with(path, p)?;
+            if matches!(verifier, Verifier::DeviceKeyOnly) {
+                return Ok(());
+            }
             let certificate = AuthorityCertificate::from_bytes(certificate_bytes)?;
             AuthorityIdentity::new(key, certificate).map(|_| ())
         })?;
