@@ -569,7 +569,7 @@ impl std::fmt::Display for ProtectCheckFailed {
         } else if matches!(
             source,
             kin_identity::Error::AuthorityKeyMismatch
-                | kin_identity::Error::InvalidAuthorityCertificate
+                | kin_identity::Error::PairCertificateMismatch
         ) {
             write!(
                 f,
