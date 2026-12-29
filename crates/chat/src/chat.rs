@@ -1043,7 +1043,7 @@ impl Chat {
                 Conversation::load(&chat.device, &id).map_err(Error::while_opening(peer))?
             else {
                 chat.device
-                    .forget_conversation(&label)
+                    .forget_conversation("nao-e-este")
                     .map_err(Error::while_opening(peer))?;
                 continue;
             };
