@@ -707,9 +707,9 @@ pub struct Chat {
     admitted: HashMap<PeerId, [u8; 16]>,
     /// Certificado que o `Hello` desta conexão apresentou, com a cadeia conferida e o Peer ID de rede igual
     /// ao da conexão (P18 PR 3, ADR 0039). É pela identidade dele que o portão admite a minha identidade e as
-    /// aceitas por `trust`, sem token. Guarda o certificado inteiro porque o tombstone pode chegar depois
-    /// (P31 au5 b): `presented_revoked` o reconfere a cada uso. Em memória: cai com a conexão, com a conversa
-    /// pronta e no `accept` de um convite com outro certificado.
+    /// aceitas por `trust`, sem token. Guarda o certificado inteiro porque o tombstone ou o trinco v4 podem
+    /// chegar depois (P31 au5 b): `presented_refused` o reconfere a cada uso. Em memória: cai com a conexão,
+    /// com a conversa pronta e no `accept` de um convite com outro certificado.
     hello_certificate: HashMap<PeerId, DeviceCertificate>,
     /// Peers que disseram no `Hello` que **não** têm a conversa que eu tenho com eles (P16): o `KeyPackage`
     /// ou o `Welcome` deles pode, então, substituir a conversa antiga (só com a mesma identidade). Em
@@ -1324,10 +1324,11 @@ impl Chat {
     /// Aprova o pedido pendente de `peer` e retoma o handshake: com o `KeyPackage` dele guardado (eu de menor
     /// Peer ID) a conversa nasce agora; sendo eu o de maior Peer ID, mando o meu `KeyPackage`, que não saiu
     /// enquanto o pedido esperava. `Ok(false)` se `peer` não tem pedido pendente ou o token dele já não vale
-    /// (gasto por outro, revogado) ou o certificado apresentado foi revogado: nada é aprovado.
+    /// (gasto por outro, revogado) ou o certificado apresentado é recusado (revogado, ou v3 de identidade já em
+    /// v4): nada é aprovado.
     pub fn approve(&mut self, peer: PeerId) -> Result<bool, Error> {
-        // P31 (au5 b): revogado não é aprovado; a pergunta vem antes de consumir o pedido (erro de leitura).
-        if !self.pending_approval.contains_key(&peer) || self.presented_revoked(&peer)? {
+        // P31 (au5 b): recusado não é aprovado; a pergunta vem antes de consumir o pedido (erro de leitura).
+        if !self.pending_approval.contains_key(&peer) || self.presented_refused(&peer)? {
             return Ok(false);
         }
         let live = match self.admitted.get(&peer) {
@@ -2550,19 +2551,20 @@ impl Chat {
         // Um certificado inválido, ou de outro Peer ID, é recusado inteiro (nem o token vale): quem o manda
         // está forjando ou com defeito.
         if let Some(certificate) = certificate {
-            // P31 (au3): device com tombstone é ignorado em silêncio, sem `KeyPackage`. O certificado só é
-            // lembrado para recusar os `Hello` seguintes (au5 b).
+            // P31 (au3): device com tombstone (em silêncio) ou v3 de identidade já em v4 (com um aviso) é
+            // ignorado, sem `KeyPackage`. O certificado só é lembrado para recusar os `Hello` seguintes (au5 b).
             if !self.note_hello_identity(peer, &certificate)? {
-                if self.presented_revoked(&peer)? {
+                if self.presented_refused(&peer)? {
                     self.held_key_packages.remove(&peer);
                 }
                 return Ok(());
             }
             introduced = true;
         }
-        // P31 (au5 b): o certificado apresentado nesta conexão foi revogado: nem token, nem pedido, nem
-        // aviso, nem `KeyPackage`. O `lost_state` fica: com uma conversa viva, ele é o que segura a fila.
-        if self.presented_revoked(&peer)? {
+        // P31 (au5 b): o certificado apresentado nesta conexão é recusado: nem token, nem pedido, nem
+        // `NotAdmitted`, nem `KeyPackage`. O `lost_state` fica: com uma conversa viva, ele é o que segura a
+        // fila.
+        if self.presented_refused(&peer)? {
             self.held_key_packages.remove(&peer);
             return Ok(());
         }
@@ -2665,10 +2667,10 @@ impl Chat {
     /// certificado é o da conexão, que o libp2p já autenticou: sem isso, qualquer um repetiria o certificado
     /// de uma identidade confiável. Guarda o certificado para o portão (`admits`).
     ///
-    /// Devolve `false` se o certificado tem tombstone (P31 au3): o chamador ignora o `Hello`, e o certificado
-    /// só é lembrado se não havia outro (au5 b), para o `Hello` seguinte, sem certificado, também ser
-    /// recusado. Erro de leitura do store falha fechado (`Err`). A revogação também é conferida depois, no
-    /// `Conversation::invite`/`join`.
+    /// Devolve `false` se o certificado tem tombstone (P31 au3) ou é v3 de uma identidade já em v4: o chamador
+    /// ignora o `Hello`, e o certificado só é lembrado se não havia outro (au5 b), para o `Hello` seguinte,
+    /// sem certificado, também ser recusado. Erro de leitura do store falha fechado (`Err`). As duas recusas
+    /// são conferidas de novo depois, no `Conversation::invite`/`join`.
     fn note_hello_identity(&mut self, peer: PeerId, certificate: &[u8]) -> Result<bool, Error> {
         let certificate =
             DeviceCertificate::from_bytes(certificate).map_err(|_| Error::Malformed)?;
@@ -2677,6 +2679,14 @@ impl Chat {
         }
         if self.device.is_revoked(&certificate)? {
             self.remember_certificate(peer, certificate);
+            return Ok(false);
+        }
+        // O `crypto` recusaria a conversa de qualquer jeito (ADR 0031). Diferente do revogado, avisa: o dono
+        // pode precisar parear o device de novo. Um aviso por conexão, quando o certificado é lembrado.
+        if self.device.is_downgraded(&certificate)? {
+            if self.remember_certificate(peer, certificate) {
+                self.drop_message(peer, CryptoError::Downgrade.into());
+            }
             return Ok(false);
         }
         // Com pedido pendente ou aprovado, a identidade que o dono viu é a que vale: um 2º `Hello` com outro
@@ -2692,19 +2702,27 @@ impl Chat {
         Ok(true)
     }
 
-    /// Guarda (com teto) o certificado revogado de `peer`, sem substituir o que já está lá.
-    fn remember_certificate(&mut self, peer: PeerId, certificate: DeviceCertificate) {
+    /// Guarda (com teto) o certificado recusado de `peer`, sem substituir o que já está lá. Devolve se
+    /// guardou.
+    fn remember_certificate(&mut self, peer: PeerId, certificate: DeviceCertificate) -> bool {
         if !self.hello_certificate.contains_key(&peer)
             && self.hello_certificate.len() < MAX_HELD_KEY_PACKAGES
         {
             self.hello_certificate.insert(peer, certificate);
+            return true;
         }
+        false
     }
 
-    /// P31 (au5 b): o certificado que `peer` apresentou nesta conexão tem tombstone? Erro de leitura sobe.
-    fn presented_revoked(&self, peer: &PeerId) -> Result<bool, Error> {
+    /// O certificado que `peer` apresentou nesta conexão é recusado: tem tombstone (P31 au5 b) ou é v3 de
+    /// uma identidade já em v4 (ADR 0032)? Perguntado a cada uso, porque os dois podem valer depois do
+    /// `Hello`. Erro de leitura sobe.
+    fn presented_refused(&self, peer: &PeerId) -> Result<bool, Error> {
         match self.hello_certificate.get(peer) {
-            Some(certificate) => Ok(self.device.is_revoked(certificate)?),
+            Some(certificate) => {
+                Ok(self.device.is_revoked(certificate)?
+                    || self.device.is_downgraded(certificate)?)
+            }
             None => Ok(false),
         }
     }
@@ -2732,14 +2750,14 @@ impl Chat {
     }
 
     /// `peer` pode abrir conversa comigo? Nunca, se o certificado que ele apresentou nesta conexão foi
-    /// revogado (P31 au5 b; com o mapa de 64 cheio ele não é guardado). Senão: sem a exigência, sempre. Com
-    /// ela, só quem já tem conversa, quem
+    /// revogado ou é v3 de identidade já em v4 (P31 au5 b; com o mapa de 64 cheio ele não é guardado). Senão:
+    /// sem a exigência, sempre. Com ela, só quem já tem conversa, quem
     /// eu discei (por convite ou por `dial` com Peer ID fixado), os devices de uma identidade confiável
     /// (por lista ou pelo certificado autenticado do `Hello`: a minha identidade e as aceitas por `trust`),
     /// ou quem apresentou um token que **ainda** está vivo (outro peer pode tê-lo gastado ou eu o ter
     /// revogado desde o `Hello`).
     fn admits(&self, peer: &PeerId) -> Result<bool, Error> {
-        if self.presented_revoked(peer)? {
+        if self.presented_refused(peer)? {
             return Ok(false);
         }
         if !self.require_invite
@@ -2848,9 +2866,9 @@ impl Chat {
         if self.refused_key_packages.contains(&peer) {
             return Ok(());
         }
-        // P31 (au5 b): revogado depois do `Hello`: descarta. Sem poder ler o store, guarda (como o erro de
+        // P31 (au5 b): recusado depois do `Hello`: descarta. Sem poder ler o store, guarda (como o erro de
         // leitura do `admits`, abaixo) e sobe o erro.
-        match self.presented_revoked(&peer) {
+        match self.presented_refused(&peer) {
             Ok(false) => {}
             Ok(true) => {
                 self.held_key_packages.remove(&peer);
@@ -4028,7 +4046,8 @@ impl Chat {
     }
 
     /// P31 (au5 b): o pedido de entrada (P18 d), a aprovação e o `KeyPackage` guardado de um certificado
-    /// revogado saem. Um erro de leitura do store não esquece e vira `Dropped`; a próxima varredura repete.
+    /// recusado (revogado, ou v3 de identidade já em v4) saem. Um erro de leitura do store não esquece e vira
+    /// `Dropped`; a próxima varredura repete.
     fn forget_revoked_requests(&mut self) {
         let waiting: HashSet<PeerId> = self
             .pending_approval
@@ -4038,7 +4057,7 @@ impl Chat {
             .copied()
             .collect();
         for peer in waiting {
-            match self.presented_revoked(&peer) {
+            match self.presented_refused(&peer) {
                 Ok(true) => {
                     self.pending_approval.remove(&peer);
                     self.approved.remove(&peer);
@@ -4149,13 +4168,12 @@ impl Chat {
         // tenta de novo) e nada foi esquecido ainda. É outro arquivo SQLite, então não há atomicidade com o
         // banco do `crypto`: por isso a ordem, e não uma transação.
         let failed = self.outbox.forget_peer(&peer)?;
-        // P31 (au5 b): a conversa que nasceu nesta conexão apagou o certificado do `Hello`. Repõe o revogado
-        // antes de ela sumir, para o `Hello` seguinte, sem certificado, ser recusado.
-        if matches!(reason, Reason::Revoked)
-            && self.connected.contains(&peer)
+        // P31 (au5 b): a conversa que nasceu nesta conexão apagou o certificado do `Hello`. Repõe o recusado
+        // (revogado ou rebaixado) antes de ela sumir, para o `Hello` seguinte, sem certificado, ser recusado.
+        if self.connected.contains(&peer)
             && let Some(conversation) = self.conversations.get(&peer)
         {
-            // Sem perguntar ao store de novo: `presented_revoked` pergunta a cada uso e falha fechado.
+            // Sem perguntar ao store de novo: `presented_refused` pergunta a cada uso e falha fechado.
             let presented = conversation
                 .peer_certificates()
                 .unwrap_or_default()
@@ -5002,10 +5020,10 @@ impl Chat {
         if !self.connected.contains(&peer) || is_welcome != self.conversations.contains_key(&peer) {
             return;
         }
-        // P31 (au5 b): o `KeyPackage` não volta a quem foi revogado depois dele; sem saber, não reenvia e
-        // avisa.
+        // P31 (au5 b): o `KeyPackage` não volta a quem passou a ser recusado depois dele; sem saber, não reenvia
+        // e avisa.
         if matches!(envelope, Envelope::KeyPackage(_)) {
-            match self.presented_revoked(&peer) {
+            match self.presented_refused(&peer) {
                 Ok(false) => {}
                 Ok(true) => return,
                 Err(e) => {
