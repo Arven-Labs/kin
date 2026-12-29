@@ -2978,7 +2978,7 @@ impl Chat {
                         || self.refused_downgrade_packages.len() < MAX_HELD_KEY_PACKAGES)
                 {
                     let identities = self.refused_downgrade_packages.entry(peer).or_default();
-                    if identities.len() < MAX_REFUSED_DOWNGRADE_IDENTITIES
+                    if identities.len() <= MAX_REFUSED_DOWNGRADE_IDENTITIES
                         && !identities.contains(certificate.identity())
                     {
                         identities.push(certificate.identity().clone());
