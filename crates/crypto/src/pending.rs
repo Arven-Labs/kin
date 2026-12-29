@@ -50,6 +50,7 @@ impl PendingDevice {
         let signer_public = provider.meta(META_SIGNER)?;
         if has_certificate {
             // P31 (l): certificado sem a chave de assinatura é estado parcial, não um banco pareado.
+            provider.set_meta(META_SIGNER, &[0u8; 32])?;
             return Err(if signer_public.is_some() {
                 Error::AlreadyPaired
             } else {
