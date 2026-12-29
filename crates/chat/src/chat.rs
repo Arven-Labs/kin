@@ -2726,10 +2726,7 @@ impl Chat {
     /// `Hello`. Erro de leitura sobe.
     fn presented_refused(&self, peer: &PeerId) -> Result<bool, Error> {
         match self.hello_certificate.get(peer) {
-            Some(certificate) => {
-                Ok(self.device.is_revoked(certificate)?
-                    || self.device.is_downgraded(certificate)?)
-            }
+            Some(certificate) => Ok(self.device.is_revoked(certificate)?),
             None => Ok(false),
         }
     }
