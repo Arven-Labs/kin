@@ -155,7 +155,7 @@ impl CryptoDevice {
         }
         let (signer, certificate) = match load_signer(&provider)? {
             StoredSigner::Complete(signer, certificate) => (signer, *certificate),
-            StoredSigner::Absent => {
+            StoredSigner::Absent | StoredSigner::Pending => {
                 let signer = SignatureKeyPair::new(SignatureScheme::ED25519).map_err(Error::mls)?;
                 signer.store(provider.storage()).map_err(Error::mls)?;
                 let signing_key = public_key_from_ed25519(signer.public())?;
@@ -167,7 +167,7 @@ impl CryptoDevice {
             }
             // P31 (l): signer sem certificado (sem pedido) ou certificado sem signer é estado parcial: não
             // gera outra chave/certificado por cima do que já existe.
-            StoredSigner::Pending | StoredSigner::PartialCertificate => {
+            StoredSigner::PartialCertificate => {
                 return Err(Error::IncompleteDeviceState);
             }
         };
