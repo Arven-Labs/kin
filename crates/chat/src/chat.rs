@@ -7324,6 +7324,81 @@ mod tests {
         assert!(s.ana.is_ready(&s.peer));
     }
 
+    /// P31 (dg1): um `Hello` com certificado vivo de outra identidade não limpa a recusa do certificado
+    /// rebaixado; o `KeyPackage` recusado continua mudo na mesma conexão.
+    #[tokio::test]
+    async fn a_live_hello_does_not_clear_the_downgraded_refusal() {
+        let mut s = live_peer_with(false, false, None);
+        latch(&s);
+        let old_key_package = s.crypto.key_package().unwrap();
+        assert!(matches!(
+            s.ana.on_key_package(s.peer, &old_key_package),
+            Err(Error::Crypto(CryptoError::Downgrade))
+        ));
+        let other = StandaloneIdentity::generate();
+        let live = device_for(&other, &s.device);
+        say_hello(&mut s.ana, s.peer, &live);
+
+        let again = s.ana.on_key_package(s.peer, &old_key_package);
+
+        assert!(
+            again.is_ok(),
+            "a recusa rebaixada não é limpa por outro certificado: {again:?}"
+        );
+        assert!(!s.ana.is_ready(&s.peer));
+    }
+
+    /// P31 (au): um `Hello` vivo de outra identidade também não limpa a recusa por revogação.
+    #[tokio::test]
+    async fn a_live_hello_does_not_clear_a_revoked_refusal() {
+        let mut s = live_peer_with(false, false, None);
+        revoke_live(&mut s.ana, &s.owner, &s.crypto);
+        let old_key_package = s.crypto.key_package().unwrap();
+        assert!(matches!(
+            s.ana.on_key_package(s.peer, &old_key_package),
+            Err(Error::Crypto(CryptoError::Revoked))
+        ));
+        let other = StandaloneIdentity::generate();
+        let live = device_for(&other, &s.device);
+        say_hello(&mut s.ana, s.peer, &live);
+
+        let again = s.ana.on_key_package(s.peer, &old_key_package);
+
+        assert!(
+            again.is_ok(),
+            "a recusa por revogação não é limpa por outro certificado: {again:?}"
+        );
+        assert!(!s.ana.is_ready(&s.peer));
+    }
+
+    /// P31 (dg1): com `Hello` v4 já aceito, um `KeyPackage` v3 atrasado não prende o `KeyPackage` v4
+    /// válido do mesmo peer (a recusa é por certificado, não por Peer ID).
+    #[tokio::test]
+    async fn a_stale_downgraded_key_package_does_not_block_the_v4_one_after_a_v4_hello() {
+        let mut s = live_peer_with(false, false, None);
+        latch(&s);
+        let authority = authority_for(&s.owner);
+        let renewed = CryptoDevice::new(
+            &authority,
+            &s.device.public_key(),
+            &s.device.nostr_public_key(),
+            2,
+        )
+        .unwrap();
+        say_hello(&mut s.ana, s.peer, &renewed);
+        let stale = s.crypto.key_package().unwrap();
+        assert!(matches!(
+            s.ana.on_key_package(s.peer, &stale),
+            Err(Error::Crypto(CryptoError::Downgrade))
+        ));
+
+        s.ana
+            .on_key_package(s.peer, &renewed.key_package().unwrap())
+            .unwrap();
+
+        assert!(s.ana.is_ready(&s.peer));
+    }
+
     /// P31 (dg5): o reenvio do `KeyPackage` (P25) não volta para o rebaixado depois que o trinco fecha, como
     /// já não volta para o revogado.
     #[tokio::test]
