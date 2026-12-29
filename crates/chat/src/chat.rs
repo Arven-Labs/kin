@@ -2893,19 +2893,6 @@ impl Chat {
         if self.refused_key_packages.contains(&peer) {
             return Ok(());
         }
-        // P31 (dg1): a recusa por rebaixamento é por identidade **v3** (`Issuer::Master`), não por Peer ID nem
-        // pelos bytes do certificado (quem tem a mestra varia o certificado v3); um v4 novo do mesmo device não
-        // herda a recusa do v3.
-        if self.refused_downgrade_packages.contains_key(&peer)
-            && let Ok(certificate) = self.device.key_package_certificate(key_package)
-            && matches!(certificate.issuer, kin_identity::Issuer::Master(_))
-            && self
-                .refused_downgrade_packages
-                .get(&peer)
-                .is_some_and(|identities| identities.contains(certificate.identity()))
-        {
-            return Ok(());
-        }
         // P31 (au5 b): recusado depois do `Hello`: descarta. Sem poder ler o store, guarda (como o erro de
         // leitura do `admits`, abaixo) e sobe o erro.
         match self.presented_refused(&peer) {
