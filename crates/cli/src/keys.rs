@@ -322,14 +322,6 @@ pub fn load(
     let identity_path = dir.join("identity.key");
     let device_path = dir.join("device.key");
     check_master_dir(dir, &identity_path)?;
-    // P31 (f8): `device.key` sem `identity.key` não é diretório novo. Só o chat recusa: o relay
-    // (`load_device_only`) abre um diretório só com o `device.key` legitimamente (P31 g).
-    if !present(&identity_path)? && present(&device_path)? {
-        return Err(Box::new(IdentityCreationRefused(
-            "este --data-dir tem device.key sem identity.key: nada foi alterado nesta execução; restaure identity.key do backup ou use um --data-dir novo (se este diretório é de um --serve-relay, o chat precisa de um --data-dir novo)"
-                .to_string(),
-        )));
-    }
     protect_master_dir(
         &identity_path,
         &device_path,
@@ -338,6 +330,14 @@ pub fn load(
         Verifier::Everything,
         params,
     )?;
+    // P31 (f8): `device.key` sem `identity.key` não é diretório novo. Só o chat recusa: o relay
+    // (`load_device_only`) abre um diretório só com o `device.key` legitimamente (P31 g).
+    if !present(&identity_path)? && present(&device_path)? {
+        return Err(Box::new(IdentityCreationRefused(
+            "este --data-dir tem device.key sem identity.key: nada foi alterado nesta execução; restaure identity.key do backup ou use um --data-dir novo (se este diretório é de um --serve-relay, o chat precisa de um --data-dir novo)"
+                .to_string(),
+        )));
+    }
     // A mestra primeiro: se a criação falhar, não sobra um diretório só com o `device.key`, que a recusa
     // acima travaria na próxima abertura.
     let identity = load_or_create_master(&identity_path, passphrase, params)?;
