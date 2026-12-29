@@ -1042,9 +1042,6 @@ impl Chat {
             let Some(conversation) =
                 Conversation::load(&chat.device, &id).map_err(Error::while_opening(peer))?
             else {
-                chat.device
-                    .forget_conversation(&label)
-                    .map_err(Error::while_opening(peer))?;
                 continue;
             };
             // O rótulo salvo tem de bater com o Peer ID certificado do outro membro.
