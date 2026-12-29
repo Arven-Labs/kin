@@ -8086,6 +8086,82 @@ mod tests {
 
         assert!(result.is_err(), "{result:?}");
         assert_eq!(key_packages_sent_to(&s.ana, s.peer), 0);
+        assert!(s.ana.hello_certificate.is_empty());
+    }
+
+    /// P31, falha fechada no reconferir: com o certificado já lembrado, o `approve` sem poder ler o trinco
+    /// sobe erro e não consome o pedido.
+    #[tokio::test]
+    async fn an_unreadable_regime_store_keeps_the_pending_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ana.db");
+        let mut s = live_peer_with(true, true, Some(&db));
+        make_pending(&mut s);
+        latch(&s);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("DROP TABLE kin_regime; CREATE TABLE kin_regime (broken INTEGER);")
+            .unwrap();
+
+        let result = s.ana.approve(s.peer);
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(s.ana.pending_approvals().len(), 1);
+    }
+
+    /// P31: sem token e sem a identidade aceita, o rebaixado também não gera `NotAdmitted`, cujo texto manda
+    /// convidar o peer.
+    #[tokio::test]
+    async fn a_downgraded_hello_raises_no_not_admitted_notice_without_a_token() {
+        let mut s = live_peer(true);
+        s.ana.untrust(&s.owner.id()).unwrap();
+        latch(&s);
+        events(&mut s.ana);
+
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+
+        assert_eq!(not_admitted(&events(&mut s.ana), s.peer), 0);
+    }
+
+    /// P31: revogado vence, e a recusa do revogado segue em silêncio.
+    #[tokio::test]
+    async fn a_revoked_and_downgraded_hello_is_silent() {
+        let mut s = live_peer(true);
+        revoke_live(&mut s.ana, &s.owner, &s.crypto);
+        latch(&s);
+        events(&mut s.ana);
+
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+
+        assert!(dropped_reasons(&mut s.ana, s.peer).is_empty());
+    }
+
+    /// P31: o link do v3 rebaixado é recusado antes de gravar ou enviar qualquer coisa.
+    #[tokio::test]
+    async fn accepting_a_downgraded_invite_is_refused() {
+        let mut s = live_peer(true);
+        s.ana.untrust(&s.owner.id()).unwrap();
+        latch(&s);
+
+        let result = s.ana.accept(&link_of(&s.crypto));
+
+        assert_eq!(result.map_err(|e| e.to_string()), Err(downgrade_reason()));
+        assert!(!s.ana.is_trusted(&s.owner.id()));
+        assert!(!s.ana.expected.contains_key(&s.peer));
+        assert!(!s.ana.invite_addrs.contains_key(&s.peer));
+        assert!(s.ana.transmitted.is_empty());
+    }
+
+    /// Controle: o link v4 da mesma identidade é aceito.
+    #[tokio::test]
+    async fn accepting_a_v4_invite_of_a_latched_identity_works() {
+        let mut s = live_peer(true);
+        latch(&s);
+        let link = Invite::new(v4_certificate(&s.owner, &s.device), vec![]);
+
+        s.ana.accept(&link).unwrap();
+
+        assert!(s.ana.expected.contains_key(&s.peer));
     }
 
     /// P31: o v3 rebaixado não substitui o certificado vivo (v4) já apresentado.
