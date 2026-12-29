@@ -2598,24 +2598,35 @@ mod tests {
         assert!(!err.contains("kin keyring save"), "{err}");
     }
 
-    /// P31 (f8): a recusa de criar a mestra num diretório só com `device.key` também não é de senha, então
-    /// não ganha a dica do keyring.
+    /// P31 (f8): a recusa de criar a mestra num diretório sem `identity.key` (só `device.key`, com ou sem
+    /// `mls.sqlite`) também não é de senha, então não ganha a dica do keyring.
     #[test]
     fn the_missing_master_refusal_gets_no_keyring_hint() {
         os_keyring::use_mock_store();
-        let (dir, pass) = data_dir_and_passphrase();
-        let secret = keys::read_passphrase_file(&pass).unwrap();
-        keys::load(dir.path(), Some(secret.as_slice()), false, FAST).unwrap();
-        std::fs::remove_file(dir.path().join("identity.key")).unwrap();
-        os_keyring::save_verified(dir.path(), &secret).unwrap();
+        for with_state in [false, true] {
+            let (dir, pass) = data_dir_and_passphrase();
+            let secret = keys::read_passphrase_file(&pass).unwrap();
+            keys::load(dir.path(), Some(secret.as_slice()), false, FAST).unwrap();
+            std::fs::remove_file(dir.path().join("identity.key")).unwrap();
+            if with_state {
+                std::fs::write(dir.path().join("mls.sqlite"), b"").unwrap();
+            }
+            os_keyring::save_verified(dir.path(), &secret).unwrap();
 
-        let err = open_keys(&keyring_args(dir.path(), false), FAST)
-            .err()
-            .expect("o chat devia recusar")
-            .to_string();
+            let err = open_keys(&keyring_args(dir.path(), false), FAST)
+                .err()
+                .expect("o chat devia recusar")
+                .to_string();
 
-        assert!(err.contains("identity.key"), "{err}");
-        assert!(!err.contains("kin keyring save"), "{err}");
+            assert!(
+                err.contains("identity.key"),
+                "with_state={with_state}: {err}"
+            );
+            assert!(
+                !err.contains("kin keyring save"),
+                "with_state={with_state}: {err}"
+            );
+        }
     }
 
     /// Entrada velha (senha trocada por `kin passwd`): erro que cita o keyring e manda regravar, sem

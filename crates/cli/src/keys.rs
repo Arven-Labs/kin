@@ -302,8 +302,9 @@ pub fn read_passphrase_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
 /// - `passphrase`: `Some` cifra e abre com senha; `None` trabalha em claro (legado ou `--no-passphrase`).
 /// - `protect`: antes de abrir, cifra no lugar os arquivos que ainda estão em claro.
 ///
-/// Recusa um `--data-dir` com `device.key` sem `identity.key` (P31 f8): não cria uma identidade nova em cima
-/// de um device que sobrou. A recusa vem antes do `--protect`, sem tocar em arquivo.
+/// No modo mestra, recusa um `--data-dir` com `device.key` sem `identity.key` (P31 f8): não cria uma
+/// identidade nova em cima de um device que sobrou. A recusa vem antes do `--protect`, sem tocar em arquivo.
+/// Primário e pareado despacham antes, no começo desta função, e não passam por esta checagem.
 pub fn load(
     dir: &Path,
     passphrase: Option<&[u8]>,
@@ -349,10 +350,10 @@ pub fn load(
 /// (auditoria da 2d-ii-b, I1).
 fn check_master_dir(dir: &Path, identity_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if !present(identity_path)? && present(&dir.join("mls.sqlite"))? {
-        return Err(
+        return Err(Box::new(IdentityCreationRefused(
             "este --data-dir tem estado (mls.sqlite) mas nenhuma identidade: restaure identity.key ou primary.id (device pareado), ou use um diretório novo"
-                .into(),
-        );
+                .to_string(),
+        )));
     }
     Ok(())
 }
@@ -1977,17 +1978,65 @@ mod tests {
             .save_sealed(&dev_path(dir.path()), PASS, KdfParams::MIN)
             .unwrap();
         let before = names(dir.path());
+        let device_before = std::fs::read(dev_path(dir.path())).unwrap();
 
         let err = load(dir.path(), Some(PASS), false, KdfParams::MIN)
             .err()
             .expect("criou uma mestra num diretório só com device.key");
         let text = err.to_string();
 
-        assert_eq!(
-            text,
-            "este --data-dir tem device.key sem identity.key: nada foi alterado nesta execução; restaure identity.key do backup ou use um --data-dir novo (se este diretório é de um --serve-relay, o chat precisa de um --data-dir novo)"
-        );
+        assert_eq!(text, MISSING_MASTER_TEXT);
         assert_eq!(format!("{err:?}"), text, "Debug tem de imprimir o texto");
+        assert!(
+            err.downcast_ref::<IdentityCreationRefused>().is_some(),
+            "variante errada: {err:?}"
+        );
+        assert!(!id_path(dir.path()).exists(), "gerou uma mestra");
+        assert_eq!(names(dir.path()), before, "criou ou apagou arquivo");
+        assert_eq!(std::fs::read(dev_path(dir.path())).unwrap(), device_before);
+    }
+
+    /// P31 (f8): `present`, não `exists`: um `device.key` que é link pendurado também é recusado (com
+    /// `exists` a mestra seria criada antes de o `device.key` falhar).
+    #[cfg(unix)]
+    #[test]
+    fn a_device_key_symlink_without_master_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("nao-existe", dev_path(dir.path())).unwrap();
+        let before = names(dir.path());
+
+        let err = load(dir.path(), Some(PASS), false, KdfParams::MIN)
+            .err()
+            .expect("criou uma mestra num diretório com device.key pendurado");
+
+        assert_eq!(err.to_string(), MISSING_MASTER_TEXT);
+        assert!(
+            err.downcast_ref::<IdentityCreationRefused>().is_some(),
+            "variante errada: {err:?}"
+        );
+        assert!(!id_path(dir.path()).exists(), "gerou uma mestra");
+        assert_eq!(names(dir.path()), before, "criou ou apagou arquivo");
+    }
+
+    /// O estado com `mls.sqlite` e sem identidade mantém o texto antigo, mas agora também é
+    /// `IdentityCreationRefused` (sem a dica de keyring errada).
+    #[test]
+    fn state_without_identity_is_refused_with_identity_creation_refused_type() {
+        let dir = tempfile::tempdir().unwrap();
+        DeviceKey::generate()
+            .save_sealed(&dev_path(dir.path()), PASS, KdfParams::MIN)
+            .unwrap();
+        std::fs::write(dir.path().join("mls.sqlite"), b"").unwrap();
+        let before = names(dir.path());
+
+        let err = load(dir.path(), Some(PASS), false, KdfParams::MIN)
+            .err()
+            .expect("criou uma mestra com estado MLS sem identidade");
+
+        assert!(
+            err.to_string().contains("mls.sqlite"),
+            "texto antigo esperado: {err}"
+        );
         assert!(
             err.downcast_ref::<IdentityCreationRefused>().is_some(),
             "variante errada: {err:?}"
@@ -2012,10 +2061,7 @@ mod tests {
             .expect("criou uma mestra num diretório só com device.key");
         let text = err.to_string();
 
-        assert_eq!(
-            text,
-            "este --data-dir tem device.key sem identity.key: nada foi alterado nesta execução; restaure identity.key do backup ou use um --data-dir novo (se este diretório é de um --serve-relay, o chat precisa de um --data-dir novo)"
-        );
+        assert_eq!(text, MISSING_MASTER_TEXT);
         assert!(
             err.downcast_ref::<IdentityCreationRefused>().is_some(),
             "variante errada: {err:?}"
@@ -2373,6 +2419,10 @@ mod tests {
         found.sort();
         found
     }
+
+    /// Texto T2 do P31 (f8), em uma cópia própria do teste (não a constante do código): mudar o texto de
+    /// produção sem querer derruba os testes que o fixam.
+    const MISSING_MASTER_TEXT: &str = "este --data-dir tem device.key sem identity.key: nada foi alterado nesta execução; restaure identity.key do backup ou use um --data-dir novo (se este diretório é de um --serve-relay, o chat precisa de um --data-dir novo)";
 
     #[test]
     fn a_paired_directory_opens_as_the_primary_identity_and_creates_no_key() {
@@ -3431,13 +3481,16 @@ mod tests {
         relay_load(dir.path()).unwrap();
         let before = names(dir.path());
         let device_before = std::fs::read(dev_path(dir.path())).unwrap();
-        let expected = "este --data-dir tem device.key sem identity.key: nada foi alterado nesta execução; restaure identity.key do backup ou use um --data-dir novo (se este diretório é de um --serve-relay, o chat precisa de um --data-dir novo)";
 
         for pass in [Some(PASS), Some(b"outra senha"), None] {
             let err = load(dir.path(), pass, false, KdfParams::MIN)
                 .err()
                 .expect("o chat devia recusar");
-            assert_eq!(err.to_string(), expected);
+            assert_eq!(err.to_string(), MISSING_MASTER_TEXT);
+            assert!(
+                err.downcast_ref::<IdentityCreationRefused>().is_some(),
+                "variante errada: {err:?}"
+            );
             assert!(!id_path(dir.path()).exists(), "gerou uma mestra");
             assert_eq!(names(dir.path()), before, "criou ou apagou arquivo");
             assert_eq!(std::fs::read(dev_path(dir.path())).unwrap(), device_before);
