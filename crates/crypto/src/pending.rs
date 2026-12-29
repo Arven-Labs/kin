@@ -46,8 +46,9 @@ impl PendingDevice {
     /// Reaproveita a chave MLS guardada ou gera uma, sem certificá-la.
     pub fn open(path: &Path, key: Option<&DbKey>) -> Result<Self, Error> {
         let provider = Provider::open(Some(path), key)?;
+        let has_certificate = provider.meta(META_CERT)?.is_some();
         let signer_public = provider.meta(META_SIGNER)?;
-        if provider.meta(META_CERT)?.is_some() {
+        if has_certificate {
             // P31 (l): certificado sem a chave de assinatura é estado parcial, não um banco pareado.
             return Err(if signer_public.is_some() {
                 Error::AlreadyPaired

@@ -53,8 +53,9 @@ impl CryptoDevice {
 
     /// Device persistente: o estado MLS vive no banco SQLite em `path`. Na primeira vez gera e
     /// certifica a chave; nas seguintes recarrega a mesma (e falha se o banco é de outra identidade
-    /// ou foi criado com outra chave de rede ou Nostr, ou se o certificado guardado não passa em `verify` ou
-    /// não cobre a chave MLS guardada: P31 b). Com `key` o banco é cifrado (SQLCipher, P13); a
+    /// ou foi criado com outra chave de rede ou Nostr, se o certificado guardado não passa em `verify` ou
+    /// não cobre a chave MLS guardada: P31 b, ou se só um de `signer_public`/`device_certificate` existe:
+    /// [`Error::IncompleteDeviceState`], P31 l). Com `key` o banco é cifrado (SQLCipher, P13); a
     /// política de abertura (chave errada, ausente, banco em claro) está em [`crate::open_db`].
     pub fn open(
         identity: &dyn IdentityProvider,
@@ -91,15 +92,10 @@ impl CryptoDevice {
     ) -> Result<Self, Error> {
         let provider = Provider::open(Some(path), key)?;
         // P31 (l): pendente/novo é `NotPaired`; certificado sem signer é estado parcial e tem erro próprio.
-        let (has_signer, has_certificate) = signer_metadata_present(&provider)?;
-        if !has_certificate {
-            return Err(Error::NotPaired);
-        }
-        if !has_signer {
-            return Err(Error::IncompleteDeviceState);
-        }
-        let Some((signer, certificate)) = load_signer(&provider)? else {
-            return Err(Error::IncompleteDeviceState);
+        let (signer, certificate) = match load_signer(&provider)? {
+            StoredSigner::Complete(signer, certificate) => (signer, certificate),
+            StoredSigner::Absent | StoredSigner::Pending => return Err(Error::NotPaired),
+            StoredSigner::PartialCertificate => return Err(Error::IncompleteDeviceState),
         };
         // O banco é só um arquivo: o certificado é conferido a cada abertura (P31(b)), e a chave MLS dele
         // tem de ser a do signer guardado, senão o device falaria com uma credencial que não é a sua.
@@ -157,15 +153,9 @@ impl CryptoDevice {
         if provider.meta(META_CERT)?.is_none() && provider.meta(META_REQUEST)?.is_some() {
             return Err(Error::PairingInProgress);
         }
-        // P31 (l): signer sem certificado (sem pedido) ou certificado sem signer é estado parcial: não
-        // gera outra chave/certificado por cima do que já existe.
-        let (has_signer, has_certificate) = signer_metadata_present(&provider)?;
-        if has_signer != has_certificate {
-            return Err(Error::IncompleteDeviceState);
-        }
         let (signer, certificate) = match load_signer(&provider)? {
-            Some(found) => found,
-            None => {
+            StoredSigner::Complete(signer, certificate) => (signer, certificate),
+            StoredSigner::Absent => {
                 let signer = SignatureKeyPair::new(SignatureScheme::ED25519).map_err(Error::mls)?;
                 signer.store(provider.storage()).map_err(Error::mls)?;
                 let signing_key = public_key_from_ed25519(signer.public())?;
@@ -174,6 +164,11 @@ impl CryptoDevice {
                 provider.set_meta(META_SIGNER, signer.public())?;
                 provider.set_meta(META_CERT, &certificate.to_bytes())?;
                 (signer, certificate)
+            }
+            // P31 (l): signer sem certificado (sem pedido) ou certificado sem signer é estado parcial: não
+            // gera outra chave/certificado por cima do que já existe.
+            StoredSigner::Pending | StoredSigner::PartialCertificate => {
+                return Err(Error::IncompleteDeviceState);
             }
         };
         if *certificate.identity() != identity.id() {
@@ -343,27 +338,29 @@ pub(crate) const META_REQUEST: &str = "pair_request";
 /// Instante (segundos Unix, u64 BE) em que o pedido pendente foi criado: o prazo conta daqui (P30 2d-ii).
 pub(crate) const META_REQUESTED_AT: &str = "pair_requested_at";
 
-/// Presença das duas linhas de `kin_meta` que formam a identidade do device. As duas têm de existir
-/// juntas (P31 l); quem abre o banco confere antes de tratar o estado como novo, pendente ou completo.
-fn signer_metadata_present(provider: &Provider) -> Result<(bool, bool), Error> {
-    Ok((
-        provider.meta(META_SIGNER)?.is_some(),
-        provider.meta(META_CERT)?.is_some(),
-    ))
+/// O que `kin_meta` diz sobre a identidade do device, lendo as duas linhas juntas (P31 l). Só
+/// `Complete` carrega o signer e o certificado; quem abre o banco decide o erro para `Pending` e
+/// `PartialCertificate` conforme o ponto de entrada.
+enum StoredSigner {
+    Absent,
+    Pending,
+    PartialCertificate,
+    Complete(SignatureKeyPair, kin_identity::DeviceCertificate),
 }
 
 /// Recarrega a chave de assinatura e o certificado salvos, se existirem.
-fn load_signer(
-    provider: &Provider,
-) -> Result<Option<(SignatureKeyPair, kin_identity::DeviceCertificate)>, Error> {
-    let (Some(public), Some(cert)) = (provider.meta(META_SIGNER)?, provider.meta(META_CERT)?)
-    else {
-        return Ok(None);
+fn load_signer(provider: &Provider) -> Result<StoredSigner, Error> {
+    let (signer, certificate) = (provider.meta(META_SIGNER)?, provider.meta(META_CERT)?);
+    let (public, cert) = match (signer, certificate) {
+        (None, None) => return Ok(StoredSigner::Absent),
+        (Some(_), None) => return Ok(StoredSigner::Pending),
+        (None, Some(_)) => return Ok(StoredSigner::PartialCertificate),
+        (Some(public), Some(cert)) => (public, cert),
     };
     let signer = SignatureKeyPair::read(provider.storage(), &public, SignatureScheme::ED25519)
         .ok_or_else(|| Error::storage("chave de assinatura ausente no banco"))?;
     let cert = kin_identity::DeviceCertificate::from_bytes(&cert)?;
-    Ok(Some((signer, cert)))
+    Ok(StoredSigner::Complete(signer, cert))
 }
 
 #[cfg(test)]

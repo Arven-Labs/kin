@@ -627,11 +627,14 @@ fn a_pending_device_refuses_a_certificate_without_signer() {
     let dir = tempfile::tempdir().unwrap();
     let db = db_in(&dir, "new.db");
     drop(pair(&db, &DeviceKey::generate(), &primary));
+    let cert_before = meta_value(&db, "device_certificate").expect("device_certificate gravado");
     delete_meta(&db, "signer_public");
 
     let result = PendingDevice::open(&db, None);
 
     assert!(matches!(result, Err(Error::IncompleteDeviceState)));
+    assert_eq!(meta_value(&db, "signer_public"), None);
+    assert_eq!(meta_value(&db, "device_certificate"), Some(cert_before));
 }
 
 #[test]
@@ -642,6 +645,7 @@ fn open_paired_refuses_a_certificate_without_signer() {
     let db = db_in(&dir, "new.db");
     let key = DeviceKey::generate();
     drop(pair(&db, &key, &primary));
+    let cert_before = meta_value(&db, "device_certificate").expect("device_certificate gravado");
     delete_meta(&db, "signer_public");
 
     let result = CryptoDevice::open_paired(
@@ -653,6 +657,8 @@ fn open_paired_refuses_a_certificate_without_signer() {
     );
 
     assert!(matches!(result, Err(Error::IncompleteDeviceState)));
+    assert_eq!(meta_value(&db, "signer_public"), None);
+    assert_eq!(meta_value(&db, "device_certificate"), Some(cert_before));
 }
 
 #[test]
