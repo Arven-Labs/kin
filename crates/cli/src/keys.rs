@@ -527,9 +527,10 @@ impl std::fmt::Display for DeviceCreationRefused {
 
 impl std::error::Error for DeviceCreationRefused {}
 
-/// O chat recusou criar uma mestra num diretório com `device.key` sem `identity.key` (P31 f8). Tipo próprio
-/// para a `main` não pôr a dica do keyring (que é de senha velha) numa recusa que não é de senha. `Debug` é
-/// o texto (ver `ProtectCheckFailed`).
+/// Recusa abrir um `--data-dir` sem `identity.key` (P31 f8): o chat recusa `device.key` sem mestra, e
+/// `check_master_dir` (chat e relay) recusa estado (`mls.sqlite`) sem identidade. Tipo próprio para a
+/// `main` não pôr a dica do keyring (que é de senha velha) numa recusa que não é de senha. `Debug` é o
+/// texto (ver `ProtectCheckFailed`).
 pub struct IdentityCreationRefused(String);
 
 impl std::fmt::Display for IdentityCreationRefused {
@@ -2033,9 +2034,9 @@ mod tests {
             .err()
             .expect("criou uma mestra com estado MLS sem identidade");
 
-        assert!(
-            err.to_string().contains("mls.sqlite"),
-            "texto antigo esperado: {err}"
+        assert_eq!(
+            err.to_string(),
+            "este --data-dir tem estado (mls.sqlite) mas nenhuma identidade: restaure identity.key ou primary.id (device pareado), ou use um diretório novo"
         );
         assert!(
             err.downcast_ref::<IdentityCreationRefused>().is_some(),
