@@ -2687,15 +2687,6 @@ impl Chat {
             self.remember_certificate(peer, certificate);
             return Ok(false);
         }
-        // O `crypto` recusaria a conversa de qualquer jeito (ADR 0031). Diferente do revogado, avisa: o dono
-        // pode precisar parear o device de novo. Só avisa quando este `Hello` insere o certificado, então um
-        // peer que o repete não repete o aviso.
-        if self.device.is_downgraded(&certificate)? {
-            if self.remember_certificate(peer, certificate) {
-                self.drop_message(peer, CryptoError::Downgrade.into());
-            }
-            return Ok(false);
-        }
         // Com pedido pendente ou aprovado, a identidade que o dono viu é a que vale: um 2º `Hello` com outro
         // certificado do mesmo Peer ID não a troca (P18 d, auditoria, baixo 1).
         if self.pending_approval.contains_key(&peer) || self.approved.contains(&peer) {
