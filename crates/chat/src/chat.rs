@@ -4177,7 +4177,8 @@ impl Chat {
         let failed = self.outbox.forget_peer(&peer)?;
         // P31 (au5 b): a conversa que nasceu nesta conexão apagou o certificado do `Hello`. Repõe o recusado
         // (revogado ou rebaixado) antes de ela sumir, para o `Hello` seguinte, sem certificado, ser recusado.
-        if self.connected.contains(&peer)
+        if matches!(reason, Reason::Revoked)
+            && self.connected.contains(&peer)
             && let Some(conversation) = self.conversations.get(&peer)
         {
             // Sem perguntar ao store de novo: `presented_refused` pergunta a cada uso e falha fechado.
