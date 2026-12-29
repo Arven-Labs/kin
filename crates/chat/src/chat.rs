@@ -692,6 +692,12 @@ pub struct Chat {
     /// Só a chave de rede do device, para assinar links de convite (`invite_link`); sem a chave Nostr.
     signer: InviteSigner,
     conversations: HashMap<PeerId, Conversation>,
+    /// P31 (as): identidades dos outros membros de cada conversa, lidas uma vez quando ela entra (carga em
+    /// `open_with_device` e `ready`). `None` = não deu para ler os certificados: a varredura escopada inclui o
+    /// peer (falha fechada). Ausente = conversa inserida sem passar por `ready` (testes): cai em
+    /// `Conversation::peers()`. O cache pressupõe membros imutáveis na conversa (hoje `MAX_MEMBERS = 2` e
+    /// `verify_continuity`/`Add` barrado); quando grupos mudarem de membros, invalidar no ponto que os aceita.
+    conversation_identities: HashMap<PeerId, Option<Vec<IdentityId>>>,
     pending: HashMap<SendId, PendingSend>,
     /// Envios em voo que são handshake (`Hello`, `KeyPackage`, `Welcome`), com o envelope: só estes são
     /// reenviados quando falham, com os mesmos bytes (P25). Em memória: reiniciar refaz pelo `Hello`.
@@ -1072,23 +1078,31 @@ impl Chat {
         // Backfill do trinco por identidade (P30 3e-ii-b, ADR 0032): quem aceitou um v4 antes de o trinco
         // existir não tem a marca; as conversas v4 já gravadas a refazem. **Antes** da varredura: sem marcar
         // primeiro, um banco antigo responderia "não" e a conversa v3 sobreviveria. Erro falha a abertura.
+        // P31 (as): a mesma leitura preenche o cache de identidades por conversa.
+        let mut identities_by_peer = HashMap::new();
         for (peer, conversation) in &chat.conversations {
             let certificates = conversation
                 .peer_certificates()
                 .map_err(Error::while_opening(*peer))?;
+            let mut identities: Vec<IdentityId> = Vec::new();
             for certificate in certificates {
+                if !identities.contains(certificate.identity()) {
+                    identities.push(certificate.identity().clone());
+                }
                 chat.device
                     .learn_regime(&certificate)
                     .map_err(Error::while_opening(*peer))?;
             }
+            identities_by_peer.insert(*peer, Some(identities));
         }
+        chat.conversation_identities = identities_by_peer;
         // Um device revogado com o processo fechado (ou cuja derrubada parou no meio) não volta vivo (P30,
         // 3d-ii-c). Antes de qualquer `set_mailbox`: a caixa postal nunca aprende o revogado. Se não consigo
         // consultar o store, não sei quem está revogado: a abertura falha (falha fechada), sem abrir "vivo".
         let Scan {
             to_drop,
             mut failures,
-        } = chat.scan_revoked();
+        } = chat.scan_revoked(None);
         if !failures.is_empty() {
             let (peer, error) = failures.swap_remove(0);
             return Err(Error::while_opening(peer)(error));
@@ -1113,6 +1127,7 @@ impl Chat {
             device,
             signer: device_key.invite_signer(),
             conversations: HashMap::new(),
+            conversation_identities: HashMap::new(),
             pending: HashMap::new(),
             handshake: HashMap::new(),
             handshake_retries: HashMap::new(),
@@ -2672,14 +2687,6 @@ impl Chat {
             && self.old_identity(peer).is_some()
     }
 
-    /// A identidade de uma conversa 1:1 (do outro lado), se for 1:1.
-    fn old_identity_of(&self, conversation: &Conversation) -> Option<IdentityId> {
-        match conversation.peers().ok()?.as_slice() {
-            [identity] => Some(identity.clone()),
-            _ => None,
-        }
-    }
-
     /// A identidade da conversa 1:1 que tenho com `peer`, se há uma.
     fn old_identity(&self, peer: &PeerId) -> Option<IdentityId> {
         let peers = self.conversations.get(peer)?.peers().ok()?;
@@ -3797,19 +3804,41 @@ impl Chat {
     }
 
     fn ready(&mut self, peer: PeerId, conversation: Conversation) -> Result<(), Error> {
-        let new_identity = self.old_identity_of(&conversation);
-        // Só um par v4 de outra identidade vira o trinco (no `crypto`); varrer todas as conversas a cada par
-        // novo custaria O(N) por conexão de estranho (auditoria I1 da 3e-ii-b). Erro ao ler: varre.
-        let may_turn_latch = match conversation.peer_certificates() {
-            Ok(certificates) => certificates.iter().any(|c| {
-                matches!(c.issuer, kin_identity::Issuer::Authority(_))
-                    && c.identity() != self.device.identity()
-            }),
-            Err(_) => true,
+        // Só um par v4 de outra identidade vira o trinco (no `crypto`). P31 (as): a varredura escopada usa o
+        // cache de identidades por conversa (preenchido aqui e na carga), então não verifica certificado por
+        // conversa ao consultar o store; só as da(s) identidade(s) aceita(s) são visitadas. Erro ao ler: sem
+        // saber a identidade, não há o que guardar no cache e a varredura cai na completa (como antes).
+        let (conversation_identities, latch_identities) = match conversation.peer_certificates() {
+            Ok(certificates) => {
+                let mut all: Vec<IdentityId> = Vec::new();
+                let mut latch: Vec<IdentityId> = Vec::new();
+                for certificate in certificates {
+                    if !all.contains(certificate.identity()) {
+                        all.push(certificate.identity().clone());
+                    }
+                    if matches!(certificate.issuer, kin_identity::Issuer::Authority(_))
+                        && certificate.identity() != self.device.identity()
+                        && !latch.contains(certificate.identity())
+                    {
+                        latch.push(certificate.identity().clone());
+                    }
+                }
+                (Some(all), Some(latch))
+            }
+            Err(_) => (None, None),
         };
+        let new_identity =
+            conversation_identities
+                .as_deref()
+                .and_then(|identities| match identities {
+                    [identity] => Some(identity.clone()),
+                    _ => None,
+                });
         self.device
             .remember(&peer.to_string(), &conversation.id())?;
         self.conversations.insert(peer, conversation);
+        self.conversation_identities
+            .insert(peer, conversation_identities);
         // P36: a referência da conversa nova é o `state_id` que o peer apresentou (se apresentou).
         if let Some(state_id) = self.pending_state_ids.remove(&peer) {
             let _ = self.outbox.set_peer_state(&peer, state_id);
@@ -3846,8 +3875,10 @@ impl Chat {
         self.flush(peer);
         // Aceitar um par v4 vira o trinco da identidade dele (no `crypto`); as conversas v3 que já existiam
         // com ela não são revalidadas por nenhum caminho de mensagem (P30 3e-ii-b, ADR 0032).
-        if may_turn_latch {
-            self.drop_revoked_peers();
+        match latch_identities {
+            Some(identities) if identities.is_empty() => {}
+            Some(identities) => self.drop_revoked_peers_of(&identities),
+            None => self.drop_revoked_peers(),
         }
         Ok(())
     }
@@ -3985,7 +4016,7 @@ impl Chat {
             // corta o eco e o loop (cada device grava uma vez, então a cascata termina).
             Ok(true) => {
                 // Derrubo antes de repassar: o revogado deixa de ter conversa e sai dos destinos.
-                self.drop_revoked_peers();
+                self.drop_revoked_peers_of(std::slice::from_ref(revocation.identity()));
                 for target in self.revocation_targets(revocation.identity(), Some(peer)) {
                     // O tombstone já está gravado; quem a cifra falhou só o recebe se reconectar (o reenvio
                     // respeita o intervalo de 120 s). Se ele é o novo topo da lista o cursor recomeça; senão
@@ -3996,7 +4027,7 @@ impl Chat {
             }
             // Já estava no store, mas a conversa pode ter sobrado de uma derrubada que falhou no meio.
             Ok(false) => {
-                self.drop_revoked_peers();
+                self.drop_revoked_peers_of(std::slice::from_ref(revocation.identity()));
                 Ok(())
             }
             Err(e) => {
@@ -4088,7 +4119,22 @@ impl Chat {
     /// v3 de uma identidade já aceita em v4 (3e-ii-b, ADR 0032). Um erro de leitura **não** derruba (não sei)
     /// e vira `Dropped`; a reabertura (3d-ii-c) reconsulta, e lá o erro de leitura falha a abertura.
     fn drop_revoked_peers(&mut self) {
-        let Scan { to_drop, failures } = self.scan_revoked();
+        self.drop_revoked_peers_among(None);
+    }
+
+    /// P31 (as): como [`Self::drop_revoked_peers`], mas olha só as conversas das identidades em `identities`
+    /// — os chamadores que conhecem a identidade do evento (tombstone, `/revoke` local, par v4 aceito).
+    /// `identities` não pode ser vazia (use [`Self::drop_revoked_peers`] para a varredura completa).
+    fn drop_revoked_peers_of(&mut self, identities: &[IdentityId]) {
+        debug_assert!(
+            !identities.is_empty(),
+            "escopo vazio não varre nada; a varredura completa é drop_revoked_peers"
+        );
+        self.drop_revoked_peers_among(Some(identities));
+    }
+
+    fn drop_revoked_peers_among(&mut self, identities: Option<&[IdentityId]>) {
+        let Scan { to_drop, failures } = self.scan_revoked(identities);
         for (peer, error) in failures {
             self.drop_message(peer, error);
         }
@@ -4162,12 +4208,18 @@ impl Chat {
         }
     }
 
-    /// Consulta o store para cada conversa: os peers com certificado revogado ou v3 de identidade em v4 (com a
-    /// identidade e o motivo) e os que não consegui consultar. Revogado vence. Só lê; quem chama decide.
-    fn scan_revoked(&self) -> Scan {
+    /// Consulta o store para cada conversa (ou só as de `identities`, quando informado): os peers com
+    /// certificado revogado ou v3 de identidade em v4 (com a identidade e o motivo) e os que não consegui
+    /// consultar. Revogado vence. Só lê; quem chama decide.
+    fn scan_revoked(&self, identities: Option<&[IdentityId]>) -> Scan {
         let mut to_drop = Vec::new();
         let mut failures = Vec::new();
         for (peer, conversation) in &self.conversations {
+            if let Some(identities) = identities
+                && !self.conversation_matches(peer, conversation, identities)
+            {
+                continue;
+            }
             let (found, errors) = Self::scan_one(&self.device, conversation);
             failures.extend(errors.into_iter().map(|e| (*peer, e)));
             if let Some((identity, reason)) = found {
@@ -4175,6 +4227,26 @@ impl Chat {
             }
         }
         Scan { to_drop, failures }
+    }
+
+    /// A conversa tem alguma das `identities` entre os outros membros? Usa o cache de identidades (P31 as),
+    /// sem verificar certificado por conversa. Cache ausente (conversa inserida sem passar por `ready`, em
+    /// testes) cai em `peers()`; erro ao ler a lista ou identidade desconhecida no cache devolve `true`
+    /// (varre a conversa e o `scan_one` reporta o erro, como antes).
+    fn conversation_matches(
+        &self,
+        peer: &PeerId,
+        conversation: &Conversation,
+        identities: &[IdentityId],
+    ) -> bool {
+        match self.conversation_identities.get(peer) {
+            Some(Some(cached)) => cached.iter().any(|identity| identities.contains(identity)),
+            Some(None) => true,
+            None => match conversation.peers() {
+                Ok(peers) => peers.iter().any(|identity| identities.contains(identity)),
+                Err(_) => true,
+            },
+        }
     }
 
     /// `scan_revoked` para **uma** conversa: o motivo para derrubá-la (revogado vence) e os erros de leitura do
@@ -4212,17 +4284,18 @@ impl Chat {
     /// Esquece o device `peer`, nesta ordem (tudo idempotente): a fila (`outbox`), a memória por Peer ID, a
     /// caixa postal (senão um `set_mailbox` reensinaria o que o `outbox` ainda guarda) e só **por último** a
     /// conversa e o grupo no banco. A conexão de rede não é fechada. Devolve o primeiro erro e **para**: em
-    /// tempo de execução quem chama o transforma em `Dropped` (a próxima varredura repete); na reabertura ele
-    /// falha a abertura (não há "próxima varredura", e abrir com o revogado vivo contradiz a falha fechada).
+    /// tempo de execução quem chama o transforma em `Dropped` (a próxima varredura da identidade, ou a
+    /// reabertura, repete); na reabertura ele falha a abertura (não há "próxima varredura", e abrir com o
+    /// revogado vivo contradiz a falha fechada).
     fn drop_peer(
         &mut self,
         peer: PeerId,
         identity: IdentityId,
         reason: Reason,
     ) -> Result<(), Error> {
-        // A fila primeiro, e se falhar paro com a conversa intacta: ela é o ponto de reparo (a próxima varredura
-        // tenta de novo) e nada foi esquecido ainda. É outro arquivo SQLite, então não há atomicidade com o
-        // banco do `crypto`: por isso a ordem, e não uma transação.
+        // A fila primeiro, e se falhar paro com a conversa intacta: ela é o ponto de reparo (a próxima
+        // varredura da identidade, ou a reabertura, tenta de novo) e nada foi esquecido ainda. É outro arquivo
+        // SQLite, então não há atomicidade com o banco do `crypto`: por isso a ordem, e não uma transação.
         let failed = self.outbox.forget_peer(&peer)?;
         // P31 (au5 b): a conversa que nasceu nesta conexão apagou o certificado do `Hello`. Repõe o recusado
         // (revogado ou rebaixado) antes de ela sumir, para o `Hello` seguinte, sem certificado, ser recusado.
@@ -4292,6 +4365,7 @@ impl Chat {
         // A conversa e o grupo por último: `drop_revoked_peers` só reencontra o peer por `conversations`, então
         // enquanto algo acima pudesse falhar ela tinha de continuar lá. Se o `delete` falhar, o label fica e a
         // reabertura recarrega o grupo (3d-ii-c); o evento final só sai com tudo apagado.
+        self.conversation_identities.remove(&peer);
         if let Some(conversation) = self.conversations.remove(&peer) {
             conversation.delete()?;
         }
@@ -4539,7 +4613,7 @@ impl Chat {
         }
         self.device.store_revocation(revocation)?;
         // Revogar o meu próprio device roubado passa por aqui: derruba antes de escolher os destinos.
-        self.drop_revoked_peers();
+        self.drop_revoked_peers_of(std::slice::from_ref(revocation.identity()));
         for target in self.revocation_targets(revocation.identity(), None) {
             // Gravado acima; quem a cifra falhou só o recebe se reconectar (o reenvio respeita o intervalo de
             // 120 s). Se ele é o novo topo da lista o cursor recomeça; senão espera a volta do cursor.
@@ -4984,6 +5058,7 @@ impl Chat {
         let Some(conversation) = self.conversations.remove(&peer) else {
             return false;
         };
+        self.conversation_identities.remove(&peer);
         self.stale_recovered.insert(peer, now);
         self.recovering.insert(peer, (identity.clone(), now));
         self.expected.insert(peer, identity);
@@ -6055,6 +6130,12 @@ mod tests {
         bia.send(ana_peer, "na fila", None).unwrap();
         connect_peer(&mut bia, ana_peer);
         let old = bia.old_identity(&ana_peer).unwrap();
+        bia.conversation_identities
+            .insert(ana_peer, Some(vec![old.clone()]));
+        assert!(
+            bia.conversation_identities.contains_key(&ana_peer),
+            "premissa: há cache da conversa antes do Stale"
+        );
         events(&mut bia);
 
         force_stale(&mut bia, &mut ana, ana_peer);
@@ -6066,6 +6147,10 @@ mod tests {
         assert!(
             !bia.conversations.contains_key(&ana_peer),
             "a conversa divergida devia ter sido abandonada"
+        );
+        assert!(
+            !bia.conversation_identities.contains_key(&ana_peer),
+            "o cache da conversa abandonada sai junto"
         );
         assert_eq!(bia.queued(&ana_peer), 1, "a outbox não é tocada");
         assert!(!bia.future.contains_key(&ana_peer));
@@ -8273,6 +8358,17 @@ mod tests {
         assert!(downgraded, "premissa");
     }
 
+    /// Marca `identity` em regime v4 no `chat` e confere que `certificate` (v3) ficou rebaixado, sem rodar
+    /// a varredura que o derrubaria.
+    fn latch_regime(chat: &Chat, identity: &StandaloneIdentity, certificate: &DeviceCertificate) {
+        let other = v4_certificate(identity, &DeviceKey::generate());
+        chat.device.learn_regime(&other).unwrap();
+        assert!(
+            chat.device.is_downgraded(certificate).unwrap(),
+            "premissa: o v3 ficou rebaixado"
+        );
+    }
+
     /// Os motivos dos `Dropped` de `peer` na fila (que é esvaziada).
     fn dropped_reasons(ana: &mut Chat, peer: PeerId) -> Vec<String> {
         events(ana)
@@ -8415,6 +8511,262 @@ mod tests {
         send_hellos(&mut s.ana, s.peer, 1);
 
         assert_eq!(key_packages_sent_to(&s.ana, s.peer), 0);
+    }
+
+    /// P31 (as): o tombstone de uma identidade só olha as conversas dela. A conversa rebaixada de outra
+    /// identidade (regime v4 gravado sem varredura) continua; a da identidade do tombstone cai.
+    #[tokio::test]
+    async fn a_revocation_only_checks_the_conversations_of_its_identity() {
+        for local in [false, true] {
+            let (bia_id, x, y) = (
+                StandaloneIdentity::generate(),
+                StandaloneIdentity::generate(),
+                StandaloneIdentity::generate(),
+            );
+            let mut bia = chat(&bia_id, &DeviceKey::generate());
+            bia.trust(x.id()).unwrap();
+            let (y_peer, _, y_invite) = add_device_with_invite(&mut bia, &y);
+            latch_regime(&bia, &y, y_invite.certificate());
+            assert!(
+                bia.conversations.contains_key(&y_peer),
+                "premissa: a de outra identidade existe"
+            );
+            let (x_peer, _, x_invite) = add_device_with_invite(&mut bia, &x);
+            assert!(bia.conversations.contains_key(&x_peer), "premissa");
+            let revocation = x.revoke_device(x_invite.certificate(), 2).unwrap();
+
+            if local {
+                bia.broadcast_revocation(&revocation).unwrap();
+                bia.broadcast_revocation(&revocation).unwrap();
+            } else {
+                bia.on_revocation(PeerId::random(), &revocation).unwrap();
+                bia.on_revocation(PeerId::random(), &revocation).unwrap();
+            }
+
+            assert!(
+                !bia.conversations.contains_key(&x_peer),
+                "local={local}: a conversa da identidade revogada sai"
+            );
+            assert!(
+                bia.conversations.contains_key(&y_peer),
+                "local={local}: a de outra identidade não é varrida"
+            );
+        }
+    }
+
+    /// P31 (as): aceitar um par v4 só olha as conversas da identidade aceita. O v3 dela cai e o v3
+    /// rebaixado de outra identidade continua.
+    #[tokio::test]
+    async fn accepting_a_v4_pair_checks_only_the_conversations_of_that_identity() {
+        let (bia_id, x, y) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let bia_device = DeviceKey::generate();
+        // `on_key_package` só abre do lado de menor Peer ID: a Bia precisa ser menor que o device v4.
+        let x_device = loop {
+            let key = DeviceKey::generate();
+            if key.peer_id() > bia_device.peer_id() {
+                break key;
+            }
+        };
+        let mut bia = chat(&bia_id, &bia_device);
+        let (y_peer, _, y_invite) = add_device_with_invite(&mut bia, &y);
+        latch_regime(&bia, &y, y_invite.certificate());
+        assert!(
+            bia.conversations.contains_key(&y_peer),
+            "premissa: a de outra identidade existe"
+        );
+        let (x_old, _, _) = add_device_with_invite(&mut bia, &x);
+        assert!(bia.conversations.contains_key(&x_old), "premissa");
+        let x_v4 = CryptoDevice::new(
+            &authority_for(&x),
+            &x_device.public_key(),
+            &x_device.nostr_public_key(),
+            2,
+        )
+        .unwrap();
+        let x_new = x_device.peer_id();
+
+        bia.on_key_package(x_new, &x_v4.key_package().unwrap())
+            .unwrap();
+
+        assert!(bia.is_ready(&x_new), "premissa: o par v4 fechou");
+        assert!(
+            !bia.conversations.contains_key(&x_old),
+            "o v3 da identidade aceita sai"
+        );
+        assert!(
+            bia.conversations.contains_key(&y_peer),
+            "a de outra identidade não é varrida"
+        );
+    }
+
+    /// Controle de P31 (as): `drop_revoked_peers` (a varredura sem escopo; a reabertura usa `scan_revoked(None)`)
+    /// segue olhando todas as identidades. O ramo de erro de leitura de certificados em `ready`, que também cai
+    /// na varredura completa, não é exercido aqui (limite no PENDING).
+    #[tokio::test]
+    async fn the_full_sweep_still_checks_every_identity() {
+        let (bia_id, y) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let mut bia = chat(&bia_id, &DeviceKey::generate());
+        let (y_peer, _, y_invite) = add_device_with_invite(&mut bia, &y);
+        latch_regime(&bia, &y, y_invite.certificate());
+
+        bia.drop_revoked_peers();
+
+        assert!(!bia.conversations.contains_key(&y_peer));
+    }
+
+    /// P31 (as), estrutural (o campo não existe antes da correção): `ready` e a reabertura preenchem o cache
+    /// de identidades por conversa, que a varredura escopada usa.
+    #[tokio::test]
+    async fn ready_and_reopening_fill_the_conversation_identity_cache() {
+        let (bia_id, x) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let bia_device = DeviceKey::generate();
+        let x_device = loop {
+            let key = DeviceKey::generate();
+            if key.peer_id() > bia_device.peer_id() {
+                break key;
+            }
+        };
+        let mut bia = chat(&bia_id, &bia_device);
+        let x_v4 = CryptoDevice::new(
+            &authority_for(&x),
+            &x_device.public_key(),
+            &x_device.nostr_public_key(),
+            2,
+        )
+        .unwrap();
+        let x_peer = x_device.peer_id();
+
+        bia.on_key_package(x_peer, &x_v4.key_package().unwrap())
+            .unwrap();
+
+        assert_eq!(
+            bia.conversation_identities.get(&x_peer),
+            Some(&Some(vec![x.id()])),
+            "ready preenche o cache"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.db");
+        let config = || NodeConfig {
+            mdns: false,
+            ..Default::default()
+        };
+        let owner = StandaloneIdentity::generate();
+        let mut chat = Chat::open(&bia_id, &bia_device, config(), &db, None).unwrap();
+        let (peer, _, _) = add_device_with_invite(&mut chat, &owner);
+        let group_id = chat.conversations.get(&peer).unwrap().id();
+        chat.device.remember(&peer.to_string(), &group_id).unwrap();
+        drop(chat);
+
+        let reopened = Chat::open(&bia_id, &bia_device, config(), &db, None).unwrap();
+
+        assert_eq!(
+            reopened.conversation_identities.get(&peer),
+            Some(&Some(vec![owner.id()])),
+            "reabertura preenche o cache"
+        );
+    }
+
+    /// P31 (as): a varredura escopada usa o cache de identidades das conversas reabertas — derruba a
+    /// conversa da identidade do tombstone e não varre a rebaixada de outra identidade (e limpa o cache da
+    /// derrubada).
+    #[tokio::test]
+    async fn a_scoped_sweep_uses_the_cached_identities() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.db");
+        let bia_id = StandaloneIdentity::generate();
+        let bia_device = DeviceKey::generate();
+        let config = || NodeConfig {
+            mdns: false,
+            ..Default::default()
+        };
+        let x = StandaloneIdentity::generate();
+        let y = StandaloneIdentity::generate();
+        let mut chat = Chat::open(&bia_id, &bia_device, config(), &db, None).unwrap();
+        let (x_peer, _, x_invite) = add_device_with_invite(&mut chat, &x);
+        let (y_peer, _, y_invite) = add_device_with_invite(&mut chat, &y);
+        for peer in [x_peer, y_peer] {
+            let group_id = chat.conversations.get(&peer).unwrap().id();
+            chat.device.remember(&peer.to_string(), &group_id).unwrap();
+        }
+        drop(chat);
+
+        let mut reopened = Chat::open(&bia_id, &bia_device, config(), &db, None).unwrap();
+        assert_eq!(
+            reopened.conversation_identities.get(&x_peer),
+            Some(&Some(vec![x.id()])),
+            "premissa: cache de X"
+        );
+        assert_eq!(
+            reopened.conversation_identities.get(&y_peer),
+            Some(&Some(vec![y.id()])),
+            "premissa: cache de Y"
+        );
+        reopened.trust(x.id()).unwrap();
+        latch_regime(&reopened, &y, y_invite.certificate());
+        let revocation = x.revoke_device(x_invite.certificate(), 2).unwrap();
+
+        reopened
+            .on_revocation(PeerId::random(), &revocation)
+            .unwrap();
+
+        assert!(
+            !reopened.conversations.contains_key(&x_peer),
+            "a conversa da identidade do tombstone cai pelo cache"
+        );
+        assert!(
+            reopened.conversations.contains_key(&y_peer),
+            "a rebaixada de outra identidade não é varrida"
+        );
+        assert!(
+            !reopened.conversation_identities.contains_key(&x_peer),
+            "o cache da derrubada sai"
+        );
+        assert!(
+            reopened.conversation_identities.contains_key(&y_peer),
+            "o cache da outra identidade fica"
+        );
+    }
+
+    /// P31 (as): conversa cujo cache de identidades é `None` (ramo de erro de leitura em `ready`) entra na
+    /// varredura escopada mesmo que o escopo seja de outra identidade (falha fechada).
+    #[tokio::test]
+    async fn a_scoped_sweep_includes_a_conversation_with_unreadable_cached_identities() {
+        let (bia_id, x, y) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let mut bia = chat(&bia_id, &DeviceKey::generate());
+        bia.trust(x.id()).unwrap();
+        let (y_peer, _, y_invite) = add_device_with_invite(&mut bia, &y);
+        let (x_peer, _, x_invite) = add_device_with_invite(&mut bia, &x);
+        assert!(bia.conversations.contains_key(&y_peer), "premissa");
+        // Simula a conversa de Y sem certificados legíveis: `ready` gravaria `None`.
+        bia.conversation_identities.insert(y_peer, None);
+        latch_regime(&bia, &y, y_invite.certificate());
+        let revocation = x.revoke_device(x_invite.certificate(), 2).unwrap();
+
+        bia.on_revocation(PeerId::random(), &revocation).unwrap();
+
+        assert!(
+            !bia.conversations.contains_key(&x_peer),
+            "premissa: o tombstone é admitido e derruba a conversa de X"
+        );
+        assert!(
+            !bia.conversations.contains_key(&y_peer),
+            "cache `None` é varrido mesmo com escopo de outra identidade"
+        );
     }
 
     /// P31, falha fechada: sem poder ler o trinco, o `Hello` sobe erro e nada sai.
