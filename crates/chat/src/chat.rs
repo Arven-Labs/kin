@@ -2349,7 +2349,6 @@ impl Chat {
                 self.dialed.remove(&peer);
                 self.held_key_packages.remove(&peer);
                 self.refused_key_packages.remove(&peer);
-                self.refused_downgrade_packages.remove(&peer);
                 self.key_packages_sent.remove(&peer);
                 self.handshake_retries.retain(|(p, _), _| *p != peer);
                 self.announced.remove(&peer);
