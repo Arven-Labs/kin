@@ -1,5 +1,8 @@
 use kin_crypto::{Conversation, CryptoDevice, Decrypted, Error, Expected};
-use kin_identity::{DeviceKey, IdentityProvider, NostrPublicKey, PublicKey, StandaloneIdentity};
+use kin_identity::{
+    AuthorityIdentity, AuthorityKey, DeviceKey, IdentityProvider, Issuer, NostrPublicKey,
+    PublicKey, StandaloneIdentity,
+};
 
 fn text(d: Decrypted) -> Vec<u8> {
     match d {
@@ -202,6 +205,52 @@ fn reopening_refuses_a_certificate_with_a_broken_signature_in_the_database() {
     replace_stored_certificate(&db, broken.to_bytes());
 
     let result = CryptoDevice::open(&ana, &net, &nostr, &db, 2, None);
+    assert!(matches!(
+        result,
+        Err(Error::Identity(kin_identity::Error::InvalidCertificate))
+    ));
+}
+
+/// Autoridade certificada por `master` em `created_at = 1_000`, como nos testes de v4 do `identity`.
+fn primary_of(master: &StandaloneIdentity) -> AuthorityIdentity {
+    let key = AuthorityKey::generate();
+    let cert = master.certify_authority(&key.public_key(), 1_000).unwrap();
+    AuthorityIdentity::new(key, cert).unwrap()
+}
+
+/// P31(b): o ramo v4 em `open` confere também o certificado de autoridade embutido no certificado
+/// guardado, não só a assinatura da autoridade sobre o device: com a assinatura da própria autoridade
+/// adulterada (e a do device intacta), o banco não reabre.
+#[test]
+fn reopening_refuses_a_v4_certificate_with_a_forged_authority_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("kin.db");
+    let master = StandaloneIdentity::generate();
+    let primary = primary_of(&master);
+    let (net, nostr) = (key(), nostr());
+    let stored = CryptoDevice::open(&primary, &net, &nostr, &db, 1, None)
+        .unwrap()
+        .certificate()
+        .clone();
+    assert!(
+        matches!(stored.issuer, Issuer::Authority(_)),
+        "o device é v4"
+    );
+    // Controle: com o certificado intacto o banco reabre; a recusa abaixo vem só da adulteração.
+    drop(CryptoDevice::open(&primary, &net, &nostr, &db, 2, None).unwrap());
+
+    let mut broken = stored.clone();
+    let Issuer::Authority(authority) = &mut broken.issuer else {
+        unreachable!("o device é v4");
+    };
+    authority.signature[0] ^= 1;
+    assert_eq!(
+        broken.signature, stored.signature,
+        "a assinatura do device segue intacta"
+    );
+    replace_stored_certificate(&db, broken.to_bytes());
+
+    let result = CryptoDevice::open(&primary, &net, &nostr, &db, 2, None);
     assert!(matches!(
         result,
         Err(Error::Identity(kin_identity::Error::InvalidCertificate))
