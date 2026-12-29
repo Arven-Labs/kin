@@ -2898,7 +2898,6 @@ impl Chat {
         // herda a recusa do v3.
         if self.refused_downgrade_packages.contains_key(&peer)
             && let Ok(certificate) = self.device.key_package_certificate(key_package)
-            && matches!(certificate.issuer, kin_identity::Issuer::Master(_))
             && self
                 .refused_downgrade_packages
                 .get(&peer)
