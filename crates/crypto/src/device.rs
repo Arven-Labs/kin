@@ -94,7 +94,9 @@ impl CryptoDevice {
         // P31 (l): pendente/novo é `NotPaired`; certificado sem signer é estado parcial e tem erro próprio.
         let (signer, certificate) = match load_signer(&provider)? {
             StoredSigner::Complete(signer, certificate) => (signer, *certificate),
-            StoredSigner::Absent | StoredSigner::Pending => return Err(Error::NotPaired),
+            StoredSigner::Absent | StoredSigner::Pending => {
+                return Err(Error::IncompleteDeviceState);
+            }
             StoredSigner::PartialCertificate => return Err(Error::IncompleteDeviceState),
         };
         // O banco é só um arquivo: o certificado é conferido a cada abertura (P31(b)), e a chave MLS dele
