@@ -4243,7 +4243,7 @@ impl Chat {
             Some(Some(cached)) => cached.iter().any(|identity| identities.contains(identity)),
             Some(None) => true,
             None => match conversation.peers() {
-                Ok(peers) => peers.iter().any(|identity| identities.contains(identity)),
+                Ok(peers) => !peers.is_empty(),
                 Err(_) => true,
             },
         }
