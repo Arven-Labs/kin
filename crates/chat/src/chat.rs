@@ -4027,7 +4027,7 @@ impl Chat {
             }
             // Já estava no store, mas a conversa pode ter sobrado de uma derrubada que falhou no meio.
             Ok(false) => {
-                self.drop_revoked_peers_of(std::slice::from_ref(revocation.identity()));
+                self.drop_revoked_peers();
                 Ok(())
             }
             Err(e) => {
