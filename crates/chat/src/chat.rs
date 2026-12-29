@@ -1533,7 +1533,8 @@ impl Chat {
     ///
     /// Confere o certificado (`Invite::new` não o confere) e recusa com `Error::RevokedInvite`, antes de
     /// gravar qualquer coisa, o convite de um device que tem tombstone neste device (P31 B1). Erro de
-    /// leitura do store também recusa (falha fechado): nada foi gravado e a pessoa pode repetir.
+    /// leitura do store também recusa (falha fechado): nada foi gravado e a pessoa pode repetir. Do mesmo
+    /// jeito, recusa com `Error::Crypto(Downgrade)` o convite v3 de uma identidade já em v4.
     pub fn accept(&mut self, invite: &Invite) -> Result<(), Error> {
         let peer = invite.peer_id();
         if peer == self.peer_id() {
@@ -1546,8 +1547,13 @@ impl Chat {
         if self.device.is_revoked(invite.certificate())? {
             return Err(Error::RevokedInvite);
         }
+        // P31: o v3 de uma identidade já em v4 nunca viraria conversa (ADR 0031); aceito, o link não daria
+        // sinal nenhum, e o outro lado poderia formar uma conversa só dele.
+        if self.device.is_downgraded(invite.certificate())? {
+            return Err(CryptoError::Downgrade.into());
+        }
         self.trust(invite.identity().clone())?;
-        // P31 (au5 b): outro certificado lembrado nesta conexão, já revogado ou a revogar, recusaria o
+        // P31 (au5 b): outro certificado lembrado nesta conexão, já recusado ou que venha a ser, recusaria o
         // `KeyPackage` ou o `Welcome` de quem convidou, e a recusa anterior de um `KeyPackage` também. O do
         // próprio convite fica, para o tombstone que chegar depois. O pedido e o `KeyPackage` que esperavam
         // pelo certificado esquecido saem com ele: a varredura já não os alcançaria.
@@ -2682,7 +2688,8 @@ impl Chat {
             return Ok(false);
         }
         // O `crypto` recusaria a conversa de qualquer jeito (ADR 0031). Diferente do revogado, avisa: o dono
-        // pode precisar parear o device de novo. Um aviso por conexão, quando o certificado é lembrado.
+        // pode precisar parear o device de novo. Só avisa quando este `Hello` insere o certificado, então um
+        // peer que o repete não repete o aviso.
         if self.device.is_downgraded(&certificate)? {
             if self.remember_certificate(peer, certificate) {
                 self.drop_message(peer, CryptoError::Downgrade.into());
@@ -8157,7 +8164,10 @@ mod tests {
     async fn accepting_a_v4_invite_of_a_latched_identity_works() {
         let mut s = live_peer(true);
         latch(&s);
-        let link = Invite::new(v4_certificate(&s.owner, &s.device), vec![]);
+        let link = Invite::new(
+            v4_certificate(&s.owner, &s.device),
+            vec!["/ip4/203.0.113.1/tcp/1".parse::<Multiaddr>().unwrap()],
+        );
 
         s.ana.accept(&link).unwrap();
 
