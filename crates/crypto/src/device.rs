@@ -301,12 +301,13 @@ impl CryptoDevice {
             .map_err(Error::mls)
     }
 
-    /// Bytes canônicos do certificado do device dentro de um `KeyPackage` (P31 dg1). Valida o `KeyPackage`
-    /// como [`Conversation::invite`] (formato e provedor), confere o certificado (assinatura/cadeia) e que ele
-    /// cobre a chave MLS do leaf; **não** consulta revogação, trinco nem `Expected` (quem aceita é
-    /// `Conversation::invite`). O `Chat` usa isto para indexar a recusa por rebaixamento pelo certificado, e
-    /// não pelo Peer ID: o mesmo device com certificado v4 novo não herda a recusa do v3.
-    pub fn key_package_certificate(&self, key_package: &[u8]) -> Result<Vec<u8>, Error> {
+    /// Certificado do device dentro de um `KeyPackage` (P31 dg1). Valida o `KeyPackage` como
+    /// [`Conversation::invite`] (formato e provedor), confere o certificado (assinatura/cadeia) e que ele cobre
+    /// a chave MLS do leaf; **não** consulta revogação, trinco nem `Expected` (quem aceita é
+    /// `Conversation::invite`). É extração para indexação de recusa, não verificação de aceitação: o `Chat` usa
+    /// isto para keyar a recusa por rebaixamento pela identidade, e não pelo Peer ID nem pelos bytes variáveis
+    /// do certificado v3.
+    pub fn key_package_certificate(&self, key_package: &[u8]) -> Result<DeviceCertificate, Error> {
         let key_package = KeyPackageIn::tls_deserialize_exact(key_package)
             .map_err(|_| Error::Malformed)?
             .validate(self.0.provider.crypto(), ProtocolVersion::Mls10)
@@ -316,7 +317,7 @@ impl CryptoDevice {
         if ed25519_bytes(&certificate.signing_key)?.as_slice() != leaf.signature_key().as_slice() {
             return Err(Error::InvalidCredential);
         }
-        Ok(certificate.to_bytes())
+        Ok(certificate)
     }
 }
 
@@ -339,4 +340,46 @@ fn load_signer(
         .ok_or_else(|| Error::storage("chave de assinatura ausente no banco"))?;
     let cert = kin_identity::DeviceCertificate::from_bytes(&cert)?;
     Ok(Some((signer, cert)))
+}
+
+#[cfg(test)]
+mod tests {
+    use kin_identity::{DeviceKey, StandaloneIdentity};
+
+    use super::*;
+
+    #[test]
+    fn key_package_certificate_extracts_the_leaf_certificate_and_checks_its_key() {
+        let identity = StandaloneIdentity::generate();
+        let key = DeviceKey::generate();
+        let device =
+            CryptoDevice::new(&identity, &key.public_key(), &key.nostr_public_key(), 1).unwrap();
+        let good = device.key_package().unwrap();
+        let cert = device.key_package_certificate(&good).unwrap();
+        assert_eq!(&cert, device.certificate());
+        assert!(matches!(
+            device.key_package_certificate(&[1, 2, 3]),
+            Err(Error::Malformed)
+        ));
+
+        let other = SignatureKeyPair::new(SignatureScheme::ED25519).unwrap();
+        let mismatched = KeyPackage::builder()
+            .build(
+                CIPHERSUITE,
+                &device.0.provider,
+                &other,
+                CredentialWithKey {
+                    credential: BasicCredential::new(device.certificate().to_bytes()).into(),
+                    signature_key: other.public().into(),
+                },
+            )
+            .unwrap()
+            .key_package()
+            .tls_serialize_detached()
+            .unwrap();
+        assert!(matches!(
+            device.key_package_certificate(&mismatched),
+            Err(Error::InvalidCredential)
+        ));
+    }
 }

@@ -513,6 +513,9 @@ const MAX_STATE_ID_MARKS: u8 = 2;
 /// conexão (P31 au). Caso típico legítimo: 1 a 3 (o `Hello` da conexão, até 3 reenvios por falha de envio
 /// e 1 por `accept` com o peer conectado, que só conta se o peer é admitido); 8 deixa folga e ainda limita.
 const MAX_HELLO_KEY_PACKAGES: u8 = 8;
+/// Teto de identidades rebaixadas recusadas por peer (P31 dg1): o teto global é [`MAX_HELD_KEY_PACKAGES`];
+/// um único peer não enche todas as vagas com certificados v3 de identidades diferentes.
+const MAX_REFUSED_DOWNGRADE_IDENTITIES: usize = 8;
 /// Quantas mensagens com ack na janela da conexão extra se guardam por peer para o reenvio (P36, ADR 0044): o
 /// mesmo teto de [`MAILBOX_WINDOW`], que já limita o quanto fica sem confirmação.
 const MAX_REPLAY: usize = MAILBOX_WINDOW;
@@ -775,11 +778,12 @@ pub struct Chat {
     /// retorno mudo não limpa o `lost_state`, que a recusa comum limpava (só o próprio peer o remarca, e a
     /// fila vai à caixa postal na desconexão).
     refused_key_packages: HashSet<PeerId>,
-    /// P31 (dg1): recusas por **rebaixamento** (`Downgrade`) nesta conexão, indexadas por Peer ID e pelos bytes
-    /// canônicos do certificado do `KeyPackage`. Ao contrário de [`Self::refused_key_packages`], um certificado
-    /// v4 novo do mesmo device não herda a recusa do v3, e um `Hello` vivo de outra identidade não apaga a
-    /// recusa. Em memória, com teto ([`MAX_HELD_KEY_PACKAGES`], cheio = reprocessa); sai em `PeerDisconnected`.
-    refused_downgrade_packages: HashSet<(PeerId, Vec<u8>)>,
+    /// P31 (dg1): identidades cujo `KeyPackage` v3 foi recusado por **rebaixamento** (`Downgrade`) nesta conexão,
+    /// por Peer ID. A extração do certificado do `KeyPackage` confirma que ele é v3 (`Issuer::Master`): um v4
+    /// novo do mesmo device não herda a recusa do v3, e nenhum `Hello` (nem o vivo) apaga a recusa; ela só sai
+    /// em `PeerDisconnected`. Em memória, com teto global ([`MAX_HELD_KEY_PACKAGES`]) e por peer
+    /// ([`MAX_REFUSED_DOWNGRADE_IDENTITIES`]), cheio = reprocessa.
+    refused_downgrade_packages: HashMap<PeerId, HashSet<IdentityId>>,
     /// P31 (au, lado `Hello`): quantos `KeyPackage` gerei em resposta a `Hello` de cada peer nesta conexão, até
     /// [`MAX_HELLO_KEY_PACKAGES`]; o excedente é ignorado em silêncio. Em memória, com teto de
     /// [`MAX_HELD_KEY_PACKAGES`] peers (não `has_room`: o `MAX_KNOWN_DEVICES` é 8 e enche no uso normal); com o
@@ -1137,7 +1141,7 @@ impl Chat {
             dialed: HashSet::new(),
             held_key_packages: HashMap::new(),
             refused_key_packages: HashSet::new(),
-            refused_downgrade_packages: HashSet::new(),
+            refused_downgrade_packages: HashMap::new(),
             key_packages_sent: HashMap::new(),
             future: HashMap::new(),
             stale_recovered: HashMap::new(),
@@ -2345,7 +2349,7 @@ impl Chat {
                 self.dialed.remove(&peer);
                 self.held_key_packages.remove(&peer);
                 self.refused_key_packages.remove(&peer);
-                self.refused_downgrade_packages.retain(|(p, _)| *p != peer);
+                self.refused_downgrade_packages.remove(&peer);
                 self.key_packages_sent.remove(&peer);
                 self.handshake_retries.retain(|(p, _), _| *p != peer);
                 self.announced.remove(&peer);
@@ -2889,17 +2893,16 @@ impl Chat {
         if self.refused_key_packages.contains(&peer) {
             return Ok(());
         }
-        // P31 (dg1): a recusa por rebaixamento é por certificado (bytes do certificado do `KeyPackage`), não
-        // por Peer ID; um certificado v4 novo do mesmo device não herda a recusa do v3.
-        let certificate = if self.refused_downgrade_packages.is_empty() {
-            None
-        } else {
-            self.device.key_package_certificate(key_package).ok()
-        };
-        if let Some(certificate) = certificate.as_ref()
+        // P31 (dg1): a recusa por rebaixamento é por identidade **v3** (`Issuer::Master`), não por Peer ID nem
+        // pelos bytes do certificado (quem tem a mestra varia o certificado v3); um v4 novo do mesmo device não
+        // herda a recusa do v3.
+        if self.refused_downgrade_packages.contains_key(&peer)
+            && let Ok(certificate) = self.device.key_package_certificate(key_package)
+            && matches!(certificate.issuer, kin_identity::Issuer::Master(_))
             && self
                 .refused_downgrade_packages
-                .contains(&(peer, certificate.clone()))
+                .get(&peer)
+                .is_some_and(|identities| identities.contains(certificate.identity()))
         {
             return Ok(());
         }
@@ -2965,15 +2968,18 @@ impl Chat {
                 {
                     self.refused_key_packages.insert(peer);
                 }
-                // P31 (dg1): o rebaixado também silencia, mas por certificado: o mesmo v3 recusado não refaz
-                // `create` + `invite` + `delete`; um v4 novo do mesmo device segue avaliado.
+                // P31 (dg1): o rebaixado também silencia, mas por identidade v3: o mesmo v3 (mesmo certificado
+                // ou outro emitido pela mestra) não refaz `create` + `invite` + `delete`; um v4 novo do mesmo
+                // device segue avaliado.
                 if matches!(e, CryptoError::Downgrade)
-                    && self.refused_downgrade_packages.len() < MAX_HELD_KEY_PACKAGES
+                    && let Ok(certificate) = self.device.key_package_certificate(key_package)
+                    && matches!(certificate.issuer, kin_identity::Issuer::Master(_))
+                    && (self.refused_downgrade_packages.contains_key(&peer)
+                        || self.refused_downgrade_packages.len() < MAX_HELD_KEY_PACKAGES)
                 {
-                    let certificate = certificate
-                        .or_else(|| self.device.key_package_certificate(key_package).ok());
-                    if let Some(certificate) = certificate {
-                        self.refused_downgrade_packages.insert((peer, certificate));
+                    let identities = self.refused_downgrade_packages.entry(peer).or_default();
+                    if identities.len() < MAX_REFUSED_DOWNGRADE_IDENTITIES {
+                        identities.insert(certificate.identity().clone());
                     }
                 }
                 return Err(e.into());
@@ -7269,12 +7275,12 @@ mod tests {
             matches!(first, Error::Crypto(CryptoError::Downgrade)),
             "premissa: a 1ª recusa é por rebaixamento: {first:?}"
         );
-        let refused_cert = s.ana.device.key_package_certificate(&key_package).unwrap();
         assert!(
             s.ana
                 .refused_downgrade_packages
-                .contains(&(s.peer, refused_cert)),
-            "premissa: o certificado v3 entrou na recusa"
+                .get(&s.peer)
+                .is_some_and(|identities| identities.contains(&s.owner.id())),
+            "premissa: a identidade v3 entrou na recusa"
         );
         let repeats: Vec<_> = (0..4)
             .map(|_| s.ana.on_key_package(s.peer, &key_package))
@@ -7517,6 +7523,46 @@ mod tests {
             .count();
 
         assert_eq!(silent, cap, "peers mudos na repetição");
+    }
+
+    /// P31 (dg1), tetos: a recusa por rebaixamento para no teto de identidades por peer e no de peers; cheio,
+    /// o `KeyPackage` v3 volta a ser avaliado e recusado (comportamento de antes do conjunto).
+    #[tokio::test]
+    async fn the_downgraded_refusals_stop_growing_at_their_caps() {
+        // Teto de identidades por peer: o 9º v3 distinto da mesma identidade não entra.
+        let mut s = live_peer_with(false, false, None);
+        latch(&s);
+        let key_package = s.crypto.key_package().unwrap();
+        let mut full = HashSet::new();
+        for _ in 0..MAX_REFUSED_DOWNGRADE_IDENTITIES {
+            full.insert(StandaloneIdentity::generate().id());
+        }
+        s.ana.refused_downgrade_packages.insert(s.peer, full);
+        assert!(s.ana.on_key_package(s.peer, &key_package).is_err());
+        assert!(
+            !s.ana.refused_downgrade_packages[&s.peer].contains(&s.owner.id()),
+            "teto por peer: a 9ª identidade não entra"
+        );
+
+        // Teto global de peers: com 64 peers já no mapa, o peer novo não ganha entrada.
+        let mut s = live_peer_with(false, false, None);
+        latch(&s);
+        let key_package = s.crypto.key_package().unwrap();
+        for _ in 0..MAX_HELD_KEY_PACKAGES {
+            s.ana
+                .refused_downgrade_packages
+                .insert(PeerId::random(), HashSet::new());
+        }
+        assert_eq!(
+            s.ana.refused_downgrade_packages.len(),
+            MAX_HELD_KEY_PACKAGES,
+            "premissa: mapa cheio"
+        );
+        assert!(s.ana.on_key_package(s.peer, &key_package).is_err());
+        assert!(
+            !s.ana.refused_downgrade_packages.contains_key(&s.peer),
+            "teto global: o peer novo não entra"
+        );
     }
 
     /// P31 (au): só a recusa por **revogação** silencia. Uma recusa por identidade errada pode ser retentativa
