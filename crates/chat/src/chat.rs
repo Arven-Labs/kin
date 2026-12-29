@@ -8273,6 +8273,21 @@ mod tests {
         assert!(downgraded, "premissa");
     }
 
+    /// Marca `identity` em regime v4 no `chat` e confere que `certificate` (v3) ficou rebaixado, sem rodar
+    /// a varredura que o derrubaria.
+    fn latch_regime(
+        chat: &mut Chat,
+        identity: &StandaloneIdentity,
+        certificate: &DeviceCertificate,
+    ) {
+        let other = v4_certificate(identity, &DeviceKey::generate());
+        chat.device.learn_regime(&other).unwrap();
+        assert!(
+            chat.device.is_downgraded(certificate).unwrap(),
+            "premissa: o v3 ficou rebaixado"
+        );
+    }
+
     /// Os motivos dos `Dropped` de `peer` na fila (que é esvaziada).
     fn dropped_reasons(ana: &mut Chat, peer: PeerId) -> Vec<String> {
         events(ana)
@@ -8415,6 +8430,96 @@ mod tests {
         send_hellos(&mut s.ana, s.peer, 1);
 
         assert_eq!(key_packages_sent_to(&s.ana, s.peer), 0);
+    }
+
+    /// P31 (as): o tombstone de uma identidade só olha as conversas dela. A conversa rebaixada de outra
+    /// identidade (regime v4 gravado sem varredura) continua; a da identidade do tombstone cai.
+    #[tokio::test]
+    async fn a_revocation_only_checks_the_conversations_of_its_identity() {
+        for local in [false, true] {
+            let (bia_id, x, y) = (
+                StandaloneIdentity::generate(),
+                StandaloneIdentity::generate(),
+                StandaloneIdentity::generate(),
+            );
+            let mut bia = chat(&bia_id, &DeviceKey::generate());
+            bia.trust(x.id()).unwrap();
+            let (y_peer, _, y_invite) = add_device_with_invite(&mut bia, &y);
+            latch_regime(&mut bia, &y, y_invite.certificate());
+            let (x_peer, _, x_invite) = add_device_with_invite(&mut bia, &x);
+            assert!(bia.conversations.contains_key(&x_peer), "premissa");
+            let revocation = x.revoke_device(x_invite.certificate(), 2).unwrap();
+
+            if local {
+                bia.broadcast_revocation(&revocation).unwrap();
+            } else {
+                bia.on_revocation(PeerId::random(), &revocation).unwrap();
+            }
+
+            assert!(
+                !bia.conversations.contains_key(&x_peer),
+                "local={local}: a conversa da identidade revogada sai"
+            );
+            assert!(
+                bia.conversations.contains_key(&y_peer),
+                "local={local}: a de outra identidade não é varrida"
+            );
+        }
+    }
+
+    /// P31 (as): aceitar um par v4 só olha as conversas da identidade aceita. O v3 dela cai e o v3
+    /// rebaixado de outra identidade continua.
+    #[tokio::test]
+    async fn accepting_a_v4_pair_checks_only_the_conversations_of_that_identity() {
+        let (bia_id, x, y) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let mut bia = chat(&bia_id, &DeviceKey::generate());
+        let (y_peer, _, y_invite) = add_device_with_invite(&mut bia, &y);
+        latch_regime(&mut bia, &y, y_invite.certificate());
+        let (x_old, _, _) = add_device_with_invite(&mut bia, &x);
+        assert!(bia.conversations.contains_key(&x_old), "premissa");
+        let x_device = DeviceKey::generate();
+        let x_v4 = CryptoDevice::new(
+            &authority_for(&x),
+            &x_device.public_key(),
+            &x_device.nostr_public_key(),
+            2,
+        )
+        .unwrap();
+        let x_new = x_device.peer_id();
+
+        bia.on_key_package(x_new, &x_v4.key_package().unwrap())
+            .unwrap();
+
+        assert!(bia.is_ready(&x_new), "premissa: o par v4 fechou");
+        assert!(
+            !bia.conversations.contains_key(&x_old),
+            "o v3 da identidade aceita sai"
+        );
+        assert!(
+            bia.conversations.contains_key(&y_peer),
+            "a de outra identidade não é varrida"
+        );
+    }
+
+    /// Controle de P31 (as): a varredura sem escopo (a de reabertura e a do erro de leitura do par) segue
+    /// olhando todas as identidades.
+    #[tokio::test]
+    async fn the_full_sweep_still_checks_every_identity() {
+        let (bia_id, y) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let mut bia = chat(&bia_id, &DeviceKey::generate());
+        let (y_peer, _, y_invite) = add_device_with_invite(&mut bia, &y);
+        latch_regime(&mut bia, &y, y_invite.certificate());
+
+        bia.drop_revoked_peers();
+
+        assert!(!bia.conversations.contains_key(&y_peer));
     }
 
     /// P31, falha fechada: sem poder ler o trinco, o `Hello` sobe erro e nada sai.
