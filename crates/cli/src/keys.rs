@@ -321,7 +321,6 @@ pub fn load(
     }
     let identity_path = dir.join("identity.key");
     let device_path = dir.join("device.key");
-    check_master_dir(dir, &identity_path)?;
     // P31 (f8): `device.key` sem `identity.key` não é diretório novo. Só o chat recusa: o relay
     // (`load_device_only`) abre um diretório só com o `device.key` legitimamente (P31 g).
     if !present(&identity_path)? && present(&device_path)? {
@@ -330,6 +329,7 @@ pub fn load(
                 .to_string(),
         )));
     }
+    check_master_dir(dir, &identity_path)?;
     protect_master_dir(
         &identity_path,
         &device_path,
