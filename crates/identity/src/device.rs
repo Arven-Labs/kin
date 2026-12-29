@@ -290,7 +290,7 @@ impl DeviceCertificate {
         let identity = match &self.issuer {
             Issuer::Master(identity) => identity,
             Issuer::Authority(authority) => {
-                authority.verify().map_err(|_| Error::InvalidCertificate)?;
+                authority.verify()?;
                 let payload = Self::signing_payload_v4(
                     &authority.identity,
                     &authority.authority_key,
