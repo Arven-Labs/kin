@@ -4016,7 +4016,7 @@ impl Chat {
             // corta o eco e o loop (cada device grava uma vez, então a cascata termina).
             Ok(true) => {
                 // Derrubo antes de repassar: o revogado deixa de ter conversa e sai dos destinos.
-                self.drop_revoked_peers_of(std::slice::from_ref(revocation.identity()));
+                self.drop_revoked_peers();
                 for target in self.revocation_targets(revocation.identity(), Some(peer)) {
                     // O tombstone já está gravado; quem a cifra falhou só o recebe se reconectar (o reenvio
                     // respeita o intervalo de 120 s). Se ele é o novo topo da lista o cursor recomeça; senão
