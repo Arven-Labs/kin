@@ -2690,7 +2690,7 @@ impl Chat {
         // O `crypto` recusaria a conversa de qualquer jeito (ADR 0031). Diferente do revogado, avisa: o dono
         // pode precisar parear o device de novo. Só avisa quando este `Hello` insere o certificado, então um
         // peer que o repete não repete o aviso.
-        if self.device.is_downgraded(&certificate)? {
+        if self.device.is_downgraded(&certificate).unwrap_or(false) {
             if self.remember_certificate(peer, certificate) {
                 self.drop_message(peer, CryptoError::Downgrade.into());
             }
