@@ -6130,6 +6130,12 @@ mod tests {
         bia.send(ana_peer, "na fila", None).unwrap();
         connect_peer(&mut bia, ana_peer);
         let old = bia.old_identity(&ana_peer).unwrap();
+        bia.conversation_identities
+            .insert(ana_peer, Some(vec![old.clone()]));
+        assert!(
+            bia.conversation_identities.contains_key(&ana_peer),
+            "premissa: há cache da conversa antes do Stale"
+        );
         events(&mut bia);
 
         force_stale(&mut bia, &mut ana, ana_peer);
@@ -6141,6 +6147,10 @@ mod tests {
         assert!(
             !bia.conversations.contains_key(&ana_peer),
             "a conversa divergida devia ter sido abandonada"
+        );
+        assert!(
+            !bia.conversation_identities.contains_key(&ana_peer),
+            "o cache da conversa abandonada sai junto"
         );
         assert_eq!(bia.queued(&ana_peer), 1, "a outbox não é tocada");
         assert!(!bia.future.contains_key(&ana_peer));
@@ -8725,6 +8735,37 @@ mod tests {
         assert!(
             reopened.conversation_identities.contains_key(&y_peer),
             "o cache da outra identidade fica"
+        );
+    }
+
+    /// P31 (as): conversa cujo cache de identidades é `None` (ramo de erro de leitura em `ready`) entra na
+    /// varredura escopada mesmo que o escopo seja de outra identidade (falha fechada).
+    #[tokio::test]
+    async fn a_scoped_sweep_includes_a_conversation_with_unreadable_cached_identities() {
+        let (bia_id, x, y) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let mut bia = chat(&bia_id, &DeviceKey::generate());
+        bia.trust(x.id()).unwrap();
+        let (y_peer, _, y_invite) = add_device_with_invite(&mut bia, &y);
+        let (x_peer, _, x_invite) = add_device_with_invite(&mut bia, &x);
+        assert!(bia.conversations.contains_key(&y_peer), "premissa");
+        // Simula a conversa de Y sem certificados legíveis: `ready` gravaria `None`.
+        bia.conversation_identities.insert(y_peer, None);
+        latch_regime(&bia, &y, y_invite.certificate());
+        let revocation = x.revoke_device(x_invite.certificate(), 2).unwrap();
+
+        bia.on_revocation(PeerId::random(), &revocation).unwrap();
+
+        assert!(
+            !bia.conversations.contains_key(&x_peer),
+            "premissa: o tombstone é admitido e derruba a conversa de X"
+        );
+        assert!(
+            !bia.conversations.contains_key(&y_peer),
+            "cache `None` é varrido mesmo com escopo de outra identidade"
         );
     }
 
