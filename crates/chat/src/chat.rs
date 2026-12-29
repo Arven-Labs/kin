@@ -7223,6 +7223,155 @@ mod tests {
         );
     }
 
+    /// P31 (dg1): o `KeyPackage` de um rebaixado sem `Hello` com certificado é recusado (`Downgrade`) e a
+    /// repetição na mesma conexão não refaz `create` + `invite` + `delete`; `refused_key_packages` passa a
+    /// cobrir o rebaixado, como já cobre o revogado.
+    #[tokio::test]
+    async fn a_downgraded_peers_repeated_key_package_is_not_processed_again() {
+        let mut s = live_peer_with(false, false, None);
+        latch(&s);
+        let key_package = s.crypto.key_package().unwrap();
+
+        let first = s.ana.on_key_package(s.peer, &key_package).unwrap_err();
+        assert!(
+            matches!(first, Error::Crypto(CryptoError::Downgrade)),
+            "premissa: a 1ª recusa é por rebaixamento: {first:?}"
+        );
+        let repeats: Vec<_> = (0..4)
+            .map(|_| s.ana.on_key_package(s.peer, &key_package))
+            .collect();
+
+        let reprocessed = repeats.iter().filter(|r| r.is_err()).count();
+        assert_eq!(
+            reprocessed, 0,
+            "{reprocessed} de 4 repetições refizeram o trabalho: {repeats:?}"
+        );
+        assert!(!s.ana.is_ready(&s.peer));
+    }
+
+    /// P31 (dg1): pelo caminho real, 5 `KeyPackage` do rebaixado geram **um** `Dropped` por conexão.
+    #[tokio::test]
+    async fn five_key_packages_from_a_downgraded_peer_raise_one_dropped() {
+        let mut s = live_peer_with(false, false, None);
+        latch(&s);
+        let key_package = s.crypto.key_package().unwrap();
+
+        for _ in 0..5 {
+            s.ana
+                .on_envelope(s.peer, Envelope::KeyPackage(key_package.clone()));
+        }
+
+        let dropped = events(&mut s.ana)
+            .iter()
+            .filter(|e| matches!(e, ChatEvent::Dropped { peer, .. } if *peer == s.peer))
+            .count();
+        assert_eq!(dropped, 1, "Dropped por KeyPackage repetido");
+    }
+
+    /// P31 (dg1): a recusa do `KeyPackage` rebaixado vale por conexão: depois de cair, o peer é avaliado de
+    /// novo (o `refused_key_packages` sai em `PeerDisconnected`).
+    #[tokio::test]
+    async fn a_downgraded_peer_is_evaluated_again_after_it_reconnects() {
+        let mut s = live_peer_with(false, false, None);
+        latch(&s);
+        let key_package = s.crypto.key_package().unwrap();
+        assert!(s.ana.on_key_package(s.peer, &key_package).is_err());
+        assert!(
+            s.ana.on_key_package(s.peer, &key_package).is_ok(),
+            "premissa: dentro da conexão, a repetição fica muda"
+        );
+
+        s.ana.handle(NodeEvent::PeerDisconnected(s.peer));
+
+        let again = s.ana.on_key_package(s.peer, &key_package).unwrap_err();
+        assert!(
+            matches!(again, Error::Crypto(CryptoError::Downgrade)),
+            "{again:?}"
+        );
+    }
+
+    /// P31 (dg1): um certificado v4 vivo depois da recusa limpa o silêncio: o `KeyPackage` v4 do mesmo peer
+    /// abre a conversa na mesma conexão.
+    #[tokio::test]
+    async fn a_v4_certificate_after_a_refused_downgraded_key_package_is_admitted() {
+        let mut s = live_peer_with(false, false, None);
+        latch(&s);
+        let old_key_package = s.crypto.key_package().unwrap();
+        assert!(matches!(
+            s.ana.on_key_package(s.peer, &old_key_package),
+            Err(Error::Crypto(CryptoError::Downgrade))
+        ));
+        assert!(s.ana.on_key_package(s.peer, &old_key_package).is_ok());
+        let authority = authority_for(&s.owner);
+        let renewed = CryptoDevice::new(
+            &authority,
+            &s.device.public_key(),
+            &s.device.nostr_public_key(),
+            2,
+        )
+        .unwrap();
+
+        say_hello(&mut s.ana, s.peer, &renewed);
+        s.ana
+            .on_key_package(s.peer, &renewed.key_package().unwrap())
+            .unwrap();
+
+        assert!(s.ana.is_ready(&s.peer));
+    }
+
+    /// P31 (dg5): o reenvio do `KeyPackage` (P25) não volta para o rebaixado depois que o trinco fecha, como
+    /// já não volta para o revogado.
+    #[tokio::test]
+    async fn a_failed_key_package_is_not_resent_to_a_downgraded_peer() {
+        for (downgraded, expected) in [(false, 2), (true, 1)] {
+            let mut s = live_peer(true);
+            say_hello(&mut s.ana, s.peer, &s.crypto);
+            let id = *s
+                .ana
+                .handshake
+                .iter()
+                .find(|(_, envelope)| matches!(envelope, Envelope::KeyPackage(_)))
+                .expect("premissa: o KeyPackage está em voo")
+                .0;
+            if downgraded {
+                latch(&s);
+            }
+
+            fail_send(&mut s.ana, s.peer, id);
+
+            assert_eq!(
+                key_packages_sent_to(&s.ana, s.peer),
+                expected,
+                "downgraded={downgraded}"
+            );
+        }
+    }
+
+    /// P31 (dg5): o `Hello` do rebaixado (com ou sem certificado depois de lembrado) solta o `KeyPackage`
+    /// guardado do peer.
+    #[tokio::test]
+    async fn a_refused_downgraded_hello_releases_what_was_waiting() {
+        for with_certificate in [true, false] {
+            let mut s = live_peer_with(true, false, None);
+            if !with_certificate {
+                say_hello(&mut s.ana, s.peer, &s.crypto);
+            }
+            latch(&s);
+            s.ana.held_key_packages.insert(s.peer, vec![1]);
+
+            if with_certificate {
+                say_hello(&mut s.ana, s.peer, &s.crypto);
+            } else {
+                send_hellos(&mut s.ana, s.peer, 1);
+            }
+
+            assert!(
+                !s.ana.held_key_packages.contains_key(&s.peer),
+                "with_certificate={with_certificate}"
+            );
+        }
+    }
+
     /// P31 (au), teto: com 65 peers revogados, 64 ficam mudos na repetição e o 65º é reavaliado (recusado de
     /// novo por `Revoked`), como antes do conjunto.
     #[tokio::test]
