@@ -1,7 +1,7 @@
 use kin_crypto::{Conversation, CryptoDevice, Decrypted, Error, Expected};
 use kin_identity::{
-    AuthorityIdentity, AuthorityKey, DeviceKey, IdentityProvider, Issuer, NostrPublicKey,
-    PublicKey, StandaloneIdentity,
+    AuthorityIdentity, AuthorityKey, DeviceCertificate, DeviceKey, IdentityProvider, Issuer,
+    NostrPublicKey, PublicKey, StandaloneIdentity,
 };
 
 fn text(d: Decrypted) -> Vec<u8> {
@@ -248,7 +248,14 @@ fn reopening_refuses_a_v4_certificate_with_a_forged_authority_certificate() {
         broken.signature, stored.signature,
         "a assinatura do device segue intacta"
     );
-    replace_stored_certificate(&db, broken.to_bytes());
+    let forged = broken.to_bytes();
+    DeviceCertificate::from_bytes(&forged)
+        .expect("os bytes adulterados ainda decodificam: a recusa vem do verify, não do parser");
+    assert!(
+        broken.verify().is_err(),
+        "o certificado de autoridade adulterado não passa no verify"
+    );
+    replace_stored_certificate(&db, forged);
 
     let result = CryptoDevice::open(&primary, &net, &nostr, &db, 2, None);
     assert!(matches!(
