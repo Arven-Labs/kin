@@ -443,10 +443,7 @@ fn open_keys(
     let with_keyring_hint = |e: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
         // As recusas de criar chave (relay sem `device.key`, chat sem `identity.key`) não são de senha: a
         // dica do keyring não ajuda.
-        if from_keyring
-            && !e.is::<keys::DeviceCreationRefused>()
-            && !e.is::<keys::IdentityCreationRefused>()
-        {
+        if from_keyring && !e.is::<keys::DeviceCreationRefused>() {
             // O caso comum é a entrada velha (depois de `kin passwd`) ou alterada por outro programa.
             format!(
                 "{e} (a senha gravada no keyring pode estar velha ou ter sido alterada: rode `kin keyring save`)"
