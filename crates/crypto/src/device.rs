@@ -78,7 +78,8 @@ impl CryptoDevice {
     /// não tem a mestra nem a autoridade), mas pede a identidade `expected`, guardada **fora** deste banco
     /// (o chamador a recebeu fora de banda no pareamento): o certificado é verificado a cada abertura e
     /// tem de ser dela ([`Error::IdentityMismatch`]). Falha também se o banco não tem certificado
-    /// ([`Error::NotPaired`]) ou se as chaves de rede ou Nostr não são as do certificado
+    /// ([`Error::NotPaired`]), se há certificado sem `signer_public` no banco
+    /// ([`Error::IncompleteDeviceState`]) ou se as chaves de rede ou Nostr não são as do certificado
     /// ([`Error::DeviceMismatch`]). O certificado tem de ser v4, de uma autoridade: um banco criado pela
     /// mestra (v3) é recusado com [`Error::NotAuthorityIssued`] (trinco v4, P30 3e-i).
     pub fn open_paired(
@@ -89,8 +90,16 @@ impl CryptoDevice {
         key: Option<&DbKey>,
     ) -> Result<Self, Error> {
         let provider = Provider::open(Some(path), key)?;
-        let Some((signer, certificate)) = load_signer(&provider)? else {
+        // P31 (l): pendente/novo é `NotPaired`; certificado sem signer é estado parcial e tem erro próprio.
+        let (has_signer, has_certificate) = signer_metadata_present(&provider)?;
+        if !has_certificate {
             return Err(Error::NotPaired);
+        }
+        if !has_signer {
+            return Err(Error::IncompleteDeviceState);
+        }
+        let Some((signer, certificate)) = load_signer(&provider)? else {
+            return Err(Error::IncompleteDeviceState);
         };
         // O banco é só um arquivo: o certificado é conferido a cada abertura (P31(b)), e a chave MLS dele
         // tem de ser a do signer guardado, senão o device falaria com uma credencial que não é a sua.
@@ -147,6 +156,12 @@ impl CryptoDevice {
         // orfanaria (P30 2c-ii).
         if provider.meta(META_CERT)?.is_none() && provider.meta(META_REQUEST)?.is_some() {
             return Err(Error::PairingInProgress);
+        }
+        // P31 (l): signer sem certificado (sem pedido) ou certificado sem signer é estado parcial: não
+        // gera outra chave/certificado por cima do que já existe.
+        let (has_signer, has_certificate) = signer_metadata_present(&provider)?;
+        if has_signer != has_certificate {
+            return Err(Error::IncompleteDeviceState);
         }
         let (signer, certificate) = match load_signer(&provider)? {
             Some(found) => found,
@@ -327,6 +342,15 @@ pub(crate) const META_CERT: &str = "device_certificate";
 pub(crate) const META_REQUEST: &str = "pair_request";
 /// Instante (segundos Unix, u64 BE) em que o pedido pendente foi criado: o prazo conta daqui (P30 2d-ii).
 pub(crate) const META_REQUESTED_AT: &str = "pair_requested_at";
+
+/// Presença das duas linhas de `kin_meta` que formam a identidade do device. As duas têm de existir
+/// juntas (P31 l); quem abre o banco confere antes de tratar o estado como novo, pendente ou completo.
+fn signer_metadata_present(provider: &Provider) -> Result<(bool, bool), Error> {
+    Ok((
+        provider.meta(META_SIGNER)?.is_some(),
+        provider.meta(META_CERT)?.is_some(),
+    ))
+}
 
 /// Recarrega a chave de assinatura e o certificado salvos, se existirem.
 fn load_signer(
