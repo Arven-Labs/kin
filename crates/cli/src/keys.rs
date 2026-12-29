@@ -301,6 +301,9 @@ pub fn read_passphrase_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
 ///
 /// - `passphrase`: `Some` cifra e abre com senha; `None` trabalha em claro (legado ou `--no-passphrase`).
 /// - `protect`: antes de abrir, cifra no lugar os arquivos que ainda estão em claro.
+///
+/// Recusa um `--data-dir` com `device.key` sem `identity.key` (P31 f8): não cria uma identidade nova em cima
+/// de um device que sobrou. A recusa vem antes do `--protect`, sem tocar em arquivo.
 pub fn load(
     dir: &Path,
     passphrase: Option<&[u8]>,
@@ -318,6 +321,14 @@ pub fn load(
     let identity_path = dir.join("identity.key");
     let device_path = dir.join("device.key");
     check_master_dir(dir, &identity_path)?;
+    // P31 (f8): `device.key` sem `identity.key` não é diretório novo. Só o chat recusa: o relay
+    // (`load_device_only`) abre um diretório só com o `device.key` legitimamente (P31 g).
+    if !present(&identity_path)? && present(&device_path)? {
+        return Err(Box::new(IdentityCreationRefused(
+            "este --data-dir tem device.key sem identity.key: nada foi alterado nesta execução; restaure identity.key do backup ou use um --data-dir novo (se este diretório é de um --serve-relay, o chat precisa de um --data-dir novo)"
+                .to_string(),
+        )));
+    }
     protect_master_dir(
         &identity_path,
         &device_path,
@@ -326,18 +337,10 @@ pub fn load(
         Verifier::Everything,
         params,
     )?;
-    // Um `device.key` que já existe confere a senha: abre-se ANTES de criar a mestra. O relay (P31 (g)) deixa
-    // diretórios só com o `device.key`, e uma senha errada não pode gravar uma mestra nova com ela.
-    let existing_device = if present(&device_path)? {
-        Some(load_or_create_device(&device_path, passphrase, params)?)
-    } else {
-        None
-    };
+    // A mestra primeiro: se a criação falhar, não sobra um diretório só com o `device.key`, que a recusa
+    // acima travaria na próxima abertura.
     let identity = load_or_create_master(&identity_path, passphrase, params)?;
-    let device = match existing_device {
-        Some(device) => device,
-        None => load_or_create_device(&device_path, passphrase, params)?,
-    };
+    let device = load_or_create_device(&device_path, passphrase, params)?;
     Ok((LocalIdentity::Master(Box::new(identity)), device))
 }
 
@@ -522,6 +525,25 @@ impl std::fmt::Display for DeviceCreationRefused {
 }
 
 impl std::error::Error for DeviceCreationRefused {}
+
+/// O chat recusou criar uma mestra num diretório com `device.key` sem `identity.key` (P31 f8). Tipo próprio
+/// para a `main` não pôr a dica do keyring (que é de senha velha) numa recusa que não é de senha. `Debug` é
+/// o texto (ver `ProtectCheckFailed`).
+pub struct IdentityCreationRefused(String);
+
+impl std::fmt::Display for IdentityCreationRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::fmt::Debug for IdentityCreationRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for IdentityCreationRefused {}
 
 /// O relay com `--protect` recusou selar o `device.key` sem poder conferir a senha (P31 g1, f5). Tipo próprio
 /// para os testes (e quem decide pelo tipo) não dependerem do texto. `Debug` é o texto (ver `ProtectCheckFailed`).
@@ -1966,6 +1988,10 @@ mod tests {
             "este --data-dir tem device.key sem identity.key: nada foi alterado nesta execução; restaure identity.key do backup ou use um --data-dir novo (se este diretório é de um --serve-relay, o chat precisa de um --data-dir novo)"
         );
         assert_eq!(format!("{err:?}"), text, "Debug tem de imprimir o texto");
+        assert!(
+            err.downcast_ref::<IdentityCreationRefused>().is_some(),
+            "variante errada: {err:?}"
+        );
         assert!(!id_path(dir.path()).exists(), "gerou uma mestra");
         assert_eq!(names(dir.path()), before, "criou ou apagou arquivo");
     }
@@ -1989,6 +2015,10 @@ mod tests {
         assert_eq!(
             text,
             "este --data-dir tem device.key sem identity.key: nada foi alterado nesta execução; restaure identity.key do backup ou use um --data-dir novo (se este diretório é de um --serve-relay, o chat precisa de um --data-dir novo)"
+        );
+        assert!(
+            err.downcast_ref::<IdentityCreationRefused>().is_some(),
+            "variante errada: {err:?}"
         );
         assert!(!id_path(dir.path()).exists(), "gerou uma mestra");
         assert_eq!(std::fs::read(dev_path(dir.path())).unwrap(), device_before);
