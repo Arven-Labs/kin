@@ -4613,7 +4613,7 @@ impl Chat {
         }
         self.device.store_revocation(revocation)?;
         // Revogar o meu próprio device roubado passa por aqui: derruba antes de escolher os destinos.
-        self.drop_revoked_peers_of(std::slice::from_ref(revocation.identity()));
+        self.drop_revoked_peers();
         for target in self.revocation_targets(revocation.identity(), None) {
             // Gravado acima; quem a cifra falhou só o recebe se reconectar (o reenvio respeita o intervalo de
             // 120 s). Se ele é o novo topo da lista o cursor recomeça; senão espera a volta do cursor.
