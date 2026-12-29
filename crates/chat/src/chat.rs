@@ -12575,6 +12575,71 @@ mod tests {
         assert!(!bia.is_trusted(&cleo));
     }
 
+    /// P31 (ax): rótulo salvo cujo grupo não carrega mais (ex.: `drop_peer` apagou o grupo e falhou em
+    /// esquecer o rótulo) é esquecido ao abrir, em vez de ficar para sempre.
+    #[tokio::test]
+    async fn reopening_forgets_a_dangling_conversation_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("bia.db");
+        let (bia_key, bia_device) = (StandaloneIdentity::generate(), DeviceKey::generate());
+        let orphan = PeerId::random().to_string();
+        let config = || NodeConfig {
+            mdns: false,
+            ..Default::default()
+        };
+        {
+            let _bia = Chat::open(&bia_key, &bia_device, config(), &db, None).unwrap();
+        }
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "INSERT INTO kin_conversations (label, group_id) VALUES (?1, ?2)",
+                rusqlite::params![orphan, vec![0u8; 16]],
+            )
+            .unwrap();
+
+        let bia = Chat::open(&bia_key, &bia_device, config(), &db, None).unwrap();
+
+        assert!(bia.device.remembered().unwrap().is_empty());
+    }
+
+    /// P31 (ax): rótulo salvo que aponta para o grupo de outro peer é esquecido ao abrir (o grupo não é
+    /// apagado; só o rótulo errado sai, para não ser relido em toda abertura).
+    #[tokio::test]
+    async fn reopening_forgets_a_label_of_another_peers_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ana.db");
+        let (id_a, owner) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let mut keys = [DeviceKey::generate(), DeviceKey::generate()];
+        keys.sort_by_key(|key| key.peer_id());
+        let [dev_a, dev_b] = keys;
+        let config = || NodeConfig {
+            mdns: false,
+            ..Default::default()
+        };
+        {
+            let mut ana = Chat::open(&id_a, &dev_a, config(), &db, None).unwrap();
+            ana.trust(owner.id()).unwrap();
+            let crypto = device_for(&owner, &dev_b);
+            ana.on_key_package(dev_b.peer_id(), &crypto.key_package().unwrap())
+                .unwrap();
+            assert!(ana.conversations.contains_key(&dev_b.peer_id()), "premissa");
+        }
+        let other = PeerId::random().to_string();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute("UPDATE kin_conversations SET label = ?1", [&other])
+            .unwrap();
+
+        let ana = Chat::open(&id_a, &dev_a, config(), &db, None).unwrap();
+
+        assert!(ana.device.remembered().unwrap().is_empty());
+        assert!(ana.conversations.is_empty());
+    }
+
     /// P24 (`untrust`): deixar de confiar tira a confiança e grava a lista negra.
     #[tokio::test]
     async fn untrust_withdraws_the_trust_and_remembers_the_distrust() {
