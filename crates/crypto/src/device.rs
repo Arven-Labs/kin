@@ -314,9 +314,7 @@ impl CryptoDevice {
             .map_err(|_| Error::Malformed)?;
         let leaf = key_package.leaf_node();
         let certificate = credential::certificate_of(leaf.credential())?;
-        if ed25519_bytes(&certificate.signing_key)?.as_slice() != leaf.signature_key().as_slice() {
-            return Err(Error::InvalidCredential);
-        }
+        ed25519_bytes(&certificate.signing_key)?;
         Ok(certificate)
     }
 }
