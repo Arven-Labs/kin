@@ -12629,14 +12629,15 @@ mod tests {
             mdns: false,
             ..Default::default()
         };
-        {
+        let group_id = {
             let mut ana = Chat::open(&id_a, &dev_a, config(), &db, None).unwrap();
             ana.trust(owner.id()).unwrap();
             let crypto = device_for(&owner, &dev_b);
             ana.on_key_package(dev_b.peer_id(), &crypto.key_package().unwrap())
                 .unwrap();
             assert!(ana.conversations.contains_key(&dev_b.peer_id()), "premissa");
-        }
+            ana.conversations[&dev_b.peer_id()].id()
+        };
         let other = PeerId::random().to_string();
         rusqlite::Connection::open(&db)
             .unwrap()
@@ -12647,6 +12648,108 @@ mod tests {
 
         assert!(ana.device.remembered().unwrap().is_empty());
         assert!(ana.conversations.is_empty());
+        assert!(
+            Conversation::load(&ana.device, &group_id)
+                .unwrap()
+                .is_some(),
+            "o grupo MLS não pode ser apagado"
+        );
+    }
+
+    /// P31 (ax), falha fechada: se esquecer o rótulo órfão falha, a abertura sobe `OpenConversation`
+    /// com o peer do rótulo e o rótulo continua no banco.
+    #[tokio::test]
+    async fn reopening_reports_a_dangling_label_it_cannot_forget() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("bia.db");
+        let (bia_key, bia_device) = (StandaloneIdentity::generate(), DeviceKey::generate());
+        let orphan = PeerId::random();
+        let config = || NodeConfig {
+            mdns: false,
+            ..Default::default()
+        };
+        {
+            let _bia = Chat::open(&bia_key, &bia_device, config(), &db, None).unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "INSERT INTO kin_conversations (label, group_id) VALUES (?1, ?2)",
+                rusqlite::params![orphan.to_string(), vec![0u8; 16]],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_label_delete BEFORE DELETE ON kin_conversations \
+                 BEGIN SELECT RAISE(ABORT, 'falha'); END;",
+            )
+            .unwrap();
+        }
+
+        let err = match Chat::open(&bia_key, &bia_device, config(), &db, None) {
+            Ok(_) => panic!("abriu sem esquecer o rótulo"),
+            Err(e) => e,
+        };
+
+        assert!(matches!(err, Error::OpenConversation { peer, .. } if peer == orphan));
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM kin_conversations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    /// P31 (ax), falha fechada: se esquecer o rótulo de outro peer falha, a abertura sobe
+    /// `OpenConversation` com o peer do rótulo, e o rótulo e o grupo ficam no banco.
+    #[tokio::test]
+    async fn reopening_reports_a_label_of_another_peers_group_it_cannot_forget() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ana.db");
+        let (id_a, owner) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let mut keys = [DeviceKey::generate(), DeviceKey::generate()];
+        keys.sort_by_key(|key| key.peer_id());
+        let [dev_a, dev_b] = keys;
+        let config = || NodeConfig {
+            mdns: false,
+            ..Default::default()
+        };
+        {
+            let mut ana = Chat::open(&id_a, &dev_a, config(), &db, None).unwrap();
+            ana.trust(owner.id()).unwrap();
+            let crypto = device_for(&owner, &dev_b);
+            ana.on_key_package(dev_b.peer_id(), &crypto.key_package().unwrap())
+                .unwrap();
+        }
+        let other = PeerId::random();
+        let other_label = other.to_string();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute("UPDATE kin_conversations SET label = ?1", [&other_label])
+                .unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_label_delete BEFORE DELETE ON kin_conversations \
+                 BEGIN SELECT RAISE(ABORT, 'falha'); END;",
+            )
+            .unwrap();
+        }
+
+        let err = match Chat::open(&id_a, &dev_a, config(), &db, None) {
+            Ok(_) => panic!("abriu sem esquecer o rótulo"),
+            Err(e) => e,
+        };
+
+        assert!(matches!(err, Error::OpenConversation { peer, .. } if peer == other));
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let labels: i64 = conn
+            .query_row("SELECT COUNT(*) FROM kin_conversations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(labels, 1);
+        let groups: i64 = conn
+            .query_row("SELECT COUNT(*) FROM openmls_group_data", [], |r| r.get(0))
+            .unwrap();
+        assert!(groups > 0, "o grupo MLS não pode ser apagado");
     }
 
     /// P24 (`untrust`): deixar de confiar tira a confiança e grava a lista negra.
