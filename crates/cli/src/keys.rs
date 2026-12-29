@@ -324,7 +324,7 @@ pub fn load(
     check_master_dir(dir, &identity_path)?;
     // P31 (f8): `device.key` sem `identity.key` não é diretório novo. Só o chat recusa: o relay
     // (`load_device_only`) abre um diretório só com o `device.key` legitimamente (P31 g).
-    if !present(&identity_path)? && present(&device_path)? {
+    if !present(&identity_path)? && device_path.exists() {
         return Err(Box::new(IdentityCreationRefused(
             "este --data-dir tem device.key sem identity.key: nada foi alterado nesta execução; restaure identity.key do backup ou use um --data-dir novo (se este diretório é de um --serve-relay, o chat precisa de um --data-dir novo)"
                 .to_string(),
