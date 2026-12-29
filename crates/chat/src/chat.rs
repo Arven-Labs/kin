@@ -1093,7 +1093,7 @@ impl Chat {
                     .learn_regime(&certificate)
                     .map_err(Error::while_opening(*peer))?;
             }
-            identities_by_peer.insert(*peer, Some(identities));
+            identities_by_peer.insert(*peer, None);
         }
         chat.conversation_identities = identities_by_peer;
         // Um device revogado com o processo fechado (ou cuja derrubada parou no meio) não volta vivo (P30,
