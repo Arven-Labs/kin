@@ -67,6 +67,11 @@ pub enum Error {
     /// O banco não tem um device pareado (certificado instalado) para reabrir.
     #[error("este banco não tem um device pareado")]
     NotPaired,
+    /// P31 (l): o banco tem só um dos metadados do device (`signer_public` ou `device_certificate`).
+    #[error(
+        "estado do device incompleto no banco: a chave de assinatura e o certificado têm de existir juntos; restaure o backup ou use um --data-dir novo"
+    )]
+    IncompleteDeviceState,
     /// O banco tem um pedido de pareamento pendente: abri-lo como mestra ou primário criaria outra chave
     /// MLS por cima da que o pedido já declarou.
     #[error("este banco está à espera de um certificado de pareamento")]

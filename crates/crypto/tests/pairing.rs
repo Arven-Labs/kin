@@ -563,6 +563,106 @@ fn stored_keys(db: &Path) -> Vec<String> {
         .unwrap()
 }
 
+fn delete_meta(db: &Path, key: &str) {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let changed = conn
+        .execute("DELETE FROM kin_meta WHERE key = ?1", [key])
+        .unwrap();
+    assert_eq!(changed, 1, "a chave {key} estava no banco");
+}
+
+fn meta_value(db: &Path, key: &str) -> Option<Vec<u8>> {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT value FROM kin_meta WHERE key = ?1")
+        .unwrap();
+    let mut rows = stmt.query([key]).unwrap();
+    rows.next()
+        .unwrap()
+        .map(|row| row.get::<_, Vec<u8>>(0).unwrap())
+}
+
+// ---- P31 (l): estados parciais de signer/certificado ----
+
+#[test]
+fn opening_a_master_device_refuses_a_signer_without_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_in(&dir, "kin.db");
+    let ana = StandaloneIdentity::generate();
+    let device = DeviceKey::generate();
+    let (net, nostr) = (device.public_key(), device.nostr_public_key());
+    drop(CryptoDevice::open(&ana, &net, &nostr, &db, 1, None).unwrap());
+    let signer_before = meta_value(&db, "signer_public").expect("signer_public gravado");
+    assert!(meta_value(&db, "device_certificate").is_some(), "premissa");
+    delete_meta(&db, "device_certificate");
+
+    let result = CryptoDevice::open(&ana, &net, &nostr, &db, 2, None);
+
+    assert!(matches!(result, Err(Error::IncompleteDeviceState)));
+    assert_eq!(meta_value(&db, "signer_public"), Some(signer_before));
+    assert_eq!(meta_value(&db, "device_certificate"), None);
+}
+
+#[test]
+fn opening_a_master_device_refuses_a_certificate_without_signer() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_in(&dir, "kin.db");
+    let ana = StandaloneIdentity::generate();
+    let device = DeviceKey::generate();
+    let (net, nostr) = (device.public_key(), device.nostr_public_key());
+    drop(CryptoDevice::open(&ana, &net, &nostr, &db, 1, None).unwrap());
+    let cert_before = meta_value(&db, "device_certificate").expect("device_certificate gravado");
+    delete_meta(&db, "signer_public");
+
+    let result = CryptoDevice::open(&ana, &net, &nostr, &db, 2, None);
+
+    assert!(matches!(result, Err(Error::IncompleteDeviceState)));
+    assert_eq!(meta_value(&db, "device_certificate"), Some(cert_before));
+    assert_eq!(meta_value(&db, "signer_public"), None);
+}
+
+#[test]
+fn a_pending_device_refuses_a_certificate_without_signer() {
+    let primary = primary_of(&StandaloneIdentity::generate());
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_in(&dir, "new.db");
+    drop(pair(&db, &DeviceKey::generate(), &primary));
+    delete_meta(&db, "signer_public");
+
+    let result = PendingDevice::open(&db, None);
+
+    assert!(matches!(result, Err(Error::IncompleteDeviceState)));
+}
+
+#[test]
+fn open_paired_refuses_a_certificate_without_signer() {
+    let master = StandaloneIdentity::generate();
+    let primary = primary_of(&master);
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_in(&dir, "new.db");
+    let key = DeviceKey::generate();
+    drop(pair(&db, &key, &primary));
+    delete_meta(&db, "signer_public");
+
+    let result = CryptoDevice::open_paired(
+        &master.id(),
+        &key.public_key(),
+        &key.nostr_public_key(),
+        &db,
+        None,
+    );
+
+    assert!(matches!(result, Err(Error::IncompleteDeviceState)));
+}
+
+#[test]
+fn incomplete_device_state_carries_the_defined_message() {
+    assert_eq!(
+        Error::IncompleteDeviceState.to_string(),
+        "estado do device incompleto no banco: a chave de assinatura e o certificado têm de existir juntos; restaure o backup ou use um --data-dir novo"
+    );
+}
+
 /// O banco é só um arquivo: um pedido guardado de outra `device.key` não pode ser devolvido como se
 /// fosse deste device.
 #[test]
