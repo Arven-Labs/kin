@@ -95,7 +95,7 @@ impl CryptoDevice {
         let (signer, certificate) = match load_signer(&provider)? {
             StoredSigner::Complete(signer, certificate) => (signer, *certificate),
             StoredSigner::Absent | StoredSigner::Pending => return Err(Error::NotPaired),
-            StoredSigner::PartialCertificate => return Err(Error::IncompleteDeviceState),
+            StoredSigner::PartialCertificate => return Err(Error::NotPaired),
         };
         // O banco é só um arquivo: o certificado é conferido a cada abertura (P31(b)), e a chave MLS dele
         // tem de ser a do signer guardado, senão o device falaria com uma credencial que não é a sua.
