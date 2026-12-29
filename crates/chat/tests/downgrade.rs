@@ -550,13 +550,18 @@ async fn a_dropped_v3_device_does_not_come_back(m_is_lower: bool) {
     assert!(chat_c.is_ready(&p.key.peer_id()));
 }
 
-/// T6a: `M` tem o menor Peer ID: é `M` quem convida `C` de novo.
+// Em T6a e T6b, `M` reabre ainda com a conversa e manda o certificado no `Hello`, onde `C` já o recusa. Em T6a
+// a recusa é sempre ali (`C`, de maior Peer ID, não manda `KeyPackage`, então não há `Welcome`); só T6b chega ao
+// `verify` do `crypto`, se o `KeyPackage` de `M` chegar antes do `Hello` (a regra em si está em
+// `crates/crypto/tests/regime.rs`).
+
+/// T6a: `M` tem o menor Peer ID: seria `M` quem convidaria `C` de novo.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_v3_device_that_invites_again_is_refused() {
     a_dropped_v3_device_does_not_come_back(true).await;
 }
 
-/// T6b: `M` tem o maior Peer ID: é `C` quem convida `M` de novo.
+/// T6b: `M` tem o maior Peer ID: seria `C` quem convidaria `M` de novo.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_v3_device_that_is_invited_again_is_refused() {
     a_dropped_v3_device_does_not_come_back(false).await;

@@ -707,9 +707,9 @@ pub struct Chat {
     admitted: HashMap<PeerId, [u8; 16]>,
     /// Certificado que o `Hello` desta conexão apresentou, com a cadeia conferida e o Peer ID de rede igual
     /// ao da conexão (P18 PR 3, ADR 0039). É pela identidade dele que o portão admite a minha identidade e as
-    /// aceitas por `trust`, sem token. Guarda o certificado inteiro porque o tombstone pode chegar depois
-    /// (P31 au5 b): `presented_revoked` o reconfere a cada uso. Em memória: cai com a conexão, com a conversa
-    /// pronta e no `accept` de um convite com outro certificado.
+    /// aceitas por `trust`, sem token. Guarda o certificado inteiro porque o tombstone ou o trinco v4 podem
+    /// chegar depois (P31 au5 b): `presented_refused` o reconfere a cada uso. Em memória: cai com a conexão,
+    /// com a conversa pronta e no `accept` de um convite com outro certificado.
     hello_certificate: HashMap<PeerId, DeviceCertificate>,
     /// Peers que disseram no `Hello` que **não** têm a conversa que eu tenho com eles (P16): o `KeyPackage`
     /// ou o `Welcome` deles pode, então, substituir a conversa antiga (só com a mesma identidade). Em
@@ -1324,10 +1324,11 @@ impl Chat {
     /// Aprova o pedido pendente de `peer` e retoma o handshake: com o `KeyPackage` dele guardado (eu de menor
     /// Peer ID) a conversa nasce agora; sendo eu o de maior Peer ID, mando o meu `KeyPackage`, que não saiu
     /// enquanto o pedido esperava. `Ok(false)` se `peer` não tem pedido pendente ou o token dele já não vale
-    /// (gasto por outro, revogado) ou o certificado apresentado foi revogado: nada é aprovado.
+    /// (gasto por outro, revogado) ou o certificado apresentado é recusado (revogado, ou v3 de identidade já em
+    /// v4): nada é aprovado.
     pub fn approve(&mut self, peer: PeerId) -> Result<bool, Error> {
-        // P31 (au5 b): revogado não é aprovado; a pergunta vem antes de consumir o pedido (erro de leitura).
-        if !self.pending_approval.contains_key(&peer) || self.presented_revoked(&peer)? {
+        // P31 (au5 b): recusado não é aprovado; a pergunta vem antes de consumir o pedido (erro de leitura).
+        if !self.pending_approval.contains_key(&peer) || self.presented_refused(&peer)? {
             return Ok(false);
         }
         let live = match self.admitted.get(&peer) {
@@ -1532,7 +1533,8 @@ impl Chat {
     ///
     /// Confere o certificado (`Invite::new` não o confere) e recusa com `Error::RevokedInvite`, antes de
     /// gravar qualquer coisa, o convite de um device que tem tombstone neste device (P31 B1). Erro de
-    /// leitura do store também recusa (falha fechado): nada foi gravado e a pessoa pode repetir.
+    /// leitura do store também recusa (falha fechado): nada foi gravado e a pessoa pode repetir. Do mesmo
+    /// jeito, recusa com `Error::Crypto(Downgrade)` o convite v3 de uma identidade já em v4.
     pub fn accept(&mut self, invite: &Invite) -> Result<(), Error> {
         let peer = invite.peer_id();
         if peer == self.peer_id() {
@@ -1545,8 +1547,13 @@ impl Chat {
         if self.device.is_revoked(invite.certificate())? {
             return Err(Error::RevokedInvite);
         }
+        // P31: o v3 de uma identidade já em v4 nunca viraria conversa (ADR 0031); aceito, o link não daria
+        // sinal nenhum, e o outro lado poderia formar uma conversa só dele.
+        if self.device.is_downgraded(invite.certificate())? {
+            return Err(CryptoError::Downgrade.into());
+        }
         self.trust(invite.identity().clone())?;
-        // P31 (au5 b): outro certificado lembrado nesta conexão, já revogado ou a revogar, recusaria o
+        // P31 (au5 b): outro certificado lembrado nesta conexão, já recusado ou que venha a ser, recusaria o
         // `KeyPackage` ou o `Welcome` de quem convidou, e a recusa anterior de um `KeyPackage` também. O do
         // próprio convite fica, para o tombstone que chegar depois. O pedido e o `KeyPackage` que esperavam
         // pelo certificado esquecido saem com ele: a varredura já não os alcançaria.
@@ -2550,19 +2557,20 @@ impl Chat {
         // Um certificado inválido, ou de outro Peer ID, é recusado inteiro (nem o token vale): quem o manda
         // está forjando ou com defeito.
         if let Some(certificate) = certificate {
-            // P31 (au3): device com tombstone é ignorado em silêncio, sem `KeyPackage`. O certificado só é
-            // lembrado para recusar os `Hello` seguintes (au5 b).
+            // P31 (au3): device com tombstone (em silêncio) ou v3 de identidade já em v4 (com um aviso) é
+            // ignorado, sem `KeyPackage`. O certificado só é lembrado para recusar os `Hello` seguintes (au5 b).
             if !self.note_hello_identity(peer, &certificate)? {
-                if self.presented_revoked(&peer)? {
+                if self.presented_refused(&peer)? {
                     self.held_key_packages.remove(&peer);
                 }
                 return Ok(());
             }
             introduced = true;
         }
-        // P31 (au5 b): o certificado apresentado nesta conexão foi revogado: nem token, nem pedido, nem
-        // aviso, nem `KeyPackage`. O `lost_state` fica: com uma conversa viva, ele é o que segura a fila.
-        if self.presented_revoked(&peer)? {
+        // P31 (au5 b): o certificado apresentado nesta conexão é recusado: nem token, nem pedido, nem
+        // `NotAdmitted`, nem `KeyPackage`. O `lost_state` fica: com uma conversa viva, ele é o que segura a
+        // fila.
+        if self.presented_refused(&peer)? {
             self.held_key_packages.remove(&peer);
             return Ok(());
         }
@@ -2665,10 +2673,10 @@ impl Chat {
     /// certificado é o da conexão, que o libp2p já autenticou: sem isso, qualquer um repetiria o certificado
     /// de uma identidade confiável. Guarda o certificado para o portão (`admits`).
     ///
-    /// Devolve `false` se o certificado tem tombstone (P31 au3): o chamador ignora o `Hello`, e o certificado
-    /// só é lembrado se não havia outro (au5 b), para o `Hello` seguinte, sem certificado, também ser
-    /// recusado. Erro de leitura do store falha fechado (`Err`). A revogação também é conferida depois, no
-    /// `Conversation::invite`/`join`.
+    /// Devolve `false` se o certificado tem tombstone (P31 au3) ou é v3 de uma identidade já em v4: o chamador
+    /// ignora o `Hello`, e o certificado só é lembrado se não havia outro (au5 b), para o `Hello` seguinte,
+    /// sem certificado, também ser recusado. Erro de leitura do store falha fechado (`Err`). As duas recusas
+    /// são conferidas de novo depois, no `Conversation::invite`/`join`.
     fn note_hello_identity(&mut self, peer: PeerId, certificate: &[u8]) -> Result<bool, Error> {
         let certificate =
             DeviceCertificate::from_bytes(certificate).map_err(|_| Error::Malformed)?;
@@ -2677,6 +2685,15 @@ impl Chat {
         }
         if self.device.is_revoked(&certificate)? {
             self.remember_certificate(peer, certificate);
+            return Ok(false);
+        }
+        // O `crypto` recusaria a conversa de qualquer jeito (ADR 0031). Diferente do revogado, avisa: o dono
+        // pode precisar parear o device de novo. Só avisa quando este `Hello` insere o certificado, então um
+        // peer que o repete não repete o aviso.
+        if self.device.is_downgraded(&certificate)? {
+            if self.remember_certificate(peer, certificate) {
+                self.drop_message(peer, CryptoError::Downgrade.into());
+            }
             return Ok(false);
         }
         // Com pedido pendente ou aprovado, a identidade que o dono viu é a que vale: um 2º `Hello` com outro
@@ -2692,19 +2709,27 @@ impl Chat {
         Ok(true)
     }
 
-    /// Guarda (com teto) o certificado revogado de `peer`, sem substituir o que já está lá.
-    fn remember_certificate(&mut self, peer: PeerId, certificate: DeviceCertificate) {
+    /// Guarda (com teto) o certificado recusado de `peer`, sem substituir o que já está lá. Devolve se
+    /// guardou.
+    fn remember_certificate(&mut self, peer: PeerId, certificate: DeviceCertificate) -> bool {
         if !self.hello_certificate.contains_key(&peer)
             && self.hello_certificate.len() < MAX_HELD_KEY_PACKAGES
         {
             self.hello_certificate.insert(peer, certificate);
+            return true;
         }
+        false
     }
 
-    /// P31 (au5 b): o certificado que `peer` apresentou nesta conexão tem tombstone? Erro de leitura sobe.
-    fn presented_revoked(&self, peer: &PeerId) -> Result<bool, Error> {
+    /// O certificado que `peer` apresentou nesta conexão é recusado: tem tombstone (P31 au5 b) ou é v3 de
+    /// uma identidade já em v4 (ADR 0032)? Perguntado a cada uso, porque os dois podem valer depois do
+    /// `Hello`. Erro de leitura sobe.
+    fn presented_refused(&self, peer: &PeerId) -> Result<bool, Error> {
         match self.hello_certificate.get(peer) {
-            Some(certificate) => Ok(self.device.is_revoked(certificate)?),
+            Some(certificate) => {
+                Ok(self.device.is_revoked(certificate)?
+                    || self.device.is_downgraded(certificate)?)
+            }
             None => Ok(false),
         }
     }
@@ -2732,14 +2757,14 @@ impl Chat {
     }
 
     /// `peer` pode abrir conversa comigo? Nunca, se o certificado que ele apresentou nesta conexão foi
-    /// revogado (P31 au5 b; com o mapa de 64 cheio ele não é guardado). Senão: sem a exigência, sempre. Com
-    /// ela, só quem já tem conversa, quem
+    /// revogado ou é v3 de identidade já em v4 (P31 au5 b; com o mapa de 64 cheio ele não é guardado). Senão:
+    /// sem a exigência, sempre. Com ela, só quem já tem conversa, quem
     /// eu discei (por convite ou por `dial` com Peer ID fixado), os devices de uma identidade confiável
     /// (por lista ou pelo certificado autenticado do `Hello`: a minha identidade e as aceitas por `trust`),
     /// ou quem apresentou um token que **ainda** está vivo (outro peer pode tê-lo gastado ou eu o ter
     /// revogado desde o `Hello`).
     fn admits(&self, peer: &PeerId) -> Result<bool, Error> {
-        if self.presented_revoked(peer)? {
+        if self.presented_refused(peer)? {
             return Ok(false);
         }
         if !self.require_invite
@@ -2848,9 +2873,9 @@ impl Chat {
         if self.refused_key_packages.contains(&peer) {
             return Ok(());
         }
-        // P31 (au5 b): revogado depois do `Hello`: descarta. Sem poder ler o store, guarda (como o erro de
+        // P31 (au5 b): recusado depois do `Hello`: descarta. Sem poder ler o store, guarda (como o erro de
         // leitura do `admits`, abaixo) e sobe o erro.
-        match self.presented_revoked(&peer) {
+        match self.presented_refused(&peer) {
             Ok(false) => {}
             Ok(true) => {
                 self.held_key_packages.remove(&peer);
@@ -4028,7 +4053,8 @@ impl Chat {
     }
 
     /// P31 (au5 b): o pedido de entrada (P18 d), a aprovação e o `KeyPackage` guardado de um certificado
-    /// revogado saem. Um erro de leitura do store não esquece e vira `Dropped`; a próxima varredura repete.
+    /// recusado (revogado, ou v3 de identidade já em v4) saem. Um erro de leitura do store não esquece e vira
+    /// `Dropped`; a próxima varredura repete.
     fn forget_revoked_requests(&mut self) {
         let waiting: HashSet<PeerId> = self
             .pending_approval
@@ -4038,7 +4064,7 @@ impl Chat {
             .copied()
             .collect();
         for peer in waiting {
-            match self.presented_revoked(&peer) {
+            match self.presented_refused(&peer) {
                 Ok(true) => {
                     self.pending_approval.remove(&peer);
                     self.approved.remove(&peer);
@@ -4149,13 +4175,12 @@ impl Chat {
         // tenta de novo) e nada foi esquecido ainda. É outro arquivo SQLite, então não há atomicidade com o
         // banco do `crypto`: por isso a ordem, e não uma transação.
         let failed = self.outbox.forget_peer(&peer)?;
-        // P31 (au5 b): a conversa que nasceu nesta conexão apagou o certificado do `Hello`. Repõe o revogado
-        // antes de ela sumir, para o `Hello` seguinte, sem certificado, ser recusado.
-        if matches!(reason, Reason::Revoked)
-            && self.connected.contains(&peer)
+        // P31 (au5 b): a conversa que nasceu nesta conexão apagou o certificado do `Hello`. Repõe o recusado
+        // (revogado ou rebaixado) antes de ela sumir, para o `Hello` seguinte, sem certificado, ser recusado.
+        if self.connected.contains(&peer)
             && let Some(conversation) = self.conversations.get(&peer)
         {
-            // Sem perguntar ao store de novo: `presented_revoked` pergunta a cada uso e falha fechado.
+            // Sem perguntar ao store de novo: `presented_refused` pergunta a cada uso e falha fechado.
             let presented = conversation
                 .peer_certificates()
                 .unwrap_or_default()
@@ -5002,10 +5027,10 @@ impl Chat {
         if !self.connected.contains(&peer) || is_welcome != self.conversations.contains_key(&peer) {
             return;
         }
-        // P31 (au5 b): o `KeyPackage` não volta a quem foi revogado depois dele; sem saber, não reenvia e
-        // avisa.
+        // P31 (au5 b): o `KeyPackage` não volta a quem passou a ser recusado depois dele; sem saber, não reenvia
+        // e avisa.
         if matches!(envelope, Envelope::KeyPackage(_)) {
-            match self.presented_revoked(&peer) {
+            match self.presented_refused(&peer) {
                 Ok(false) => {}
                 Ok(true) => return,
                 Err(e) => {
@@ -7885,6 +7910,329 @@ mod tests {
 
         assert!(!s.ana.conversations.contains_key(&s.peer), "premissa");
         assert!(s.ana.hello_certificate.is_empty());
+    }
+
+    /// Certificado v4 (da autoridade de `owner`) para o device de chaves `device`.
+    fn v4_certificate(owner: &StandaloneIdentity, device: &DeviceKey) -> DeviceCertificate {
+        authority_for(owner)
+            .authorize_device(
+                &DeviceKey::generate().public_key(),
+                &device.public_key(),
+                &device.nostr_public_key(),
+                1,
+            )
+            .unwrap()
+    }
+
+    /// A identidade de `s.owner` passa a v4 para a Ana: o v3 de `s.crypto` fica rebaixado (premissa).
+    fn latch(s: &LivePeer) {
+        let other = v4_certificate(&s.owner, &DeviceKey::generate());
+        s.ana.device.learn_regime(&other).unwrap();
+        let downgraded = s.ana.device.is_downgraded(s.crypto.certificate()).unwrap();
+        assert!(downgraded, "premissa");
+    }
+
+    /// Os motivos dos `Dropped` de `peer` na fila (que é esvaziada).
+    fn dropped_reasons(ana: &mut Chat, peer: PeerId) -> Vec<String> {
+        events(ana)
+            .into_iter()
+            .filter_map(|e| match e {
+                ChatEvent::Dropped { peer: p, reason } if p == peer => Some(reason),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn downgrade_reason() -> String {
+        Error::Crypto(CryptoError::Downgrade).to_string()
+    }
+
+    /// P31: o `Hello` com o v3 de uma identidade já em v4 não recebe `KeyPackage` e avisa uma vez.
+    #[tokio::test]
+    async fn a_downgraded_hello_gets_no_key_package_and_one_notice() {
+        let mut s = live_peer(true);
+        latch(&s);
+        events(&mut s.ana);
+
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 0);
+        assert_eq!(dropped_reasons(&mut s.ana, s.peer), [downgrade_reason()]);
+    }
+
+    #[tokio::test]
+    async fn a_downgraded_hello_gets_no_key_package_with_the_gate_off() {
+        let mut s = live_peer(false);
+        latch(&s);
+        events(&mut s.ana);
+
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 0);
+        assert_eq!(dropped_reasons(&mut s.ana, s.peer), [downgrade_reason()]);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_downgraded_hello_is_noticed_once() {
+        let mut s = live_peer(true);
+        latch(&s);
+        events(&mut s.ana);
+
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+
+        assert_eq!(dropped_reasons(&mut s.ana, s.peer), [downgrade_reason()]);
+    }
+
+    #[tokio::test]
+    async fn a_hello_without_a_certificate_after_a_downgraded_one_gets_no_key_package() {
+        let mut s = live_peer(false);
+        latch(&s);
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+        let before = key_packages_sent_to(&s.ana, s.peer);
+
+        send_hellos(&mut s.ana, s.peer, 1);
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), before);
+    }
+
+    #[tokio::test]
+    async fn a_downgraded_hello_raises_no_admission_request_and_no_not_admitted_notice() {
+        let mut s = live_peer(true);
+        s.ana.set_require_approval(true);
+        s.ana.untrust(&s.owner.id()).unwrap();
+        let link = s
+            .ana
+            .invite_link(vec![], Duration::from_secs(3600))
+            .unwrap();
+        let token = Invite::from_link(&link).unwrap().token();
+        latch(&s);
+        events(&mut s.ana);
+        let certificate = s.crypto.certificate().to_bytes();
+
+        s.ana
+            .on_hello(s.peer, token, Some(certificate), None)
+            .unwrap();
+
+        assert!(s.ana.pending_approvals().is_empty());
+        assert_eq!(not_admitted(&events(&mut s.ana), s.peer), 0);
+    }
+
+    /// P31: o trinco fecha depois do `Hello`; o `KeyPackage` é descartado sem erro e sem conversa.
+    #[tokio::test]
+    async fn a_key_package_after_the_latch_closes_is_discarded() {
+        let mut s = live_peer_with(true, false, None);
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+        latch(&s);
+        let key_package = s.crypto.key_package().unwrap();
+
+        let result = s.ana.on_key_package(s.peer, &key_package);
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!s.ana.conversations.contains_key(&s.peer));
+    }
+
+    #[tokio::test]
+    async fn approving_a_downgraded_request_approves_nothing() {
+        let mut s = live_peer(true);
+        make_pending(&mut s);
+        latch(&s);
+
+        let approved = s.ana.approve(s.peer).unwrap();
+
+        assert!(!approved);
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 0);
+    }
+
+    #[tokio::test]
+    async fn the_sweep_drops_the_pending_request_of_a_downgraded_peer() {
+        let mut s = live_peer(true);
+        make_pending(&mut s);
+        latch(&s);
+
+        s.ana.forget_revoked_requests();
+
+        assert!(s.ana.pending_approvals().is_empty());
+    }
+
+    /// P31: a conversa derrubada por `Downgraded` deixa o certificado lembrado na conexão.
+    #[tokio::test]
+    async fn a_conversation_dropped_by_downgrade_leaves_the_peer_refused() {
+        let mut s = live_peer(false);
+        let mut theirs = Conversation::create(&s.crypto).unwrap();
+        let invite = theirs
+            .invite(&s.ana.device.key_package().unwrap(), &Expected::default())
+            .unwrap();
+        let ours =
+            Conversation::join(&s.ana.device, &invite.welcome, &Expected::default()).unwrap();
+        s.ana.conversations.insert(s.peer, ours);
+        latch(&s);
+        s.ana.drop_revoked_peers();
+        assert!(!s.ana.conversations.contains_key(&s.peer), "premissa");
+
+        send_hellos(&mut s.ana, s.peer, 1);
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 0);
+    }
+
+    /// P31, falha fechada: sem poder ler o trinco, o `Hello` sobe erro e nada sai.
+    #[tokio::test]
+    async fn an_unreadable_regime_store_refuses_the_hello() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ana.db");
+        let mut s = live_peer_with(true, true, Some(&db));
+        latch(&s);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("DROP TABLE kin_regime; CREATE TABLE kin_regime (broken INTEGER);")
+            .unwrap();
+        let certificate = s.crypto.certificate().to_bytes();
+
+        let result = s.ana.on_hello(s.peer, None, Some(certificate), None);
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 0);
+        assert!(s.ana.hello_certificate.is_empty());
+    }
+
+    /// P31, falha fechada no reconferir: com o certificado já lembrado, o `approve` sem poder ler o trinco
+    /// sobe erro e não consome o pedido.
+    #[tokio::test]
+    async fn an_unreadable_regime_store_keeps_the_pending_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ana.db");
+        let mut s = live_peer_with(true, true, Some(&db));
+        make_pending(&mut s);
+        latch(&s);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("DROP TABLE kin_regime; CREATE TABLE kin_regime (broken INTEGER);")
+            .unwrap();
+
+        let result = s.ana.approve(s.peer);
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(s.ana.pending_approvals().len(), 1);
+    }
+
+    /// P31: sem token e sem a identidade aceita, o rebaixado também não gera `NotAdmitted`, cujo texto manda
+    /// convidar o peer.
+    #[tokio::test]
+    async fn a_downgraded_hello_raises_no_not_admitted_notice_without_a_token() {
+        let mut s = live_peer(true);
+        s.ana.untrust(&s.owner.id()).unwrap();
+        latch(&s);
+        events(&mut s.ana);
+
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+        send_hellos(&mut s.ana, s.peer, 1);
+
+        assert_eq!(not_admitted(&events(&mut s.ana), s.peer), 0);
+    }
+
+    /// P31: revogado vence, e a recusa do revogado segue em silêncio.
+    #[tokio::test]
+    async fn a_revoked_and_downgraded_hello_is_silent() {
+        let mut s = live_peer(true);
+        revoke_live(&mut s.ana, &s.owner, &s.crypto);
+        latch(&s);
+        events(&mut s.ana);
+
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+
+        assert!(dropped_reasons(&mut s.ana, s.peer).is_empty());
+    }
+
+    /// P31: o link do v3 rebaixado é recusado antes de gravar ou enviar qualquer coisa.
+    #[tokio::test]
+    async fn accepting_a_downgraded_invite_is_refused() {
+        let mut s = live_peer(true);
+        s.ana.untrust(&s.owner.id()).unwrap();
+        latch(&s);
+
+        let result = s.ana.accept(&link_of(&s.crypto));
+
+        assert_eq!(result.map_err(|e| e.to_string()), Err(downgrade_reason()));
+        assert!(!s.ana.is_trusted(&s.owner.id()));
+        assert!(!s.ana.expected.contains_key(&s.peer));
+        assert!(!s.ana.invite_addrs.contains_key(&s.peer));
+        assert!(s.ana.transmitted.is_empty());
+    }
+
+    /// P31, falha fechada: sem poder ler o trinco, o `accept` recusa e não confia na identidade.
+    #[tokio::test]
+    async fn accept_refuses_when_the_regime_store_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ana.db");
+        let mut s = live_peer_with(true, true, Some(&db));
+        s.ana.untrust(&s.owner.id()).unwrap();
+        latch(&s);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("DROP TABLE kin_regime; CREATE TABLE kin_regime (broken INTEGER);")
+            .unwrap();
+
+        let result = s.ana.accept(&link_of(&s.crypto));
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(!s.ana.is_trusted(&s.owner.id()));
+        assert!(s.ana.transmitted.is_empty());
+    }
+
+    /// Controle: o link v4 da mesma identidade é aceito.
+    #[tokio::test]
+    async fn accepting_a_v4_invite_of_a_latched_identity_works() {
+        let mut s = live_peer(true);
+        latch(&s);
+        let link = Invite::new(
+            v4_certificate(&s.owner, &s.device),
+            vec!["/ip4/203.0.113.1/tcp/1".parse::<Multiaddr>().unwrap()],
+        );
+
+        s.ana.accept(&link).unwrap();
+
+        assert!(s.ana.expected.contains_key(&s.peer));
+    }
+
+    /// P31: o v3 rebaixado não substitui o certificado vivo (v4) já apresentado.
+    #[tokio::test]
+    async fn a_downgraded_certificate_does_not_replace_the_live_one() {
+        let mut s = live_peer(true);
+        latch(&s);
+        let v4 = v4_certificate(&s.owner, &s.device).to_bytes();
+        s.ana.on_hello(s.peer, None, Some(v4), None).unwrap();
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+
+        send_hellos(&mut s.ana, s.peer, 1);
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 2);
+    }
+
+    /// Controle: sem v4 da identidade, o v3 segue recebendo `KeyPackage` e nada é avisado.
+    #[tokio::test]
+    async fn a_v3_hello_of_an_identity_without_v4_gets_a_key_package() {
+        let mut s = live_peer(true);
+        events(&mut s.ana);
+
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 1);
+        assert!(dropped_reasons(&mut s.ana, s.peer).is_empty());
+    }
+
+    /// Controle: o v4 que chega depois do v3 rebaixado é aceito.
+    #[tokio::test]
+    async fn a_v4_certificate_after_a_downgraded_one_is_admitted() {
+        let mut s = live_peer(true);
+        latch(&s);
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+        let before = key_packages_sent_to(&s.ana, s.peer);
+        let v4 = v4_certificate(&s.owner, &s.device).to_bytes();
+
+        s.ana.on_hello(s.peer, None, Some(v4), None).unwrap();
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), before + 1);
     }
 
     /// P31 (au5 b): o `Welcome` do revogado é ignorado.
