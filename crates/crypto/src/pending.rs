@@ -51,9 +51,9 @@ impl PendingDevice {
         if has_certificate {
             // P31 (l): certificado sem a chave de assinatura é estado parcial, não um banco pareado.
             return Err(if signer_public.is_some() {
-                Error::AlreadyPaired
-            } else {
                 Error::IncompleteDeviceState
+            } else {
+                Error::AlreadyPaired
             });
         }
         let signer = match signer_public {
