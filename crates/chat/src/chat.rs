@@ -3877,7 +3877,7 @@ impl Chat {
         // com ela não são revalidadas por nenhum caminho de mensagem (P30 3e-ii-b, ADR 0032).
         match latch_identities {
             Some(identities) if identities.is_empty() => {}
-            Some(identities) => self.drop_revoked_peers_of(&identities),
+            Some(_) => self.drop_revoked_peers(),
             None => self.drop_revoked_peers(),
         }
         Ok(())
