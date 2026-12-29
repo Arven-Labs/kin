@@ -1549,7 +1549,7 @@ impl Chat {
         }
         // P31: o v3 de uma identidade já em v4 nunca viraria conversa (ADR 0031); aceito, o link não daria
         // sinal nenhum, e o outro lado poderia formar uma conversa só dele.
-        if self.device.is_downgraded(invite.certificate())? {
+        if matches!(invite.certificate().issuer, kin_identity::Issuer::Master(_)) {
             return Err(CryptoError::Downgrade.into());
         }
         self.trust(invite.identity().clone())?;
