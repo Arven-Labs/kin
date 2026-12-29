@@ -93,7 +93,7 @@ impl CryptoDevice {
         let provider = Provider::open(Some(path), key)?;
         // P31 (l): pendente/novo é `NotPaired`; certificado sem signer é estado parcial e tem erro próprio.
         let (signer, certificate) = match load_signer(&provider)? {
-            StoredSigner::Complete(signer, certificate) => (signer, certificate),
+            StoredSigner::Complete(signer, certificate) => (signer, *certificate),
             StoredSigner::Absent | StoredSigner::Pending => return Err(Error::NotPaired),
             StoredSigner::PartialCertificate => return Err(Error::IncompleteDeviceState),
         };
@@ -154,7 +154,7 @@ impl CryptoDevice {
             return Err(Error::PairingInProgress);
         }
         let (signer, certificate) = match load_signer(&provider)? {
-            StoredSigner::Complete(signer, certificate) => (signer, certificate),
+            StoredSigner::Complete(signer, certificate) => (signer, *certificate),
             StoredSigner::Absent => {
                 let signer = SignatureKeyPair::new(SignatureScheme::ED25519).map_err(Error::mls)?;
                 signer.store(provider.storage()).map_err(Error::mls)?;
@@ -345,7 +345,7 @@ enum StoredSigner {
     Absent,
     Pending,
     PartialCertificate,
-    Complete(SignatureKeyPair, kin_identity::DeviceCertificate),
+    Complete(SignatureKeyPair, Box<kin_identity::DeviceCertificate>),
 }
 
 /// Recarrega a chave de assinatura e o certificado salvos, se existirem.
@@ -360,7 +360,7 @@ fn load_signer(provider: &Provider) -> Result<StoredSigner, Error> {
     let signer = SignatureKeyPair::read(provider.storage(), &public, SignatureScheme::ED25519)
         .ok_or_else(|| Error::storage("chave de assinatura ausente no banco"))?;
     let cert = kin_identity::DeviceCertificate::from_bytes(&cert)?;
-    Ok(StoredSigner::Complete(signer, cert))
+    Ok(StoredSigner::Complete(signer, Box::new(cert)))
 }
 
 #[cfg(test)]
