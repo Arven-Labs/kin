@@ -3823,7 +3823,7 @@ impl Chat {
                         latch.push(certificate.identity().clone());
                     }
                 }
-                (Some(all), Some(latch))
+                (None, Some(latch))
             }
             Err(_) => (None, None),
         };
