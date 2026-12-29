@@ -1088,7 +1088,7 @@ impl Chat {
         let Scan {
             to_drop,
             mut failures,
-        } = chat.scan_revoked();
+        } = chat.scan_revoked(None);
         if !failures.is_empty() {
             let (peer, error) = failures.swap_remove(0);
             return Err(Error::while_opening(peer)(error));
@@ -3798,14 +3798,23 @@ impl Chat {
 
     fn ready(&mut self, peer: PeerId, conversation: Conversation) -> Result<(), Error> {
         let new_identity = self.old_identity_of(&conversation);
-        // Só um par v4 de outra identidade vira o trinco (no `crypto`); varrer todas as conversas a cada par
-        // novo custaria O(N) por conexão de estranho (auditoria I1 da 3e-ii-b). Erro ao ler: varre.
-        let may_turn_latch = match conversation.peer_certificates() {
-            Ok(certificates) => certificates.iter().any(|c| {
-                matches!(c.issuer, kin_identity::Issuer::Authority(_))
-                    && c.identity() != self.device.identity()
-            }),
-            Err(_) => true,
+        // Só um par v4 de outra identidade vira o trinco (no `crypto`). P31 (as): a varredura olha só as
+        // conversas da(s) identidade(s) aceita(s), não O(N) por conexão de estranho (auditoria I1 da 3e-ii-b).
+        // Erro ao ler: sem saber a identidade, varre tudo (como antes).
+        let latch_identities = match conversation.peer_certificates() {
+            Ok(certificates) => {
+                let mut identities: Vec<IdentityId> = Vec::new();
+                for certificate in certificates {
+                    if matches!(certificate.issuer, kin_identity::Issuer::Authority(_))
+                        && certificate.identity() != self.device.identity()
+                        && !identities.contains(certificate.identity())
+                    {
+                        identities.push(certificate.identity().clone());
+                    }
+                }
+                Some(identities)
+            }
+            Err(_) => None,
         };
         self.device
             .remember(&peer.to_string(), &conversation.id())?;
@@ -3846,8 +3855,10 @@ impl Chat {
         self.flush(peer);
         // Aceitar um par v4 vira o trinco da identidade dele (no `crypto`); as conversas v3 que já existiam
         // com ela não são revalidadas por nenhum caminho de mensagem (P30 3e-ii-b, ADR 0032).
-        if may_turn_latch {
-            self.drop_revoked_peers();
+        match latch_identities {
+            Some(identities) if identities.is_empty() => {}
+            Some(identities) => self.drop_revoked_peers_of(&identities),
+            None => self.drop_revoked_peers(),
         }
         Ok(())
     }
@@ -3985,7 +3996,7 @@ impl Chat {
             // corta o eco e o loop (cada device grava uma vez, então a cascata termina).
             Ok(true) => {
                 // Derrubo antes de repassar: o revogado deixa de ter conversa e sai dos destinos.
-                self.drop_revoked_peers();
+                self.drop_revoked_peers_of(std::slice::from_ref(revocation.identity()));
                 for target in self.revocation_targets(revocation.identity(), Some(peer)) {
                     // O tombstone já está gravado; quem a cifra falhou só o recebe se reconectar (o reenvio
                     // respeita o intervalo de 120 s). Se ele é o novo topo da lista o cursor recomeça; senão
@@ -3996,7 +4007,7 @@ impl Chat {
             }
             // Já estava no store, mas a conversa pode ter sobrado de uma derrubada que falhou no meio.
             Ok(false) => {
-                self.drop_revoked_peers();
+                self.drop_revoked_peers_of(std::slice::from_ref(revocation.identity()));
                 Ok(())
             }
             Err(e) => {
@@ -4088,7 +4099,17 @@ impl Chat {
     /// v3 de uma identidade já aceita em v4 (3e-ii-b, ADR 0032). Um erro de leitura **não** derruba (não sei)
     /// e vira `Dropped`; a reabertura (3d-ii-c) reconsulta, e lá o erro de leitura falha a abertura.
     fn drop_revoked_peers(&mut self) {
-        let Scan { to_drop, failures } = self.scan_revoked();
+        self.drop_revoked_peers_among(None);
+    }
+
+    /// P31 (as): como [`Self::drop_revoked_peers`], mas olha só as conversas das identidades em `identities`
+    /// — os chamadores que conhecem a identidade do evento (tombstone, `/revoke` local, par v4 aceito).
+    fn drop_revoked_peers_of(&mut self, identities: &[IdentityId]) {
+        self.drop_revoked_peers_among(Some(identities));
+    }
+
+    fn drop_revoked_peers_among(&mut self, identities: Option<&[IdentityId]>) {
+        let Scan { to_drop, failures } = self.scan_revoked(identities);
         for (peer, error) in failures {
             self.drop_message(peer, error);
         }
@@ -4162,12 +4183,18 @@ impl Chat {
         }
     }
 
-    /// Consulta o store para cada conversa: os peers com certificado revogado ou v3 de identidade em v4 (com a
-    /// identidade e o motivo) e os que não consegui consultar. Revogado vence. Só lê; quem chama decide.
-    fn scan_revoked(&self) -> Scan {
+    /// Consulta o store para cada conversa (ou só as de `identities`, quando informado): os peers com
+    /// certificado revogado ou v3 de identidade em v4 (com a identidade e o motivo) e os que não consegui
+    /// consultar. Revogado vence. Só lê; quem chama decide.
+    fn scan_revoked(&self, identities: Option<&[IdentityId]>) -> Scan {
         let mut to_drop = Vec::new();
         let mut failures = Vec::new();
         for (peer, conversation) in &self.conversations {
+            if let Some(identities) = identities
+                && !Self::conversation_in(conversation, identities)
+            {
+                continue;
+            }
             let (found, errors) = Self::scan_one(&self.device, conversation);
             failures.extend(errors.into_iter().map(|e| (*peer, e)));
             if let Some((identity, reason)) = found {
@@ -4175,6 +4202,15 @@ impl Chat {
             }
         }
         Scan { to_drop, failures }
+    }
+
+    /// A conversa tem alguma das `identities` entre os outros membros? Erro ao ler a lista: devolve `true`
+    /// (varre a conversa e o `scan_one` reporta o erro, como antes).
+    fn conversation_in(conversation: &Conversation, identities: &[IdentityId]) -> bool {
+        match conversation.peers() {
+            Ok(peers) => peers.iter().any(|identity| identities.contains(identity)),
+            Err(_) => true,
+        }
     }
 
     /// `scan_revoked` para **uma** conversa: o motivo para derrubá-la (revogado vence) e os erros de leitura do
@@ -4539,7 +4575,7 @@ impl Chat {
         }
         self.device.store_revocation(revocation)?;
         // Revogar o meu próprio device roubado passa por aqui: derruba antes de escolher os destinos.
-        self.drop_revoked_peers();
+        self.drop_revoked_peers_of(std::slice::from_ref(revocation.identity()));
         for target in self.revocation_targets(revocation.identity(), None) {
             // Gravado acima; quem a cifra falhou só o recebe se reconectar (o reenvio respeita o intervalo de
             // 120 s). Se ele é o novo topo da lista o cursor recomeça; senão espera a volta do cursor.
