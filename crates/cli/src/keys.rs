@@ -1946,6 +1946,59 @@ mod tests {
         assert_eq!(id.id(), id2.id());
     }
 
+    /// P31 (f8): um diretório só com `device.key` não é diretório novo. Sem `mls.sqlite` o `load` criava uma
+    /// mestra nova e reusava o device antigo; agora recusa e não toca em nada.
+    #[test]
+    fn a_device_key_without_master_is_not_a_new_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        DeviceKey::generate()
+            .save_sealed(&dev_path(dir.path()), PASS, KdfParams::MIN)
+            .unwrap();
+        let before = names(dir.path());
+
+        let err = load(dir.path(), Some(PASS), false, KdfParams::MIN)
+            .err()
+            .expect("criou uma mestra num diretório só com device.key");
+        let text = err.to_string();
+
+        assert_eq!(
+            text,
+            "este --data-dir tem device.key sem identity.key: nada foi alterado nesta execução; restaure identity.key do backup ou use um --data-dir novo (se este diretório é de um --serve-relay, o chat precisa de um --data-dir novo)"
+        );
+        assert_eq!(format!("{err:?}"), text, "Debug tem de imprimir o texto");
+        assert!(!id_path(dir.path()).exists(), "gerou uma mestra");
+        assert_eq!(names(dir.path()), before, "criou ou apagou arquivo");
+    }
+
+    /// A recusa vem antes do `--protect`: um `device.key` em claro sozinho não pode ser selado.
+    #[test]
+    fn a_plain_device_key_without_master_is_refused_before_protect_seals_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dev_path(dir.path()),
+            DeviceKey::generate().to_bytes().unwrap(),
+        )
+        .unwrap();
+        let device_before = std::fs::read(dev_path(dir.path())).unwrap();
+
+        let err = load(dir.path(), Some(PASS), true, KdfParams::MIN)
+            .err()
+            .expect("criou uma mestra num diretório só com device.key");
+        let text = err.to_string();
+
+        assert_eq!(
+            text,
+            "este --data-dir tem device.key sem identity.key: nada foi alterado nesta execução; restaure identity.key do backup ou use um --data-dir novo (se este diretório é de um --serve-relay, o chat precisa de um --data-dir novo)"
+        );
+        assert!(!id_path(dir.path()).exists(), "gerou uma mestra");
+        assert_eq!(std::fs::read(dev_path(dir.path())).unwrap(), device_before);
+        assert!(
+            !kin_identity::key_file_is_sealed(&dev_path(dir.path())).unwrap(),
+            "selou o device.key antes de recusar"
+        );
+        assert_eq!(names(dir.path()), ["device.key"]);
+    }
+
     #[test]
     fn plain_dir_with_a_passphrase_and_no_protect_is_refused_untouched() {
         let dir = tempfile::tempdir().unwrap();
@@ -3340,42 +3393,39 @@ mod tests {
         assert!(!dev_path(stateless.path()).exists(), "criou o device.key");
     }
 
-    /// Achado da auditoria e da revisão do #677: o relay deixa o diretório só com o `device.key`. O chat que
-    /// vem depois com a senha errada não pode criar a mestra com ela (duas senhas): o `device.key` é aberto,
-    /// e confere a senha, antes de a mestra ser criada.
+    /// P31 (f8): o relay deixa o diretório só com o `device.key` (P31 g), mas o chat não adota mais esse
+    /// diretório para criar uma mestra (antes criava, com ou sem a senha certa).
     #[test]
-    fn a_chat_after_a_relay_with_another_passphrase_fails_before_creating_the_master() {
+    fn a_chat_after_a_relay_refuses_instead_of_creating_a_master() {
         let dir = tempfile::tempdir().unwrap();
         relay_load(dir.path()).unwrap();
         let before = names(dir.path());
+        let device_before = std::fs::read(dev_path(dir.path())).unwrap();
+        let expected = "este --data-dir tem device.key sem identity.key: nada foi alterado nesta execução; restaure identity.key do backup ou use um --data-dir novo (se este diretório é de um --serve-relay, o chat precisa de um --data-dir novo)";
 
-        let err = load(dir.path(), Some(b"outra senha"), false, KdfParams::MIN)
-            .err()
-            .expect("aceitou a senha errada");
-
-        assert!(matches!(
-            err.downcast_ref::<Error>(),
-            Some(Error::WrongPassphraseOrCorrupt)
-        ));
-        assert_eq!(
-            names(dir.path()),
-            before,
-            "criou a mestra com a senha errada"
-        );
+        for pass in [Some(PASS), Some(b"outra senha"), None] {
+            let err = load(dir.path(), pass, false, KdfParams::MIN)
+                .err()
+                .expect("o chat devia recusar");
+            assert_eq!(err.to_string(), expected);
+            assert!(!id_path(dir.path()).exists(), "gerou uma mestra");
+            assert_eq!(names(dir.path()), before, "criou ou apagou arquivo");
+            assert_eq!(std::fs::read(dev_path(dir.path())).unwrap(), device_before);
+        }
     }
 
+    /// O relay continua abrindo o próprio diretório só com o `device.key` (a recusa nova é só do chat).
     #[test]
-    fn a_chat_after_a_relay_with_the_same_passphrase_creates_the_master_and_keeps_the_device() {
+    fn the_relay_reopens_a_directory_with_only_the_device_key() {
         let dir = tempfile::tempdir().unwrap();
-        let relay = relay_load(dir.path()).unwrap();
-        let device_before = std::fs::read(dev_path(dir.path())).unwrap();
+        let first = relay_load(dir.path()).unwrap();
+        let before = names(dir.path());
 
-        let (loaded, device) = load(dir.path(), Some(PASS), false, KdfParams::MIN).unwrap();
+        let second = relay_load(dir.path()).unwrap();
 
-        assert!(matches!(loaded, LocalIdentity::Master(_)));
-        assert_eq!(device.peer_id(), relay.peer_id());
-        assert!(kin_identity::key_file_is_sealed(&id_path(dir.path())).unwrap());
-        assert_eq!(std::fs::read(dev_path(dir.path())).unwrap(), device_before);
+        assert_eq!(second.peer_id(), first.peer_id());
+        assert_eq!(names(dir.path()), before, "criou ou apagou arquivo");
+        assert!(!id_path(dir.path()).exists(), "gerou uma mestra");
     }
 
     /// Sem senha não há o que conferir: a recusa de criar o `device.key` vale só com senha (achado da

@@ -2594,6 +2594,26 @@ mod tests {
         assert!(!err.contains("kin keyring save"), "{err}");
     }
 
+    /// P31 (f8): a recusa de criar a mestra num diretório só com `device.key` também não é de senha, então
+    /// não ganha a dica do keyring.
+    #[test]
+    fn the_missing_master_refusal_gets_no_keyring_hint() {
+        os_keyring::use_mock_store();
+        let (dir, pass) = data_dir_and_passphrase();
+        let secret = keys::read_passphrase_file(&pass).unwrap();
+        keys::load(dir.path(), Some(secret.as_slice()), false, FAST).unwrap();
+        std::fs::remove_file(dir.path().join("identity.key")).unwrap();
+        os_keyring::save_verified(dir.path(), &secret).unwrap();
+
+        let err = open_keys(&keyring_args(dir.path(), false), FAST)
+            .err()
+            .expect("o chat devia recusar")
+            .to_string();
+
+        assert!(err.contains("identity.key"), "{err}");
+        assert!(!err.contains("kin keyring save"), "{err}");
+    }
+
     /// Entrada velha (senha trocada por `kin passwd`): erro que cita o keyring e manda regravar, sem
     /// alterar arquivo. Controle: uma senha errada por arquivo NÃO recebe a dica do keyring.
     #[test]
