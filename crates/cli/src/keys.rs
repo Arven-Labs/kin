@@ -500,6 +500,11 @@ pub fn load_device_only(
     }
     let identity_path = dir.join("identity.key");
     check_master_dir(dir, &identity_path)?;
+    if !present(&identity_path)? && present(&device_path)? {
+        return Err(Box::new(IdentityCreationRefused(
+            "este --data-dir tem device.key sem identity.key: nada foi alterado nesta execução; restaure identity.key do backup ou use um --data-dir novo (se este diretório é de um --serve-relay, o chat precisa de um --data-dir novo)".to_string(),
+        )));
+    }
     if present(&identity_path)? {
         refuse_device_creation_without_verifier(&device_path, "identity.key", passphrase)?;
     }
