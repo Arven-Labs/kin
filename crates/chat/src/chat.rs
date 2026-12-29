@@ -4365,7 +4365,6 @@ impl Chat {
         // A conversa e o grupo por último: `drop_revoked_peers` só reencontra o peer por `conversations`, então
         // enquanto algo acima pudesse falhar ela tinha de continuar lá. Se o `delete` falhar, o label fica e a
         // reabertura recarrega o grupo (3d-ii-c); o evento final só sai com tudo apagado.
-        self.conversation_identities.remove(&peer);
         if let Some(conversation) = self.conversations.remove(&peer) {
             conversation.delete()?;
         }
