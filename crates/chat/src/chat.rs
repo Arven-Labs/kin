@@ -767,13 +767,14 @@ pub struct Chat {
     /// `KeyPackage` recusado só por falta de token: o `Hello` com o token e o `KeyPackage` vão por
     /// substreams diferentes, sem ordem garantida. Guardado até o token chegar (ou a conexão cair).
     held_key_packages: HashMap<PeerId, Vec<u8>>,
-    /// P31 (au): peers cujo `KeyPackage` já foi recusado por **revogação** nesta conexão. Os seguintes são
-    /// ignorados antes de criar o grupo (sem `create` + `invite` + `delete` nem `Dropped`). Em memória, com
-    /// teto ([`MAX_HELD_KEY_PACKAGES`], cheio = reprocessa, como antes); sai em `PeerDisconnected` e no
-    /// `accept` de um convite dele. Limites (auditoria): vale por Peer ID, não por certificado (sem `accept`,
-    /// um certificado novo do mesmo `device.key` só é avaliado depois da queda de todas as conexões); e o
-    /// retorno mudo não limpa o `lost_state`, que a recusa comum limpava (só o próprio peer o remarca, e a
-    /// fila vai à caixa postal na desconexão).
+    /// P31 (au, dg1): peers cujo `KeyPackage` já foi recusado por **revogação ou rebaixamento** nesta conexão.
+    /// Os seguintes são ignorados antes de criar o grupo (sem `create` + `invite` + `delete` nem `Dropped`). Em
+    /// memória, com teto ([`MAX_HELD_KEY_PACKAGES`], cheio = reprocessa, como antes); sai em
+    /// `PeerDisconnected`, no `accept` de um convite dele e num `Hello` com certificado vivo (não revogado nem
+    /// rebaixado). Limites (auditoria): vale por Peer ID, não por certificado (sem `accept` nem `Hello` com
+    /// certificado novo, um certificado novo do mesmo `device.key` só é avaliado depois da queda de todas as
+    /// conexões); e o retorno mudo não limpa o `lost_state`, que a recusa comum limpava (só o próprio peer o
+    /// remarca, e a fila vai à caixa postal na desconexão).
     refused_key_packages: HashSet<PeerId>,
     /// P31 (au, lado `Hello`): quantos `KeyPackage` gerei em resposta a `Hello` de cada peer nesta conexão, até
     /// [`MAX_HELLO_KEY_PACKAGES`]; o excedente é ignorado em silêncio. Em memória, com teto de
@@ -2574,6 +2575,9 @@ impl Chat {
                 }
                 return Ok(());
             }
+            // P31 (dg1): um certificado vivo depois de uma recusa (revogado antigo ou rebaixado) libera o peer
+            // de novo; o silêncio do `refused_key_packages` não é veredito eterno.
+            self.refused_key_packages.remove(&peer);
             introduced = true;
         }
         // P31 (au5 b): o certificado apresentado nesta conexão é recusado: nem token, nem pedido, nem
@@ -2938,8 +2942,9 @@ impl Chat {
                 }
                 // Recusado, a conversa antiga fica intacta e a suspeita de perda acaba aqui (uma por vez).
                 self.lost_state.remove(&peer);
-                // P31 (au): só a revogação silencia as repetições; identidade errada pode ser retentativa.
-                if matches!(e, CryptoError::Revoked)
+                // P31 (au, dg1): revogação e rebaixado silenciam as repetições; identidade errada pode ser
+                // retentativa.
+                if matches!(e, CryptoError::Revoked | CryptoError::Downgrade)
                     && self.refused_key_packages.len() < MAX_HELD_KEY_PACKAGES
                 {
                     self.refused_key_packages.insert(peer);
