@@ -767,15 +767,19 @@ pub struct Chat {
     /// `KeyPackage` recusado só por falta de token: o `Hello` com o token e o `KeyPackage` vão por
     /// substreams diferentes, sem ordem garantida. Guardado até o token chegar (ou a conexão cair).
     held_key_packages: HashMap<PeerId, Vec<u8>>,
-    /// P31 (au, dg1): peers cujo `KeyPackage` já foi recusado por **revogação ou rebaixamento** nesta conexão.
-    /// Os seguintes são ignorados antes de criar o grupo (sem `create` + `invite` + `delete` nem `Dropped`). Em
-    /// memória, com teto ([`MAX_HELD_KEY_PACKAGES`], cheio = reprocessa, como antes); sai em
-    /// `PeerDisconnected`, no `accept` de um convite dele e num `Hello` com certificado vivo (não revogado nem
-    /// rebaixado). Limites (auditoria): vale por Peer ID, não por certificado (sem `accept` nem `Hello` com
-    /// certificado novo, um certificado novo do mesmo `device.key` só é avaliado depois da queda de todas as
-    /// conexões); e o retorno mudo não limpa o `lost_state`, que a recusa comum limpava (só o próprio peer o
-    /// remarca, e a fila vai à caixa postal na desconexão).
+    /// P31 (au): peers cujo `KeyPackage` já foi recusado por **revogação** nesta conexão. Os seguintes são
+    /// ignorados antes de criar o grupo (sem `create` + `invite` + `delete` nem `Dropped`). Em memória, com
+    /// teto ([`MAX_HELD_KEY_PACKAGES`], cheio = reprocessa, como antes); sai em `PeerDisconnected` e no
+    /// `accept` de um convite dele. Limites (auditoria): vale por Peer ID, não por certificado (sem `accept`,
+    /// um certificado novo do mesmo `device.key` só é avaliado depois da queda de todas as conexões); e o
+    /// retorno mudo não limpa o `lost_state`, que a recusa comum limpava (só o próprio peer o remarca, e a
+    /// fila vai à caixa postal na desconexão).
     refused_key_packages: HashSet<PeerId>,
+    /// P31 (dg1): recusas por **rebaixamento** (`Downgrade`) nesta conexão, indexadas por Peer ID e pelos bytes
+    /// canônicos do certificado do `KeyPackage`. Ao contrário de [`Self::refused_key_packages`], um certificado
+    /// v4 novo do mesmo device não herda a recusa do v3, e um `Hello` vivo de outra identidade não apaga a
+    /// recusa. Em memória, com teto ([`MAX_HELD_KEY_PACKAGES`], cheio = reprocessa); sai em `PeerDisconnected`.
+    refused_downgrade_packages: HashSet<(PeerId, Vec<u8>)>,
     /// P31 (au, lado `Hello`): quantos `KeyPackage` gerei em resposta a `Hello` de cada peer nesta conexão, até
     /// [`MAX_HELLO_KEY_PACKAGES`]; o excedente é ignorado em silêncio. Em memória, com teto de
     /// [`MAX_HELD_KEY_PACKAGES`] peers (não `has_room`: o `MAX_KNOWN_DEVICES` é 8 e enche no uso normal); com o
@@ -1133,6 +1137,7 @@ impl Chat {
             dialed: HashSet::new(),
             held_key_packages: HashMap::new(),
             refused_key_packages: HashSet::new(),
+            refused_downgrade_packages: HashSet::new(),
             key_packages_sent: HashMap::new(),
             future: HashMap::new(),
             stale_recovered: HashMap::new(),
@@ -2340,6 +2345,7 @@ impl Chat {
                 self.dialed.remove(&peer);
                 self.held_key_packages.remove(&peer);
                 self.refused_key_packages.remove(&peer);
+                self.refused_downgrade_packages.retain(|(p, _)| *p != peer);
                 self.key_packages_sent.remove(&peer);
                 self.handshake_retries.retain(|(p, _), _| *p != peer);
                 self.announced.remove(&peer);
@@ -2575,9 +2581,6 @@ impl Chat {
                 }
                 return Ok(());
             }
-            // P31 (dg1): um certificado vivo depois de uma recusa (revogado antigo ou rebaixado) libera o peer
-            // de novo; o silêncio do `refused_key_packages` não é veredito eterno.
-            self.refused_key_packages.remove(&peer);
             introduced = true;
         }
         // P31 (au5 b): o certificado apresentado nesta conexão é recusado: nem token, nem pedido, nem
@@ -2886,6 +2889,20 @@ impl Chat {
         if self.refused_key_packages.contains(&peer) {
             return Ok(());
         }
+        // P31 (dg1): a recusa por rebaixamento é por certificado (bytes do certificado do `KeyPackage`), não
+        // por Peer ID; um certificado v4 novo do mesmo device não herda a recusa do v3.
+        let certificate = if self.refused_downgrade_packages.is_empty() {
+            None
+        } else {
+            self.device.key_package_certificate(key_package).ok()
+        };
+        if let Some(certificate) = certificate.as_ref()
+            && self
+                .refused_downgrade_packages
+                .contains(&(peer, certificate.clone()))
+        {
+            return Ok(());
+        }
         // P31 (au5 b): recusado depois do `Hello`: descarta. Sem poder ler o store, guarda (como o erro de
         // leitura do `admits`, abaixo) e sobe o erro.
         match self.presented_refused(&peer) {
@@ -2942,12 +2959,22 @@ impl Chat {
                 }
                 // Recusado, a conversa antiga fica intacta e a suspeita de perda acaba aqui (uma por vez).
                 self.lost_state.remove(&peer);
-                // P31 (au, dg1): revogação e rebaixado silenciam as repetições; identidade errada pode ser
-                // retentativa.
-                if matches!(e, CryptoError::Revoked | CryptoError::Downgrade)
+                // P31 (au): só a revogação silencia as repetições; identidade errada pode ser retentativa.
+                if matches!(e, CryptoError::Revoked)
                     && self.refused_key_packages.len() < MAX_HELD_KEY_PACKAGES
                 {
                     self.refused_key_packages.insert(peer);
+                }
+                // P31 (dg1): o rebaixado também silencia, mas por certificado: o mesmo v3 recusado não refaz
+                // `create` + `invite` + `delete`; um v4 novo do mesmo device segue avaliado.
+                if matches!(e, CryptoError::Downgrade)
+                    && self.refused_downgrade_packages.len() < MAX_HELD_KEY_PACKAGES
+                {
+                    let certificate = certificate
+                        .or_else(|| self.device.key_package_certificate(key_package).ok());
+                    if let Some(certificate) = certificate {
+                        self.refused_downgrade_packages.insert((peer, certificate));
+                    }
                 }
                 return Err(e.into());
             }
@@ -7229,8 +7256,8 @@ mod tests {
     }
 
     /// P31 (dg1): o `KeyPackage` de um rebaixado sem `Hello` com certificado é recusado (`Downgrade`) e a
-    /// repetição na mesma conexão não refaz `create` + `invite` + `delete`; `refused_key_packages` passa a
-    /// cobrir o rebaixado, como já cobre o revogado.
+    /// repetição na mesma conexão não refaz `create` + `invite` + `delete`; `refused_downgrade_packages` (por
+    /// certificado) silencia o mesmo v3, como `refused_key_packages` silencia o revogado.
     #[tokio::test]
     async fn a_downgraded_peers_repeated_key_package_is_not_processed_again() {
         let mut s = live_peer_with(false, false, None);
@@ -7241,6 +7268,13 @@ mod tests {
         assert!(
             matches!(first, Error::Crypto(CryptoError::Downgrade)),
             "premissa: a 1ª recusa é por rebaixamento: {first:?}"
+        );
+        let refused_cert = s.ana.device.key_package_certificate(&key_package).unwrap();
+        assert!(
+            s.ana
+                .refused_downgrade_packages
+                .contains(&(s.peer, refused_cert)),
+            "premissa: o certificado v3 entrou na recusa"
         );
         let repeats: Vec<_> = (0..4)
             .map(|_| s.ana.on_key_package(s.peer, &key_package))
@@ -7274,7 +7308,7 @@ mod tests {
     }
 
     /// P31 (dg1): a recusa do `KeyPackage` rebaixado vale por conexão: depois de cair, o peer é avaliado de
-    /// novo (o `refused_key_packages` sai em `PeerDisconnected`).
+    /// novo (a recusa por certificado sai em `PeerDisconnected`).
     #[tokio::test]
     async fn a_downgraded_peer_is_evaluated_again_after_it_reconnects() {
         let mut s = live_peer_with(false, false, None);

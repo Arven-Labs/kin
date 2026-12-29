@@ -2,17 +2,18 @@ use std::rc::Rc;
 
 use kin_identity::{
     DbKey, DeviceCertificate, DeviceRevocation, Freshness, IdentityId, IdentityProvider, Issuer,
-    NostrPublicKey, PublicKey, public_key_from_ed25519,
+    NostrPublicKey, PublicKey, ed25519_bytes, public_key_from_ed25519,
 };
-use openmls::prelude::tls_codec::Serialize as _;
+use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::{
-    BasicCredential, Ciphersuite, CredentialWithKey, KeyPackage, SignatureScheme,
+    BasicCredential, Ciphersuite, CredentialWithKey, KeyPackage, KeyPackageIn, ProtocolVersion,
+    SignatureScheme,
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider as _;
 
-use crate::Error;
 use crate::provider::{Provider, StoreOutcome};
+use crate::{Error, credential};
 
 pub(crate) const CIPHERSUITE: Ciphersuite =
     Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
@@ -298,6 +299,24 @@ impl CryptoDevice {
             .key_package()
             .tls_serialize_detached()
             .map_err(Error::mls)
+    }
+
+    /// Bytes canônicos do certificado do device dentro de um `KeyPackage` (P31 dg1). Valida o `KeyPackage`
+    /// como [`Conversation::invite`] (formato e provedor), confere o certificado (assinatura/cadeia) e que ele
+    /// cobre a chave MLS do leaf; **não** consulta revogação, trinco nem `Expected` (quem aceita é
+    /// `Conversation::invite`). O `Chat` usa isto para indexar a recusa por rebaixamento pelo certificado, e
+    /// não pelo Peer ID: o mesmo device com certificado v4 novo não herda a recusa do v3.
+    pub fn key_package_certificate(&self, key_package: &[u8]) -> Result<Vec<u8>, Error> {
+        let key_package = KeyPackageIn::tls_deserialize_exact(key_package)
+            .map_err(|_| Error::Malformed)?
+            .validate(self.0.provider.crypto(), ProtocolVersion::Mls10)
+            .map_err(|_| Error::Malformed)?;
+        let leaf = key_package.leaf_node();
+        let certificate = credential::certificate_of(leaf.credential())?;
+        if ed25519_bytes(&certificate.signing_key)?.as_slice() != leaf.signature_key().as_slice() {
+            return Err(Error::InvalidCredential);
+        }
+        Ok(certificate.to_bytes())
     }
 }
 
