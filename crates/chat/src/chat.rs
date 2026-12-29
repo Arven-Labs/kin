@@ -5058,7 +5058,6 @@ impl Chat {
         let Some(conversation) = self.conversations.remove(&peer) else {
             return false;
         };
-        self.conversation_identities.remove(&peer);
         self.stale_recovered.insert(peer, now);
         self.recovering.insert(peer, (identity.clone(), now));
         self.expected.insert(peer, identity);
