@@ -513,8 +513,8 @@ const MAX_STATE_ID_MARKS: u8 = 2;
 /// conexão (P31 au). Caso típico legítimo: 1 a 3 (o `Hello` da conexão, até 3 reenvios por falha de envio
 /// e 1 por `accept` com o peer conectado, que só conta se o peer é admitido); 8 deixa folga e ainda limita.
 const MAX_HELLO_KEY_PACKAGES: u8 = 8;
-/// Teto de identidades rebaixadas recusadas por peer (P31 dg1): o teto global é [`MAX_HELD_KEY_PACKAGES`];
-/// um único peer não enche todas as vagas com certificados v3 de identidades diferentes.
+/// Teto de identidades rebaixadas recusadas por peer (P31 dg1): o teto global é [`MAX_HELD_KEY_PACKAGES`]
+/// peers; um único peer não enche o próprio conjunto com identidades v3 diferentes.
 const MAX_REFUSED_DOWNGRADE_IDENTITIES: usize = 8;
 /// Quantas mensagens com ack na janela da conexão extra se guardam por peer para o reenvio (P36, ADR 0044): o
 /// mesmo teto de [`MAILBOX_WINDOW`], que já limita o quanto fica sem confirmação.
@@ -783,7 +783,7 @@ pub struct Chat {
     /// novo do mesmo device não herda a recusa do v3, e nenhum `Hello` (nem o vivo) apaga a recusa; ela só sai
     /// em `PeerDisconnected`. Em memória, com teto global ([`MAX_HELD_KEY_PACKAGES`]) e por peer
     /// ([`MAX_REFUSED_DOWNGRADE_IDENTITIES`]), cheio = reprocessa.
-    refused_downgrade_packages: HashMap<PeerId, HashSet<IdentityId>>,
+    refused_downgrade_packages: HashMap<PeerId, Vec<IdentityId>>,
     /// P31 (au, lado `Hello`): quantos `KeyPackage` gerei em resposta a `Hello` de cada peer nesta conexão, até
     /// [`MAX_HELLO_KEY_PACKAGES`]; o excedente é ignorado em silêncio. Em memória, com teto de
     /// [`MAX_HELD_KEY_PACKAGES`] peers (não `has_room`: o `MAX_KNOWN_DEVICES` é 8 e enche no uso normal); com o
@@ -2978,8 +2978,10 @@ impl Chat {
                         || self.refused_downgrade_packages.len() < MAX_HELD_KEY_PACKAGES)
                 {
                     let identities = self.refused_downgrade_packages.entry(peer).or_default();
-                    if identities.len() < MAX_REFUSED_DOWNGRADE_IDENTITIES {
-                        identities.insert(certificate.identity().clone());
+                    if identities.len() < MAX_REFUSED_DOWNGRADE_IDENTITIES
+                        && !identities.contains(certificate.identity())
+                    {
+                        identities.push(certificate.identity().clone());
                     }
                 }
                 return Err(e.into());
@@ -7533,9 +7535,9 @@ mod tests {
         let mut s = live_peer_with(false, false, None);
         latch(&s);
         let key_package = s.crypto.key_package().unwrap();
-        let mut full = HashSet::new();
+        let mut full = Vec::new();
         for _ in 0..MAX_REFUSED_DOWNGRADE_IDENTITIES {
-            full.insert(StandaloneIdentity::generate().id());
+            full.push(StandaloneIdentity::generate().id());
         }
         s.ana.refused_downgrade_packages.insert(s.peer, full);
         assert!(s.ana.on_key_package(s.peer, &key_package).is_err());
@@ -7551,7 +7553,7 @@ mod tests {
         for _ in 0..MAX_HELD_KEY_PACKAGES {
             s.ana
                 .refused_downgrade_packages
-                .insert(PeerId::random(), HashSet::new());
+                .insert(PeerId::random(), Vec::new());
         }
         assert_eq!(
             s.ana.refused_downgrade_packages.len(),
@@ -7562,6 +7564,27 @@ mod tests {
         assert!(
             !s.ana.refused_downgrade_packages.contains_key(&s.peer),
             "teto global: o peer novo não entra"
+        );
+
+        // Peer já no mapa ganha identidade nova mesmo com o teto global cheio (o teto global é de peers).
+        let mut s = live_peer_with(false, false, None);
+        latch(&s);
+        let key_package = s.crypto.key_package().unwrap();
+        s.ana.refused_downgrade_packages.insert(s.peer, Vec::new());
+        for _ in 1..MAX_HELD_KEY_PACKAGES {
+            s.ana
+                .refused_downgrade_packages
+                .insert(PeerId::random(), Vec::new());
+        }
+        assert_eq!(
+            s.ana.refused_downgrade_packages.len(),
+            MAX_HELD_KEY_PACKAGES,
+            "premissa: mapa cheio com o peer dentro"
+        );
+        assert!(s.ana.on_key_package(s.peer, &key_package).is_err());
+        assert!(
+            s.ana.refused_downgrade_packages[&s.peer].contains(&s.owner.id()),
+            "o peer já presente ainda ganha a identidade nova"
         );
     }
 
