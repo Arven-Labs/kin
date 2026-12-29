@@ -1547,12 +1547,12 @@ impl Chat {
         if self.device.is_revoked(invite.certificate())? {
             return Err(Error::RevokedInvite);
         }
+        self.trust(invite.identity().clone())?;
         // P31: o v3 de uma identidade já em v4 nunca viraria conversa (ADR 0031); aceito, o link não daria
         // sinal nenhum, e o outro lado poderia formar uma conversa só dele.
         if self.device.is_downgraded(invite.certificate())? {
             return Err(CryptoError::Downgrade.into());
         }
-        self.trust(invite.identity().clone())?;
         // P31 (au5 b): outro certificado lembrado nesta conexão, já recusado ou que venha a ser, recusaria o
         // `KeyPackage` ou o `Welcome` de quem convidou, e a recusa anterior de um `KeyPackage` também. O do
         // próprio convite fica, para o tombstone que chegar depois. O pedido e o `KeyPackage` que esperavam
