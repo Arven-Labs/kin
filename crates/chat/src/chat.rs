@@ -1053,9 +1053,6 @@ impl Chat {
                 .map_err(Error::while_opening(peer))?
                 != [peer]
             {
-                chat.device
-                    .forget_conversation(&label)
-                    .map_err(Error::while_opening(peer))?;
                 continue;
             }
             chat.conversations.insert(peer, conversation);
