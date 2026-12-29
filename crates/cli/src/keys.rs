@@ -350,10 +350,7 @@ pub fn load(
 /// (auditoria da 2d-ii-b, I1).
 fn check_master_dir(dir: &Path, identity_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if !present(identity_path)? && present(&dir.join("mls.sqlite"))? {
-        return Err(Box::new(IdentityCreationRefused(
-            "este --data-dir tem estado (mls.sqlite) mas nenhuma identidade: restaure identity.key ou primary.id (device pareado), ou use um diretório novo"
-                .to_string(),
-        )));
+        return Err("este --data-dir tem estado (mls.sqlite) mas nenhuma identidade: restaure identity.key ou primary.id (device pareado), ou use um diretório novo".into());
     }
     Ok(())
 }
