@@ -8512,12 +8512,19 @@ mod tests {
             StandaloneIdentity::generate(),
             StandaloneIdentity::generate(),
         );
-        let mut bia = chat(&bia_id, &DeviceKey::generate());
+        let bia_device = DeviceKey::generate();
+        // `on_key_package` só abre do lado de menor Peer ID: a Bia precisa ser menor que o device v4.
+        let x_device = loop {
+            let key = DeviceKey::generate();
+            if key.peer_id() > bia_device.peer_id() {
+                break key;
+            }
+        };
+        let mut bia = chat(&bia_id, &bia_device);
         let (y_peer, _, y_invite) = add_device_with_invite(&mut bia, &y);
         latch_regime(&mut bia, &y, y_invite.certificate());
         let (x_old, _, _) = add_device_with_invite(&mut bia, &x);
         assert!(bia.conversations.contains_key(&x_old), "premissa");
-        let x_device = DeviceKey::generate();
         let x_v4 = CryptoDevice::new(
             &authority_for(&x),
             &x_device.public_key(),
