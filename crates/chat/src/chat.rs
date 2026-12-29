@@ -2971,7 +2971,7 @@ impl Chat {
                 // P31 (dg1): o rebaixado também silencia, mas por identidade v3: o mesmo v3 (mesmo certificado
                 // ou outro emitido pela mestra) não refaz `create` + `invite` + `delete`; um v4 novo do mesmo
                 // device segue avaliado.
-                if matches!(e, CryptoError::Downgrade)
+                if matches!(e, CryptoError::Duplicate)
                     && let Ok(certificate) = self.device.key_package_certificate(key_package)
                     && matches!(certificate.issuer, kin_identity::Issuer::Master(_))
                     && (self.refused_downgrade_packages.contains_key(&peer)
