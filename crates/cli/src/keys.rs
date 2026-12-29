@@ -530,17 +530,12 @@ impl std::error::Error for DeviceCreationRefused {}
 /// O chat recusou criar uma mestra num diretório com `device.key` sem `identity.key` (P31 f8). Tipo próprio
 /// para a `main` não pôr a dica do keyring (que é de senha velha) numa recusa que não é de senha. `Debug` é
 /// o texto (ver `ProtectCheckFailed`).
+#[derive(Debug)]
 pub struct IdentityCreationRefused(String);
 
 impl std::fmt::Display for IdentityCreationRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
-    }
-}
-
-impl std::fmt::Debug for IdentityCreationRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
     }
 }
 
