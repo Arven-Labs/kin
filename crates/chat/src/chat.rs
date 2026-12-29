@@ -695,7 +695,8 @@ pub struct Chat {
     /// P31 (as): identidades dos outros membros de cada conversa, lidas uma vez quando ela entra (carga em
     /// `open_with_device` e `ready`). `None` = não deu para ler os certificados: a varredura escopada inclui o
     /// peer (falha fechada). Ausente = conversa inserida sem passar por `ready` (testes): cai em
-    /// `Conversation::peers()`.
+    /// `Conversation::peers()`. O cache pressupõe membros imutáveis na conversa (hoje `MAX_MEMBERS = 2` e
+    /// `verify_continuity`/`Add` barrado); quando grupos mudarem de membros, invalidar no ponto que os aceita.
     conversation_identities: HashMap<PeerId, Option<Vec<IdentityId>>>,
     pending: HashMap<SendId, PendingSend>,
     /// Envios em voo que são handshake (`Hello`, `KeyPackage`, `Welcome`), com o envelope: só estes são
@@ -8663,6 +8664,67 @@ mod tests {
             reopened.conversation_identities.get(&peer),
             Some(&Some(vec![owner.id()])),
             "reabertura preenche o cache"
+        );
+    }
+
+    /// P31 (as): a varredura escopada usa o cache de identidades das conversas reabertas — derruba a
+    /// conversa da identidade do tombstone e não varre a rebaixada de outra identidade (e limpa o cache da
+    /// derrubada).
+    #[tokio::test]
+    async fn a_scoped_sweep_uses_the_cached_identities() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.db");
+        let bia_id = StandaloneIdentity::generate();
+        let bia_device = DeviceKey::generate();
+        let config = || NodeConfig {
+            mdns: false,
+            ..Default::default()
+        };
+        let x = StandaloneIdentity::generate();
+        let y = StandaloneIdentity::generate();
+        let mut chat = Chat::open(&bia_id, &bia_device, config(), &db, None).unwrap();
+        let (x_peer, _, x_invite) = add_device_with_invite(&mut chat, &x);
+        let (y_peer, _, y_invite) = add_device_with_invite(&mut chat, &y);
+        for peer in [x_peer, y_peer] {
+            let group_id = chat.conversations.get(&peer).unwrap().id();
+            chat.device.remember(&peer.to_string(), &group_id).unwrap();
+        }
+        drop(chat);
+
+        let mut reopened = Chat::open(&bia_id, &bia_device, config(), &db, None).unwrap();
+        assert_eq!(
+            reopened.conversation_identities.get(&x_peer),
+            Some(&Some(vec![x.id()])),
+            "premissa: cache de X"
+        );
+        assert_eq!(
+            reopened.conversation_identities.get(&y_peer),
+            Some(&Some(vec![y.id()])),
+            "premissa: cache de Y"
+        );
+        reopened.trust(x.id()).unwrap();
+        latch_regime(&reopened, &y, y_invite.certificate());
+        let revocation = x.revoke_device(x_invite.certificate(), 2).unwrap();
+
+        reopened
+            .on_revocation(PeerId::random(), &revocation)
+            .unwrap();
+
+        assert!(
+            !reopened.conversations.contains_key(&x_peer),
+            "a conversa da identidade do tombstone cai pelo cache"
+        );
+        assert!(
+            reopened.conversations.contains_key(&y_peer),
+            "a rebaixada de outra identidade não é varrida"
+        );
+        assert!(
+            !reopened.conversation_identities.contains_key(&x_peer),
+            "o cache da derrubada sai"
+        );
+        assert!(
+            reopened.conversation_identities.contains_key(&y_peer),
+            "o cache da outra identidade fica"
         );
     }
 
