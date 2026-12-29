@@ -1034,22 +1034,31 @@ impl Chat {
         // confiança), a identidade não volta a ser confiada ao reabrir.
         chat.trusted.retain(|t| !chat.distrusted.contains(t));
         for (label, id) in chat.device.remembered()? {
-            // Rótulo ou conversa que não carregam mais são ignorados: o handshake refaz.
+            // Rótulo que não é Peer ID continua ignorado; o que não carrega é esquecido (P31 ax): o
+            // handshake refaz a conversa.
             let Ok(peer) = label.parse::<PeerId>() else {
                 continue;
             };
-            if let Some(conversation) =
+            let Some(conversation) =
                 Conversation::load(&chat.device, &id).map_err(Error::while_opening(peer))?
+            else {
+                chat.device
+                    .forget_conversation(&label)
+                    .map_err(Error::while_opening(peer))?;
+                continue;
+            };
+            // O rótulo salvo tem de bater com o Peer ID certificado do outro membro.
+            if conversation
+                .peer_ids()
+                .map_err(Error::while_opening(peer))?
+                != [peer]
             {
-                // O rótulo salvo tem de bater com o Peer ID certificado do outro membro.
-                if conversation
-                    .peer_ids()
-                    .map_err(Error::while_opening(peer))?
-                    == [peer]
-                {
-                    chat.conversations.insert(peer, conversation);
-                }
+                chat.device
+                    .forget_conversation(&label)
+                    .map_err(Error::while_opening(peer))?;
+                continue;
             }
+            chat.conversations.insert(peer, conversation);
         }
         // Backfill do trinco por identidade (P30 3e-ii-b, ADR 0032): quem aceitou um v4 antes de o trinco
         // existir não tem a marca; as conversas v4 já gravadas a refazem. **Antes** da varredura: sem marcar
