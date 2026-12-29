@@ -7887,6 +7887,229 @@ mod tests {
         assert!(s.ana.hello_certificate.is_empty());
     }
 
+    /// Certificado v4 (da autoridade de `owner`) para o device de chaves `device`.
+    fn v4_certificate(owner: &StandaloneIdentity, device: &DeviceKey) -> DeviceCertificate {
+        authority_for(owner)
+            .authorize_device(
+                &DeviceKey::generate().public_key(),
+                &device.public_key(),
+                &device.nostr_public_key(),
+                1,
+            )
+            .unwrap()
+    }
+
+    /// A identidade de `s.owner` passa a v4 para a Ana: o v3 de `s.crypto` fica rebaixado (premissa).
+    fn latch(s: &LivePeer) {
+        let other = v4_certificate(&s.owner, &DeviceKey::generate());
+        s.ana.device.learn_regime(&other).unwrap();
+        let downgraded = s.ana.device.is_downgraded(s.crypto.certificate()).unwrap();
+        assert!(downgraded, "premissa");
+    }
+
+    /// Os motivos dos `Dropped` de `peer` na fila (que é esvaziada).
+    fn dropped_reasons(ana: &mut Chat, peer: PeerId) -> Vec<String> {
+        events(ana)
+            .into_iter()
+            .filter_map(|e| match e {
+                ChatEvent::Dropped { peer: p, reason } if p == peer => Some(reason),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn downgrade_reason() -> String {
+        Error::Crypto(CryptoError::Downgrade).to_string()
+    }
+
+    /// P31: o `Hello` com o v3 de uma identidade já em v4 não recebe `KeyPackage` e avisa uma vez.
+    #[tokio::test]
+    async fn a_downgraded_hello_gets_no_key_package_and_one_notice() {
+        let mut s = live_peer(true);
+        latch(&s);
+        events(&mut s.ana);
+
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 0);
+        assert_eq!(dropped_reasons(&mut s.ana, s.peer), [downgrade_reason()]);
+    }
+
+    #[tokio::test]
+    async fn a_downgraded_hello_gets_no_key_package_with_the_gate_off() {
+        let mut s = live_peer(false);
+        latch(&s);
+        events(&mut s.ana);
+
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 0);
+        assert_eq!(dropped_reasons(&mut s.ana, s.peer), [downgrade_reason()]);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_downgraded_hello_is_noticed_once() {
+        let mut s = live_peer(true);
+        latch(&s);
+        events(&mut s.ana);
+
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+
+        assert_eq!(dropped_reasons(&mut s.ana, s.peer), [downgrade_reason()]);
+    }
+
+    #[tokio::test]
+    async fn a_hello_without_a_certificate_after_a_downgraded_one_gets_no_key_package() {
+        let mut s = live_peer(false);
+        latch(&s);
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+        let before = key_packages_sent_to(&s.ana, s.peer);
+
+        send_hellos(&mut s.ana, s.peer, 1);
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), before);
+    }
+
+    #[tokio::test]
+    async fn a_downgraded_hello_raises_no_admission_request_and_no_not_admitted_notice() {
+        let mut s = live_peer(true);
+        s.ana.set_require_approval(true);
+        s.ana.untrust(&s.owner.id()).unwrap();
+        let link = s
+            .ana
+            .invite_link(vec![], Duration::from_secs(3600))
+            .unwrap();
+        let token = Invite::from_link(&link).unwrap().token();
+        latch(&s);
+        events(&mut s.ana);
+        let certificate = s.crypto.certificate().to_bytes();
+
+        s.ana
+            .on_hello(s.peer, token, Some(certificate), None)
+            .unwrap();
+
+        assert!(s.ana.pending_approvals().is_empty());
+        assert_eq!(not_admitted(&events(&mut s.ana), s.peer), 0);
+    }
+
+    /// P31: o trinco fecha depois do `Hello`; o `KeyPackage` é descartado sem erro e sem conversa.
+    #[tokio::test]
+    async fn a_key_package_after_the_latch_closes_is_discarded() {
+        let mut s = live_peer_with(true, false, None);
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+        latch(&s);
+        let key_package = s.crypto.key_package().unwrap();
+
+        let result = s.ana.on_key_package(s.peer, &key_package);
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!s.ana.conversations.contains_key(&s.peer));
+    }
+
+    #[tokio::test]
+    async fn approving_a_downgraded_request_approves_nothing() {
+        let mut s = live_peer(true);
+        make_pending(&mut s);
+        latch(&s);
+
+        let approved = s.ana.approve(s.peer).unwrap();
+
+        assert!(!approved);
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 0);
+    }
+
+    #[tokio::test]
+    async fn the_sweep_drops_the_pending_request_of_a_downgraded_peer() {
+        let mut s = live_peer(true);
+        make_pending(&mut s);
+        latch(&s);
+
+        s.ana.forget_revoked_requests();
+
+        assert!(s.ana.pending_approvals().is_empty());
+    }
+
+    /// P31: a conversa derrubada por `Downgraded` deixa o certificado lembrado na conexão.
+    #[tokio::test]
+    async fn a_conversation_dropped_by_downgrade_leaves_the_peer_refused() {
+        let mut s = live_peer(false);
+        let mut theirs = Conversation::create(&s.crypto).unwrap();
+        let invite = theirs
+            .invite(&s.ana.device.key_package().unwrap(), &Expected::default())
+            .unwrap();
+        let ours =
+            Conversation::join(&s.ana.device, &invite.welcome, &Expected::default()).unwrap();
+        s.ana.conversations.insert(s.peer, ours);
+        latch(&s);
+        s.ana.drop_revoked_peers();
+        assert!(!s.ana.conversations.contains_key(&s.peer), "premissa");
+
+        send_hellos(&mut s.ana, s.peer, 1);
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 0);
+    }
+
+    /// P31, falha fechada: sem poder ler o trinco, o `Hello` sobe erro e nada sai.
+    #[tokio::test]
+    async fn an_unreadable_regime_store_refuses_the_hello() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ana.db");
+        let mut s = live_peer_with(true, true, Some(&db));
+        latch(&s);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("DROP TABLE kin_regime; CREATE TABLE kin_regime (broken INTEGER);")
+            .unwrap();
+        let certificate = s.crypto.certificate().to_bytes();
+
+        let result = s.ana.on_hello(s.peer, None, Some(certificate), None);
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 0);
+    }
+
+    /// P31: o v3 rebaixado não substitui o certificado vivo (v4) já apresentado.
+    #[tokio::test]
+    async fn a_downgraded_certificate_does_not_replace_the_live_one() {
+        let mut s = live_peer(true);
+        latch(&s);
+        let v4 = v4_certificate(&s.owner, &s.device).to_bytes();
+        s.ana.on_hello(s.peer, None, Some(v4), None).unwrap();
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+
+        send_hellos(&mut s.ana, s.peer, 1);
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 2);
+    }
+
+    /// Controle: sem v4 da identidade, o v3 segue recebendo `KeyPackage` e nada é avisado.
+    #[tokio::test]
+    async fn a_v3_hello_of_an_identity_without_v4_gets_a_key_package() {
+        let mut s = live_peer(true);
+        events(&mut s.ana);
+
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 1);
+        assert!(dropped_reasons(&mut s.ana, s.peer).is_empty());
+    }
+
+    /// Controle: o v4 que chega depois do v3 rebaixado é aceito.
+    #[tokio::test]
+    async fn a_v4_certificate_after_a_downgraded_one_is_admitted() {
+        let mut s = live_peer(true);
+        latch(&s);
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+        let before = key_packages_sent_to(&s.ana, s.peer);
+        let v4 = v4_certificate(&s.owner, &s.device).to_bytes();
+
+        s.ana.on_hello(s.peer, None, Some(v4), None).unwrap();
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), before + 1);
+    }
+
     /// P31 (au5 b): o `Welcome` do revogado é ignorado.
     #[tokio::test]
     async fn a_welcome_after_the_revocation_is_ignored() {
