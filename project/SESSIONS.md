@@ -3479,4 +3479,5 @@ Pedido: seguir a recomendação da abertura (P31 (f)). **Quem usa:** ninguém (m
 | m9 | ler o certificado mesmo sem nada a selar | o ilegível, o da senha errada e o do relay com tudo selado |
 
   - A m2 e a m3 foram barradas pelo `cargo fmt --check` na 1ª tentativa (nada publicado) e refeitas trocando a variante em vez de tirá-la.
-- **Não verificado:** nenhuma prova ao vivo com o binário. Os limites f7 e f8 vêm de leitura.
+- **Prova ao vivo (depois do merge):** binário `kin` do artefato do `Lab` (run 52407884217, head `bd18ed2`), diretórios descartáveis, `--protect` no chat com o `authority.key` cifrado e o `device.key` em claro. Certificado de outro primário e certificado com lixo: saída 1, o texto do par, e os três arquivos com o mesmo `sha256`. Controle com o par certo: saída 0 e o `device.key` cifrado (103 → 173 bytes).
+- **Não verificado ao vivo:** os casos com `authority.key` em claro (nenhum comando do `kin` grava essa chave sem cifra), o relay e o texto da mestra; ficam com os testes. Os limites f7 e f8 vêm de leitura.
