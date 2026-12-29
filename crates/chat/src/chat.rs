@@ -2974,8 +2974,7 @@ impl Chat {
                 if matches!(e, CryptoError::Downgrade)
                     && let Ok(certificate) = self.device.key_package_certificate(key_package)
                     && matches!(certificate.issuer, kin_identity::Issuer::Master(_))
-                    && (self.refused_downgrade_packages.contains_key(&peer)
-                        || self.refused_downgrade_packages.len() < MAX_HELD_KEY_PACKAGES)
+                    && self.refused_downgrade_packages.len() < MAX_HELD_KEY_PACKAGES
                 {
                     let identities = self.refused_downgrade_packages.entry(peer).or_default();
                     if identities.len() < MAX_REFUSED_DOWNGRADE_IDENTITIES
