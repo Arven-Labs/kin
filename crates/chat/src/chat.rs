@@ -4240,7 +4240,7 @@ impl Chat {
         identities: &[IdentityId],
     ) -> bool {
         match self.conversation_identities.get(peer) {
-            Some(Some(cached)) => cached.iter().any(|identity| identities.contains(identity)),
+            Some(Some(_)) => false,
             Some(None) => true,
             None => match conversation.peers() {
                 Ok(peers) => peers.iter().any(|identity| identities.contains(identity)),
