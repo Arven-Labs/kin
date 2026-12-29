@@ -8126,6 +8126,7 @@ mod tests {
         events(&mut s.ana);
 
         say_hello(&mut s.ana, s.peer, &s.crypto);
+        send_hellos(&mut s.ana, s.peer, 1);
 
         assert_eq!(not_admitted(&events(&mut s.ana), s.peer), 0);
     }
@@ -8156,6 +8157,26 @@ mod tests {
         assert!(!s.ana.is_trusted(&s.owner.id()));
         assert!(!s.ana.expected.contains_key(&s.peer));
         assert!(!s.ana.invite_addrs.contains_key(&s.peer));
+        assert!(s.ana.transmitted.is_empty());
+    }
+
+    /// P31, falha fechada: sem poder ler o trinco, o `accept` recusa e não confia na identidade.
+    #[tokio::test]
+    async fn accept_refuses_when_the_regime_store_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ana.db");
+        let mut s = live_peer_with(true, true, Some(&db));
+        s.ana.untrust(&s.owner.id()).unwrap();
+        latch(&s);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("DROP TABLE kin_regime; CREATE TABLE kin_regime (broken INTEGER);")
+            .unwrap();
+
+        let result = s.ana.accept(&link_of(&s.crypto));
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(!s.ana.is_trusted(&s.owner.id()));
         assert!(s.ana.transmitted.is_empty());
     }
 

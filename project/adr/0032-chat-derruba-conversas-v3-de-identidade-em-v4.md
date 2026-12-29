@@ -71,3 +71,10 @@ A decisão 4 e o limite "Janela até o próximo gatilho" acima mudam: **`on_mls`
 - **Alternativas descartadas** (escolha do dono, 2026-12-01): checar também ao **enviar** (`send_direct`/`deposit`): o handshake do v3 segue recusado e o envio só leva texto cifrado a um device já recusado; varrer nos erros de `invite`/`join`/`ready`: exigiria separar erro depois da marca da recusa do `verify` (senão um estranho custa O(N) por tentativa, auditoria I1) e não cobre o `drop_peer` que falhou; só registrar o limite.
 - **Limites**: a gente ainda **envia** a um v3 travado até a próxima mensagem dele ou a reabertura; uma mensagem de peer derrubado cai em `NoConversation` e vira `Dropped` por mensagem (S3 segue aberto); a prova de "não entrega" usa a marca gravada por fora, com o `Chat` aberto, não uma falha real de `into_group` (não há como injetá-la).
 - **Provas**: PR #436, testes em `crates/chat/tests/downgrade.rs` (T1 trinco, T2 tombstone, T3 leitura do trinco falha, T4 controle da identidade própria); rodada vermelha só-de-teste no SHA `0129038` (T1 a T3 falharam, T4 passou) e verde no `1076884`. Mutações N1 a N5 lidas por nome (ver `SESSIONS.md`, Sessão 59).
+
+## Atualização: o `Hello` e o `accept` recusam o v3 rebaixado (PR #981, Sessão 105)
+
+- **`Hello`:** o certificado v3 de identidade já em v4 é recusado como o revogado (sem `KeyPackage`, pedido ou `NotAdmitted`), e é reconferido a cada uso (`presented_refused`). Muda o limite S3 acima: o `Hello` do device derrubado já não é respondido.
+- **Aviso (decisão do dono):** diferente do revogado, sai um `Dropped` com o texto do `Error::Downgrade` quando o `Hello` insere o certificado, então repetir o `Hello` não repete o aviso.
+- **`accept` (decisão do dono):** recusa o link rebaixado com `Error::Crypto(Downgrade)`, antes de gravar ou enviar. Aceito, ele não mostrava nada e o outro lado podia formar uma conversa só dele.
+- **Limites:** em `PENDING.md`, P31 (dg).
