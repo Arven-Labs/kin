@@ -60,8 +60,11 @@ outro certificado por um `Update` (P31 q: o MLS não vincula a credencial do lea
 - **`Storage` transitório em `is_revoked` dentro de `decrypt`** descarta um commit com `UpdatePath` cujo ratchet o `process_message` já
   consumiu (o reenvio vira `Duplicate`): já existia no `Add` e a fatia amplia o alcance (P31 ao).
 - Sem teste de sender que não é membro; época, fila e `pending_commit` intactos agora têm teste para `Revoked`/`Downgrade` nas três operações
-  que consomem a fila (Sessão 119). O caso de duas `Update` do mesmo membro (antiga inválida, última válida) segue sem teste (a seleção segue
-  `filter_proposals`; ver P31 aq).
+  que consomem a fila (Sessão 119). Duas `Update` do mesmo membro (antiga v3 que vira `Downgrade`, última v4 válida), a seleção por membro
+  (a `Update` própria do committer não esconde a de Bia) e a ordem `verify_pending_updates` antes de `mark_regime` em `invite` (convidado v4)
+  têm teste de caracterização (Sessão 120, PR #1135: `only_the_last_update_of_a_member_is_checked`,
+  `an_own_update_does_not_hide_a_revoked_member_update`, `a_refused_invite_does_not_mark_the_v4_guest_regime` + controle); a precedência
+  fila × convidado inválido em `invite` segue sem teste (sugestão do auditor, sem achado de segurança).
 
 ## Verificação (resultado real)
 
