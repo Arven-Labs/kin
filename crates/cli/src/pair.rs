@@ -393,7 +393,7 @@ pub fn accept(
     passphrase: Option<&[u8]>,
     now: u64,
 ) -> Result<IdentityId, String> {
-    let _lock = match crate::keys::lock_dir(dir) {
+    let lock = match crate::keys::lock_dir(dir) {
         Ok(lock) => lock,
         Err(e)
             if e.downcast_ref::<std::io::Error>()
@@ -405,6 +405,7 @@ pub fn accept(
         }
         Err(e) => return Err(e.to_string()),
     };
+    drop(lock);
     // Tudo o que não precisa do banco é conferido antes de abri-lo (abrir cria o arquivo se faltar).
     let expected = read_primary_id(dir)?.ok_or(format!(
         "falta {PRIMARY_ID_FILE} neste --data-dir: rode `kin pair request` antes"
