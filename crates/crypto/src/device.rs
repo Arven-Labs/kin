@@ -103,7 +103,6 @@ impl CryptoDevice {
         };
         // O banco é só um arquivo: o certificado é conferido a cada abertura (P31(b)), e a chave MLS dele
         // tem de ser a do signer guardado, senão o device falaria com uma credencial que não é a sua.
-        certificate.verify()?;
         // A identidade esperada vem de fora do banco (auditoria 2c-ii, I1): `authorize_device` não exige
         // prova de posse, então um certificado válido de outra identidade, com as mesmas três chaves,
         // passaria em todo o resto.
@@ -116,6 +115,7 @@ impl CryptoDevice {
         if !matches!(certificate.issuer, Issuer::Authority(_)) {
             return Err(Error::NotAuthorityIssued);
         }
+        certificate.verify()?;
         if &certificate.network_key != network_key || &certificate.nostr_key != nostr_key {
             return Err(Error::DeviceMismatch);
         }
