@@ -612,7 +612,9 @@ impl CreatedKeyGuard {
     /// Acrescenta um arquivo criado depois de o guard já estar armado (ex.: `device.key` criado depois
     /// de o `primary.id` já ter entrado em `new`, P45). `None` (já existia) não muda nada.
     pub(crate) fn add(&mut self, file: Option<CreatedFile>) {
-        self.files.extend(file);
+        if file.is_none() {
+            self.files.extend(file);
+        }
     }
 
     pub(crate) fn keep(&mut self) {
