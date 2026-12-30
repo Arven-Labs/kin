@@ -2740,12 +2740,12 @@ impl Chat {
             }
             return Ok(false);
         }
-        self.remember_known_certificate(peer, certificate.clone());
         // Com pedido pendente ou aprovado, a identidade que o dono viu é a que vale: um 2º `Hello` com outro
         // certificado do mesmo Peer ID não a troca (P18 d, auditoria, baixo 1).
         if self.pending_approval.contains_key(&peer) || self.approved.contains(&peer) {
             return Ok(true);
         }
+        self.remember_known_certificate(peer, certificate.clone());
         if self.hello_certificate.contains_key(&peer)
             || self.hello_certificate.len() < MAX_HELD_KEY_PACKAGES
         {
@@ -8001,14 +8001,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("a.db");
         let bia_id = StandaloneIdentity::generate();
-        let bia_device = DeviceKey::generate();
+        let (bia_device, owner, owner_device) = loop {
+            let bia_device = DeviceKey::generate();
+            let owner = StandaloneIdentity::generate();
+            let owner_device = DeviceKey::generate();
+            if bia_device.peer_id() > owner_device.peer_id() {
+                break (bia_device, owner, owner_device);
+            }
+        };
         let config = || NodeConfig {
             mdns: false,
             ..Default::default()
         };
         let mut chat = Chat::open(&bia_id, &bia_device, config(), &db, None).unwrap();
-        let owner = StandaloneIdentity::generate();
-        let (peer, _raw, invite) = add_device_with_invite(&mut chat, &owner);
+        let (peer, _raw, invite) = add_device_with_key_and_invite(&mut chat, &owner, &owner_device);
         let group_id = chat.conversations.get(&peer).unwrap().id();
         chat.device.remember(&peer.to_string(), &group_id).unwrap();
         drop(chat);
@@ -8027,6 +8033,10 @@ mod tests {
 
         let mut reopened = Chat::open(&bia_id, &bia_device, config(), &db, None).unwrap();
 
+        assert!(
+            reopened.peer_id() > peer,
+            "premissa: Ana responde KeyPackage"
+        );
         assert!(!reopened.is_ready(&peer), "premissa: conversa derrubada");
         assert!(
             reopened.known_peer_certificates.contains_key(&peer),
@@ -8034,6 +8044,50 @@ mod tests {
         );
         reopened.on_hello(peer, None, None, None).unwrap();
         assert_eq!(key_packages_sent_to(&reopened, peer), 0);
+    }
+
+    /// P31 (au5 a): um certificado conhecido **vivo** (sem tombstone) recebe `KeyPackage` quando o peer
+    /// volta sem certificado; o ramo `known_peer_certificates` não é só de recusa.
+    #[tokio::test]
+    async fn a_live_known_certificate_gets_a_key_package_without_certificate() {
+        let mut s = live_peer_with(false, true, None);
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 1, "premissa");
+        s.ana.handle(NodeEvent::PeerDisconnected(s.peer));
+        assert!(!s.ana.hello_certificate.contains_key(&s.peer), "premissa");
+        assert!(
+            s.ana.known_peer_certificates.contains_key(&s.peer),
+            "premissa: certificado conhecido"
+        );
+
+        send_hellos(&mut s.ana, s.peer, 1);
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 2);
+    }
+
+    /// P31 (au5 a): um device de contato revogado e re-certificado (certificado vivo novo, mesma chave de
+    /// rede) com o `Hello` vivo atualiza o certificado conhecido; após desconectar, o `Hello` sem
+    /// certificado volta a receber `KeyPackage`.
+    #[tokio::test]
+    async fn a_recertified_known_device_updates_the_known_certificate_and_is_admitted_without_certificate()
+     {
+        let mut s = live_peer_with(false, true, None);
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+        revoke_live(&mut s.ana, &s.owner, &s.crypto);
+        let renewed = device_for(&s.owner, &s.device);
+        assert_ne!(renewed.certificate(), s.crypto.certificate(), "premissa");
+        assert!(
+            !s.ana.is_revoked(renewed.certificate()).unwrap(),
+            "premissa"
+        );
+        say_hello(&mut s.ana, s.peer, &renewed);
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 2, "premissa");
+        s.ana.handle(NodeEvent::PeerDisconnected(s.peer));
+        assert!(!s.ana.hello_certificate.contains_key(&s.peer), "premissa");
+
+        send_hellos(&mut s.ana, s.peer, 1);
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 3);
     }
 
     /// Controle de (au5 a): um `Hello` sem certificado de uma chave de rede sem tombstone continua recebendo
@@ -8124,20 +8178,40 @@ mod tests {
         assert_eq!(key_packages_sent_to(&ana, peer), 1);
     }
 
-    /// Controla (au5 a): com o mapa `hello_certificate` cheio (64), o `Hello` que **traz** certificado vivo
-    /// não entra no mapa, mas é aceito como certificado apresentado nesta mensagem e recebe `KeyPackage`.
+    /// Controla (au5 a): com os dois mapas cheios (64+64), o `Hello` que **traz** certificado vivo de um
+    /// device da própria identidade re-certificado (tombstone da chave de rede) é aceito como certificado
+    /// apresentado nesta mensagem e recebe `KeyPackage`, mesmo sem vaga para guardá-lo.
     #[tokio::test]
-    async fn a_recertified_device_gets_a_key_package_when_its_live_certificate_finds_the_map_full()
-    {
-        let (mut ana, live, peer) = ana_with_a_recertified_device(false);
+    async fn a_recertified_device_with_both_certificate_maps_full_still_gets_a_key_package() {
+        let owner = StandaloneIdentity::generate();
+        let mut keys = [DeviceKey::generate(), DeviceKey::generate()];
+        keys.sort_by_key(|key| key.peer_id());
+        let [dev_b, dev_a] = keys;
+        let mut ana = chat(&owner, &dev_a);
+        let old =
+            CryptoDevice::new(&owner, &dev_b.public_key(), &dev_b.nostr_public_key(), 1).unwrap();
+        let revocation = owner.revoke_device(old.certificate(), 2).unwrap();
+        ana.device.store_revocation(&revocation).unwrap();
+        let live =
+            CryptoDevice::new(&owner, &dev_b.public_key(), &dev_b.nostr_public_key(), 3).unwrap();
+        let peer = dev_b.peer_id();
+        assert!(!ana.is_revoked(live.certificate()).unwrap(), "premissa");
         while ana.hello_certificate.len() < MAX_HELD_KEY_PACKAGES {
             let filler = DeviceKey::generate().peer_id();
-            if filler != peer {
+            if filler != peer && !ana.hello_certificate.contains_key(&filler) {
                 ana.hello_certificate
                     .insert(filler, live.certificate().clone());
             }
         }
+        while ana.known_peer_certificates.len() < MAX_HELD_KEY_PACKAGES {
+            let filler = DeviceKey::generate().peer_id();
+            if filler != peer && !ana.known_peer_certificates.contains_key(&filler) {
+                ana.known_peer_certificates
+                    .insert(filler, live.certificate().clone());
+            }
+        }
         assert!(!ana.hello_certificate.contains_key(&peer), "premissa");
+        assert!(!ana.known_peer_certificates.contains_key(&peer), "premissa");
         let certificate = live.certificate().to_bytes();
 
         ana.on_hello(peer, None, Some(certificate), None).unwrap();
@@ -11440,6 +11514,14 @@ mod tests {
         identity: &StandaloneIdentity,
     ) -> (PeerId, Conversation, Invite) {
         let device_key = DeviceKey::generate();
+        add_device_with_key_and_invite(bia, identity, &device_key)
+    }
+
+    fn add_device_with_key_and_invite(
+        bia: &mut Chat,
+        identity: &StandaloneIdentity,
+        device_key: &DeviceKey,
+    ) -> (PeerId, Conversation, Invite) {
         let device = CryptoDevice::new(
             identity,
             &device_key.public_key(),
