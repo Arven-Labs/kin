@@ -1412,7 +1412,7 @@ pub fn change_passphrase(
     if new == old {
         return Err("a senha nova é igual à atual".into());
     }
-    let _lock = match lock_dir(dir) {
+    let lock = match lock_dir(dir) {
         Ok(lock) => lock,
         Err(e)
             if e.downcast_ref::<std::io::Error>()
@@ -1422,6 +1422,7 @@ pub fn change_passphrase(
         }
         Err(e) => return Err(e),
     };
+    drop(lock);
     let mut files = Vec::new();
     for name in SEALED_KEY_FILES {
         let path = dir.join(name);
