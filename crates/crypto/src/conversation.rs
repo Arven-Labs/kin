@@ -766,7 +766,7 @@ mod tests {
     }
 
     /// Segunda `Update` de Bia (v4, mesmas chaves da v3 atual): fixa a seleção da última por membro.
-    fn bia_v4_update(p: &mut Pair) -> Vec<u8> {
+    fn bia_v4_update(p: &mut Pair) -> (Vec<u8>, DeviceCertificate) {
         let authority = AuthorityKey::generate();
         let certificate = p
             .bia_id
@@ -801,7 +801,7 @@ mod tests {
                 LeafNodeParameters::default(),
             )
             .unwrap();
-        message.to_bytes().unwrap()
+        (message.to_bytes().unwrap(), v4)
     }
 
     /// A recusa não consome a proposta nem deixa commit pendente: a fila continua com a ofensora.
@@ -931,25 +931,23 @@ mod tests {
         assert!(!p.ana.0.provider.is_authority_regime(&cleo_id.id()).unwrap());
     }
 
-    /// Controle do teste acima: com a fila limpa, o mesmo convidado v4 entra e marca o trinco.
+    /// Controle do teste acima: com a fila limpa, o convidado v4 entra e marca o trinco.
     #[test]
     fn a_successful_invite_marks_the_v4_guest_regime() {
-        let mut p = pair_full();
+        let ana = device_of(&StandaloneIdentity::generate());
+        let mut conv = Conversation::create(&ana).unwrap();
         let cleo_id = StandaloneIdentity::generate();
         let cleo = v4_device(&cleo_id);
         let key_package = cleo.key_package().unwrap();
 
-        assert!(
-            p.conv_ana
-                .invite(&key_package, &Expected::default())
-                .is_ok()
-        );
-        assert!(p.ana.0.provider.is_authority_regime(&cleo_id.id()).unwrap());
+        assert!(conv.invite(&key_package, &Expected::default()).is_ok());
+        assert!(ana.0.provider.is_authority_regime(&cleo_id.id()).unwrap());
     }
 
     /// P31 (aq): com duas `Update` do mesmo membro, o openmls efetiva só a última (`filter_proposals`);
     /// `verify_pending_updates` confere só ela. A primeira (v3) vira `Downgrade` quando o trinco v4 sobe
-    /// depois do ingest; a segunda (v4, mesmas chaves) é válida e o commit passa.
+    /// depois do ingest (fixado em `a_pending_update_of_a_latched_identity_is_refused_at_commit`); a
+    /// segunda (v4, mesmas chaves) é válida e é a credencial que sobra no grupo depois do commit.
     #[test]
     fn only_the_last_update_of_a_member_is_checked() {
         let mut p = pair_full();
@@ -959,7 +957,7 @@ mod tests {
             Ok(Decrypted::ProposalQueued)
         ));
         latch_bia_in_ana(&p);
-        let v4_update = bia_v4_update(&mut p);
+        let (v4_update, v4_cert) = bia_v4_update(&mut p);
         assert!(matches!(
             p.conv_ana.decrypt(&v4_update),
             Ok(Decrypted::ProposalQueued)
@@ -970,10 +968,31 @@ mod tests {
         let commit = p.conv_ana.commit_pending().unwrap();
         assert_eq!(p.conv_ana.epoch(), epoch + 1);
         assert_eq!(p.conv_ana.group.pending_proposals().count(), 0);
+        assert_eq!(
+            p.conv_ana.peer_certificates().unwrap()[0].to_bytes(),
+            v4_cert.to_bytes()
+        );
         assert!(matches!(
             p.conv_bia.decrypt(&commit),
             Ok(Decrypted::EpochChanged)
         ));
+    }
+
+    /// P31 (aq): a seleção é por membro. A `Update` própria do committer (Ana) não esconde a de Bia:
+    /// com a de Bia revogada, o commit recusa mesmo com a própria válida vindo depois na fila.
+    #[test]
+    fn an_own_update_does_not_hide_a_revoked_member_update() {
+        let mut p = pair_full();
+        queue_bia_rotation(&mut p);
+        p.conv_ana.propose_rotation().unwrap();
+        assert_eq!(p.conv_ana.group.pending_proposals().count(), 2);
+        revoke_bia_in_ana(&p);
+        let epoch = p.conv_ana.epoch();
+
+        assert!(matches!(p.conv_ana.commit_pending(), Err(Error::Revoked)));
+        assert_eq!(p.conv_ana.epoch(), epoch);
+        assert_eq!(p.conv_ana.group.pending_proposals().count(), 2);
+        assert!(p.conv_ana.group.pending_commit().is_none());
     }
 
     /// A rotação legítima (mesma credencial) segue aceita, como proposta e como commit.
