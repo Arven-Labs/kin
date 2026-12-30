@@ -2806,7 +2806,7 @@ impl Chat {
         if let Some(certificate) = self.known_peer_certificates.get(peer) {
             return Ok(self.device.is_revoked(certificate)?);
         }
-        Ok(self.device.is_own_network_key_revoked(peer)?)
+        Ok(false)
     }
 
     /// O `Hello` de `peer` trouxe `token`. Se é de um convite meu ainda vivo: quem **já é contato** (já tem
