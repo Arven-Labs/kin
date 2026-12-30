@@ -680,6 +680,48 @@ mod tests {
         ));
     }
 
+    /// P31 (aq): a proposta `Update` já na fila do committer é conferida de novo na hora do commit. Se o
+    /// device dela ganhou tombstone depois de a proposta entrar na fila, `commit_pending` recusa e a época
+    /// não anda (sem isso o committer efetivaria uma proposta de um device revogado).
+    #[test]
+    fn a_pending_update_from_a_revoked_device_is_refused_at_commit() {
+        let mut p = pair_full();
+        let proposal = p.conv_bia.propose_rotation().unwrap();
+        assert!(matches!(
+            p.conv_ana.decrypt(&proposal),
+            Ok(Decrypted::ProposalQueued)
+        ));
+        let certificate = p.conv_ana.peer_certificates().unwrap().remove(0);
+        p.ana
+            .store_revocation(&p.bia_id.revoke_device(&certificate, 2_000).unwrap())
+            .unwrap();
+        let epoch = p.conv_ana.epoch();
+
+        assert!(matches!(p.conv_ana.commit_pending(), Err(Error::Revoked)));
+        assert_eq!(p.conv_ana.epoch(), epoch);
+    }
+
+    /// O mesmo para o trinco v4: a identidade de quem propôs vira regime v4 depois de a proposta entrar
+    /// na fila; o commit do committer recusa `Downgrade` e não avança a época.
+    #[test]
+    fn a_pending_update_of_a_latched_identity_is_refused_at_commit() {
+        let mut p = pair_full();
+        let proposal = p.conv_bia.propose_rotation().unwrap();
+        assert!(matches!(
+            p.conv_ana.decrypt(&proposal),
+            Ok(Decrypted::ProposalQueued)
+        ));
+        p.ana
+            .0
+            .provider
+            .mark_authority_regime(&p.bia_id.id())
+            .unwrap();
+        let epoch = p.conv_ana.epoch();
+
+        assert!(matches!(p.conv_ana.commit_pending(), Err(Error::Downgrade)));
+        assert_eq!(p.conv_ana.epoch(), epoch);
+    }
+
     /// A rotação legítima (mesma credencial) segue aceita, como proposta e como commit.
     #[test]
     fn a_legitimate_rotation_is_still_accepted() {
