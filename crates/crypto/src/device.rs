@@ -119,8 +119,7 @@ impl CryptoDevice {
         if &certificate.network_key != network_key || &certificate.nostr_key != nostr_key {
             return Err(Error::DeviceMismatch);
         }
-        let signer_public =
-            public_key_from_ed25519(signer.public()).map_err(|_| Error::SignerKeyMismatch)?;
+        let signer_public = public_key_from_ed25519(signer.public())?;
         if certificate.signing_key != signer_public {
             return Err(Error::InvalidCredential);
         }
