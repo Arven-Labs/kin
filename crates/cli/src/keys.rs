@@ -1150,7 +1150,8 @@ fn load_or_create_device_created_with(
     between: impl FnOnce(),
 ) -> Result<(DeviceKey, Option<CreatedFile>), Box<dyn std::error::Error>> {
     if path.exists() {
-        return load_device_waiting_for_a_writer(path, passphrase).map(|device| (device, None));
+        return load_device_waiting_for_a_writer(path, passphrase)
+            .map(|device| (device, CreatedFile::capture(path)));
     }
     between();
     let device = DeviceKey::generate();
