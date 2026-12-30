@@ -43,7 +43,7 @@ pub fn run(command: PasswdCommand) -> Result<(), String> {
     let old = crate::cold::passphrase(command.old_file, "senha atual", false)?;
     let new = crate::cold::passphrase(command.new_file, "senha nova", true)?;
     eprintln!(
-        "trocando a senha (Argon2id em cada arquivo; pode levar alguns segundos). O kin que usa este diretório TEM de estar fechado (não há trava de diretório). Se interromper, repita o mesmo comando, com a mesma senha nova, para terminar a troca."
+        "trocando a senha (Argon2id em cada arquivo; pode levar alguns segundos). Feche o kin que usa este diretório antes de continuar. Se interromper, repita o mesmo comando, com a mesma senha nova, para terminar a troca."
     );
     let changed = crate::keys::change_passphrase(
         &command.data_dir,

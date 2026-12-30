@@ -289,6 +289,7 @@ pub fn request(
         }
     }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let _lock = crate::keys::lock_dir(dir).map_err(|e| e.to_string())?;
     // A identidade esperada vem de fora de banda e é gravada ANTES do pedido; trocar de primário num
     // diretório que já tem uma é erro (apague o diretório), nunca sobrescrita silenciosa.
     let primary_path = dir.join(PRIMARY_ID_FILE);
@@ -390,6 +391,12 @@ pub fn accept(
     passphrase: Option<&[u8]>,
     now: u64,
 ) -> Result<IdentityId, String> {
+    if !dir.exists() {
+        return Err(format!(
+            "falta {PRIMARY_ID_FILE} neste --data-dir: rode `kin pair request` antes"
+        ));
+    }
+    let _lock = crate::keys::lock_dir(dir).map_err(|e| e.to_string())?;
     // Tudo o que não precisa do banco é conferido antes de abri-lo (abrir cria o arquivo se faltar).
     let expected = read_primary_id(dir)?.ok_or(format!(
         "falta {PRIMARY_ID_FILE} neste --data-dir: rode `kin pair request` antes"

@@ -112,14 +112,12 @@ fn present(path: &Path) -> std::io::Result<bool> {
 /// gravam arquivos de chave (o `--protect`, o `kin passwd`, a criação de chaves do `kin` e do `pair`)
 /// se entrelacem. Trava o **descritor do diretório** (`flock`), sem criar arquivo dentro dele; o lock cai
 /// quando o descritor fecha (`Drop`) ou o processo morre. É advisory: só vale para quem chama [`lock_dir`].
-#[allow(dead_code)]
 pub(crate) struct DirLock {
     _file: std::fs::File,
 }
 
 /// O `--data-dir` está sendo usado por outro comando do kin agora (P31 (f)). `Debug` é o texto (o `main`
 /// devolve `Result` e o `Termination` imprime com `Debug`).
-#[allow(dead_code)]
 pub(crate) struct DataDirBusy;
 
 impl std::fmt::Display for DataDirBusy {
@@ -140,7 +138,6 @@ impl std::error::Error for DataDirBusy {}
 
 /// Tenta pegar a trava exclusiva de `dir` **sem esperar**: se outro comando a tem, devolve [`DataDirBusy`].
 /// No Unix, `File::try_lock` é `flock(LOCK_EX | LOCK_NB)` no descritor aberto de `dir` (o CLI é Unix).
-#[allow(dead_code)]
 pub(crate) fn lock_dir(dir: &Path) -> Result<DirLock, Box<dyn std::error::Error>> {
     let file = std::fs::File::open(dir)?;
     match file.try_lock() {
@@ -1412,6 +1409,10 @@ pub fn change_passphrase(
     if new == old {
         return Err("a senha nova é igual à atual".into());
     }
+    if !dir.exists() {
+        return Err("não há arquivo de chave neste --data-dir".into());
+    }
+    let _lock = lock_dir(dir)?;
     let mut files = Vec::new();
     for name in SEALED_KEY_FILES {
         let path = dir.join(name);

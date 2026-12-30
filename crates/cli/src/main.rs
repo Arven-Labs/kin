@@ -406,6 +406,7 @@ fn open_keys(
 > {
     let dir = &args.data_dir;
     std::fs::create_dir_all(dir)?;
+    let _lock = keys::lock_dir(dir)?;
     let state = keys::files_state(dir)?;
     let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
     let access = keys::decide(&args.keys, state, tty)?;

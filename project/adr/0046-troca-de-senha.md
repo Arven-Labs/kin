@@ -23,3 +23,11 @@ A senha só podia ser definida (criação ou `--protect`). Sem troca, quem expô
 - Repetir com **outra** senha nova depois de uma queda falha sem alterar nada; o erro explica.
 - Custo: até ~6 derivações Argon2id por arquivo (não medido em tempo real).
 - Senha nova sem política mínima (coerente com o ADR 0012).
+
+## Atualização (Sessão 117, P31 (f))
+
+A corrida de dois `kin --protect` com senhas diferentes (e a de um `kin`/`kin pair` criando chaves durante a troca) foi fechada com uma trava exclusiva de diretório em `crates/cli/src/keys.rs` (`DirLock`/`lock_dir`): `File::open(dir)` + `File::try_lock()` — no Unix, `flock(LOCK_EX)` no descritor do diretório, sem arquivo de lock (nada novo dentro do `--data-dir`, e o lock cai em `Drop`/morte do processo).
+
+- **Escopo:** `open_keys` (chat e relay: `--protect`, criação de chaves, `db.key` e migração dos bancos, antes de `files_state`/`decide`), `change_passphrase` (`kin passwd`), `pair::request` e `pair::accept`.
+- **Fail-fast (`try_lock`):** quem chega com o diretório ocupado falha com `DataDirBusy` (`Debug` = `Display`): "outro comando do kin está usando este --data-dir; espere ele terminar e tente de novo". O aviso do `kin passwd` passou a dizer "Feche o kin que usa este diretório antes de continuar" (sem a frase antiga "não há trava de diretório").
+- **Limites que ficam:** a trava é advisory (só vale para quem chama `lock_dir`; binário antigo a ignora); não cobre a vida de um `kin` já aberto (o banco aberto continua concorrente como antes, e o aviso do `kin passwd` segue mandando fechar o kin); `pair::answer` (só lê `authority.key` e grava `issued/`), `kin keyring` (grava o keyring do SO) e `kin cold` (caminhos próprios, criação exclusiva por `hard_link`) ficam fora. O CLI é Unix; no Unix `File::try_lock` é `flock(LOCK_EX)` e funciona no descritor de diretório aberto só para leitura.
