@@ -381,28 +381,30 @@ impl Provider {
             .collect()
     }
 
-    /// Existe tombstone gravado para a chave de rede `network_key` (32 bytes Ed25519 crus)? P31 (au5 a):
-    /// o chat conhece só o Peer ID de um `Hello` sem certificado e precisa saber se a chave de rede bate
-    /// com algum tombstone. **Não** diz que o device é revogado (a chave de rede vem acompanhada de
+    /// Existe tombstone gravado da identidade `identity` para a chave de rede `network_key` (32 bytes
+    /// Ed25519 crus)? P31 (au5 a): o chat conhece só o Peer ID de um `Hello` sem certificado e, para
+    /// tombstones da **própria** identidade (que um contato não pode assinar), precisa saber se a chave de
+    /// rede bate com algum. **Não** diz que o device é revogado (a chave de rede vem acompanhada de
     /// `signing_key` e `nostr_key` no tombstone; outro certificado com a mesma chave de rede não é
     /// revogado): quem chama decide o que fazer com a resposta.
     ///
     /// Cada linha encontrada é relida com [`decode_revocation_row`] (mesma checagem de
     /// `revocations`): linha ilegível, assinatura/cadeia inválida ou colunas trocadas é erro,
-    /// nunca pulada em silêncio. O filtro é no SQL pela coluna `network_key`.
+    /// nunca pulada em silêncio. O filtro é no SQL por `identity` e `network_key`.
     pub(crate) fn has_revocation_for_network_key(
         &self,
+        identity: &IdentityId,
         network_key: &[u8; 32],
     ) -> Result<bool, Error> {
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT identity, signing_key, network_key, nostr_key, tombstone FROM kin_revocations
-                     WHERE network_key = ?1",
+                     WHERE identity = ?1 AND network_key = ?2",
             )
             .map_err(Error::storage)?;
         let rows = stmt
-            .query_map(params![network_key.as_slice()], |r| {
+            .query_map(params![identity.to_base58(), network_key.as_slice()], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, Vec<u8>>(1)?,
@@ -775,11 +777,12 @@ mod tests {
         assert!(!provider.is_revoked(&other).unwrap());
     }
 
-    /// P31 (au5 a): a consulta por chave de rede acha só o tombstone daquela chave (outra chave devolve
-    /// falso), e é só a coluna `network_key` que muda: outro certificado com a mesma chave não entra aqui.
+    /// P31 (au5 a): a consulta por chave de rede acha só o tombstone daquela **identidade** e daquela
+    /// chave (outra identidade ou outra chave devolvem falso).
     #[test]
-    fn has_revocation_for_network_key_matches_only_the_revoked_network_key() {
+    fn has_revocation_for_network_key_matches_only_the_identity_and_network_key() {
         let master = StandaloneIdentity::generate();
+        let other_master = StandaloneIdentity::generate();
         let k = keys();
         let (provider, cert) = revoked(&master, &k);
         let revoked_network = ed25519_bytes(&k.network).unwrap();
@@ -789,18 +792,38 @@ mod tests {
 
         assert!(
             provider
-                .has_revocation_for_network_key(&revoked_network)
+                .has_revocation_for_network_key(&master.id(), &revoked_network)
                 .unwrap()
         );
         assert!(
             !provider
-                .has_revocation_for_network_key(&other_network)
+                .has_revocation_for_network_key(&master.id(), &other_network)
+                .unwrap()
+        );
+        assert!(
+            !provider
+                .has_revocation_for_network_key(&other_master.id(), &revoked_network)
+                .unwrap()
+        );
+
+        // Duas identidades podem ter tombstone para a mesma chave de rede; cada uma só vê o seu.
+        let other_cert = cert_for(&other_master, &k);
+        let other_revocation = other_master.revoke_device(&other_cert, NOW + 60).unwrap();
+        provider.store_revocation(&other_revocation).unwrap();
+        assert!(
+            provider
+                .has_revocation_for_network_key(&other_master.id(), &revoked_network)
+                .unwrap()
+        );
+        assert!(
+            provider
+                .has_revocation_for_network_key(&master.id(), &revoked_network)
                 .unwrap()
         );
     }
 
-    /// P31 (bb) também na consulta por chave de rede: tombstone adulterado na linha é erro, não "não
-    /// revogado".
+    /// P31 (bb) também na consulta por chave de rede: tombstone adulterado na linha (assinatura ou coluna
+    /// de chave trocada) é erro, não "não revogado".
     #[test]
     fn a_tampered_tombstone_row_is_an_error_on_network_key_lookup() {
         let master = StandaloneIdentity::generate();
@@ -821,7 +844,28 @@ mod tests {
             .unwrap();
         let network = ed25519_bytes(&k.network).unwrap();
 
-        let got = provider.has_revocation_for_network_key(&network);
+        let got = provider.has_revocation_for_network_key(&master.id(), &network);
+
+        assert!(
+            matches!(
+                got,
+                Err(Error::Identity(kin_identity::Error::InvalidRevocation))
+            ),
+            "{got:?}"
+        );
+
+        let provider = Provider::open(None, None).unwrap();
+        provider.store_revocation(&valid).unwrap();
+        let swapped = ed25519_bytes(&keys().signing).unwrap();
+        provider
+            .conn
+            .execute(
+                "UPDATE kin_revocations SET signing_key = ?1",
+                params![swapped.as_slice()],
+            )
+            .unwrap();
+
+        let got = provider.has_revocation_for_network_key(&master.id(), &network);
 
         assert!(
             matches!(

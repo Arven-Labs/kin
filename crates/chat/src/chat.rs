@@ -720,6 +720,11 @@ pub struct Chat {
     /// chegar depois (P31 au5 b): `presented_refused` o reconfere a cada uso. Em memória: cai com a conexão,
     /// com a conversa pronta e no `accept` de um convite com outro certificado.
     hello_certificate: HashMap<PeerId, DeviceCertificate>,
+    /// Certificado vivo já aceito de `peer` pelo `Hello` ou pela conversa (P31 au5 a), com teto e em
+    /// memória. Serve para reconhecer depois um tombstone daquele device quando o peer voltar sem
+    /// certificado: só um tombstone que revogue ESTE certificado (identidade + três chaves) o recusa; um
+    /// tombstone de outra identidade com a mesma chave de rede não envenena o `Hello` de terceiro.
+    known_peer_certificates: HashMap<PeerId, DeviceCertificate>,
     /// Peers que disseram no `Hello` que **não** têm a conversa que eu tenho com eles (P16): o `KeyPackage`
     /// ou o `Welcome` deles pode, então, substituir a conversa antiga (só com a mesma identidade). Em
     /// memória: cai com a conexão e a conversa pronta.
@@ -1080,12 +1085,16 @@ impl Chat {
         // primeiro, um banco antigo responderia "não" e a conversa v3 sobreviveria. Erro falha a abertura.
         // P31 (as): a mesma leitura preenche o cache de identidades por conversa.
         let mut identities_by_peer = HashMap::new();
+        let mut known_certificates = Vec::new();
         for (peer, conversation) in &chat.conversations {
             let certificates = conversation
                 .peer_certificates()
                 .map_err(Error::while_opening(*peer))?;
             let mut identities: Vec<IdentityId> = Vec::new();
             for certificate in certificates {
+                if certificate.network_peer_id() == *peer {
+                    known_certificates.push((*peer, certificate.clone()));
+                }
                 if !identities.contains(certificate.identity()) {
                     identities.push(certificate.identity().clone());
                 }
@@ -1096,6 +1105,9 @@ impl Chat {
             identities_by_peer.insert(*peer, Some(identities));
         }
         chat.conversation_identities = identities_by_peer;
+        for (peer, certificate) in known_certificates {
+            chat.remember_known_certificate(peer, certificate);
+        }
         // Um device revogado com o processo fechado (ou cuja derrubada parou no meio) não volta vivo (P30,
         // 3d-ii-c). Antes de qualquer `set_mailbox`: a caixa postal nunca aprende o revogado. Se não consigo
         // consultar o store, não sei quem está revogado: a abertura falha (falha fechada), sem abrir "vivo".
@@ -1136,6 +1148,7 @@ impl Chat {
             hello_tokens: HashMap::new(),
             admitted: HashMap::new(),
             hello_certificate: HashMap::new(),
+            known_peer_certificates: HashMap::new(),
             lost_state: HashSet::new(),
             hello_pending: HashSet::new(),
             reset_done: HashSet::new(),
@@ -2547,6 +2560,7 @@ impl Chat {
         certificate: Option<Vec<u8>>,
         presence: Option<Presence>,
     ) -> Result<(), Error> {
+        let had_certificate = certificate.is_some();
         let has_conversation = presence.map(|p| p.has_conversation);
         // P36: o `state_id` do peer difere do que gravei ao formar a conversa?
         let new_instance = presence
@@ -2606,7 +2620,9 @@ impl Chat {
         // peer desconhecido cuja chave de rede tem tombstone também é ignorado: nem token, nem pedido, nem
         // `NotAdmitted`, nem `KeyPackage`. O `lost_state` fica: com uma conversa viva, ele é o que segura a
         // fila.
-        if self.presented_refused(&peer)? || self.refused_without_certificate(&peer)? {
+        if self.presented_refused(&peer)?
+            || (!had_certificate && self.refused_without_certificate(&peer)?)
+        {
             self.held_key_packages.remove(&peer);
             return Ok(());
         }
@@ -2724,6 +2740,7 @@ impl Chat {
             }
             return Ok(false);
         }
+        self.remember_known_certificate(peer, certificate.clone());
         // Com pedido pendente ou aprovado, a identidade que o dono viu é a que vale: um 2º `Hello` com outro
         // certificado do mesmo Peer ID não a troca (P18 d, auditoria, baixo 1).
         if self.pending_approval.contains_key(&peer) || self.approved.contains(&peer) {
@@ -2749,6 +2766,17 @@ impl Chat {
         false
     }
 
+    /// Guarda (com teto) o certificado vivo aceito de `peer` (P31 au5 a). Já existente é atualizado
+    /// (re-certificação); novo só entra se houver vaga. Cheio, o `Hello` sem certificado seguinte não tem
+    /// este certificado para conferir (limite escrito no PENDING).
+    fn remember_known_certificate(&mut self, peer: PeerId, certificate: DeviceCertificate) {
+        if self.known_peer_certificates.contains_key(&peer)
+            || self.known_peer_certificates.len() < MAX_HELD_KEY_PACKAGES
+        {
+            self.known_peer_certificates.insert(peer, certificate);
+        }
+    }
+
     /// O certificado que `peer` apresentou nesta conexão é recusado: tem tombstone (P31 au5 b) ou é v3 de
     /// uma identidade já em v4 (ADR 0032)? Perguntado a cada uso, porque os dois podem valer depois do
     /// `Hello`. Erro de leitura sobe.
@@ -2762,19 +2790,23 @@ impl Chat {
         }
     }
 
-    /// P31 (au5 a): um `Hello` sem certificado de um peer desconhecido cuja chave de rede tem tombstone
-    /// gravado não recebe `KeyPackage` nem gera pedido/evento. Sem certificado só há o Peer ID (a chave de
-    /// rede): se a tabela de tombstones tem uma linha para ela, o device pode ser o revogado. Um device
-    /// re-certificado com a mesma chave de rede continua admitido quando apresenta o certificado vivo
-    /// (`hello_certificate`) ou quando é conhecido (`knows`: conversa, `expected`, `household`,
-    /// `contact_devices` ou `dialed`; os limites de `dialed` e do peer em recuperação ficam como lá).
-    /// Erro de leitura do store sobe (falha fechada). O `on_key_package` não usa esta recusa: o
-    /// `KeyPackage` do revogado segue o caminho de sempre (recusa `Revoked`, `refused_key_packages`).
+    /// P31 (au5 a): um `Hello` sem certificado de um peer desconhecido não recebe `KeyPackage` nem gera
+    /// pedido/evento quando o device está revogado. Sem certificado só há o Peer ID: confere o tombstone
+    /// contra o último certificado vivo aceito daquele peer (pelo `Hello` ou pela conversa), usando a chave
+    /// completa (identidade + três chaves) — um tombstone de contato confiável com a `network_key` de um
+    /// terceiro não o recusa. Se não há certificado conhecido do peer, só conta tombstone da **própria**
+    /// identidade pela chave de rede (um contato não assina a minha; é o que fecha device meu revogado
+    /// mesmo desconhecido). Device re-certificado que apresenta certificado vivo, ou é conhecido (`knows`),
+    /// segue admitido. Erro de leitura do store sobe (falha fechada). O `on_key_package` não usa esta
+    /// recusa: o `KeyPackage` do revogado segue o caminho de sempre (`Revoked`, `refused_key_packages`).
     fn refused_without_certificate(&self, peer: &PeerId) -> Result<bool, Error> {
         if self.hello_certificate.contains_key(peer) || self.knows(peer) {
             return Ok(false);
         }
-        Ok(self.device.is_network_key_revoked(peer)?)
+        if let Some(certificate) = self.known_peer_certificates.get(peer) {
+            return Ok(self.device.is_revoked(certificate)?);
+        }
+        Ok(self.device.is_own_network_key_revoked(peer)?)
     }
 
     /// O `Hello` de `peer` trouxe `token`. Se é de um convite meu ainda vivo: quem **já é contato** (já tem
@@ -3824,25 +3856,30 @@ impl Chat {
         // cache de identidades por conversa (preenchido aqui e na carga), então não verifica certificado por
         // conversa ao consultar o store; só as da(s) identidade(s) aceita(s) são visitadas. Erro ao ler: sem
         // saber a identidade, não há o que guardar no cache e a varredura cai na completa (como antes).
-        let (conversation_identities, latch_identities) = match conversation.peer_certificates() {
-            Ok(certificates) => {
-                let mut all: Vec<IdentityId> = Vec::new();
-                let mut latch: Vec<IdentityId> = Vec::new();
-                for certificate in certificates {
-                    if !all.contains(certificate.identity()) {
-                        all.push(certificate.identity().clone());
+        let (conversation_identities, latch_identities, remote_certificate) =
+            match conversation.peer_certificates() {
+                Ok(certificates) => {
+                    let remote_certificate = certificates
+                        .iter()
+                        .find(|certificate| certificate.network_peer_id() == peer)
+                        .cloned();
+                    let mut all: Vec<IdentityId> = Vec::new();
+                    let mut latch: Vec<IdentityId> = Vec::new();
+                    for certificate in certificates {
+                        if !all.contains(certificate.identity()) {
+                            all.push(certificate.identity().clone());
+                        }
+                        if matches!(certificate.issuer, kin_identity::Issuer::Authority(_))
+                            && certificate.identity() != self.device.identity()
+                            && !latch.contains(certificate.identity())
+                        {
+                            latch.push(certificate.identity().clone());
+                        }
                     }
-                    if matches!(certificate.issuer, kin_identity::Issuer::Authority(_))
-                        && certificate.identity() != self.device.identity()
-                        && !latch.contains(certificate.identity())
-                    {
-                        latch.push(certificate.identity().clone());
-                    }
+                    (Some(all), Some(latch), remote_certificate)
                 }
-                (Some(all), Some(latch))
-            }
-            Err(_) => (None, None),
-        };
+                Err(_) => (None, None, None),
+            };
         let new_identity =
             conversation_identities
                 .as_deref()
@@ -3855,6 +3892,9 @@ impl Chat {
         self.conversations.insert(peer, conversation);
         self.conversation_identities
             .insert(peer, conversation_identities);
+        if let Some(certificate) = remote_certificate {
+            self.remember_known_certificate(peer, certificate);
+        }
         // P36: a referência da conversa nova é o `state_id` que o peer apresentou (se apresentou).
         if let Some(state_id) = self.pending_state_ids.remove(&peer) {
             let _ = self.outbox.set_peer_state(&peer, state_id);
@@ -5167,10 +5207,15 @@ impl Chat {
         if !self.connected.contains(&peer) || is_welcome != self.conversations.contains_key(&peer) {
             return;
         }
-        // P31 (au5 b): o `KeyPackage` não volta a quem passou a ser recusado depois dele; sem saber, não reenvia
-        // e avisa.
+        // P31 (au5 b): o `KeyPackage` não volta a quem passou a ser recusado depois dele; P31 (au5 a): também
+        // não volta ao peer sem certificado reconhecido como revogado. Sem saber, não reenvia e avisa.
         if matches!(envelope, Envelope::KeyPackage(_)) {
-            match self.presented_refused(&peer) {
+            let refused = match self.presented_refused(&peer) {
+                Ok(true) => Ok(true),
+                Ok(false) => self.refused_without_certificate(&peer),
+                Err(e) => Err(e),
+            };
+            match refused {
                 Ok(false) => {}
                 Ok(true) => return,
                 Err(e) => {
@@ -7833,22 +7878,161 @@ mod tests {
         assert_eq!(key_packages_sent_to(&ana, peer), 0);
     }
 
-    /// P31 (au5 a): um device revogado desconhecido que manda `Hello` sem certificado com o portão desligado
-    /// não recebe `KeyPackage`: o Peer ID da chave de rede bate com um tombstone gravado.
+    /// Ana (maior Peer ID) e um device da MESMA identidade (`owner`), `crypto` do device `peer` (menor
+    /// Peer ID), com `revoked` já gravado como tombstone local da própria identidade.
+    struct OwnPeer {
+        ana: Chat,
+        owner: StandaloneIdentity,
+        crypto: CryptoDevice,
+        peer: PeerId,
+    }
+
+    fn own_peer(require_invite: bool) -> OwnPeer {
+        let owner = StandaloneIdentity::generate();
+        let mut keys = [DeviceKey::generate(), DeviceKey::generate()];
+        keys.sort_by_key(|key| key.peer_id());
+        let [dev_b, dev_a] = keys;
+        let mut ana = chat(&owner, &dev_a);
+        ana.set_require_invite(require_invite);
+        let crypto =
+            CryptoDevice::new(&owner, &dev_b.public_key(), &dev_b.nostr_public_key(), 1).unwrap();
+        OwnPeer {
+            ana,
+            owner,
+            crypto,
+            peer: dev_b.peer_id(),
+        }
+    }
+
+    fn revoke_own(s: &mut OwnPeer) {
+        let revocation = s.owner.revoke_device(s.crypto.certificate(), 2).unwrap();
+        s.ana.device.store_revocation(&revocation).unwrap();
+        assert!(
+            s.ana.is_revoked(s.crypto.certificate()).unwrap(),
+            "premissa"
+        );
+    }
+
+    /// P31 (au5 a): um device revogado da própria identidade, sem certificado no `Hello` e desconhecido,
+    /// não recebe `KeyPackage` com o portão desligado: o tombstone da própria identidade é conferido pela
+    /// chave de rede (não precisa de certificado conhecido).
     #[tokio::test]
-    async fn a_hello_without_certificate_from_a_revoked_unknown_device_gets_no_key_package_with_the_gate_off()
+    async fn a_hello_without_certificate_from_a_revoked_own_device_gets_no_key_package_with_the_gate_off()
      {
-        let (mut ana, peer, _) = ana_and_hello_certificate(false, true);
-        assert!(!ana.knows(&peer), "premissa: device desconhecido");
+        let mut s = own_peer(false);
+        revoke_own(&mut s);
+        assert!(!s.ana.knows(&s.peer), "premissa: device desconhecido");
+        assert!(
+            !s.ana.known_peer_certificates.contains_key(&s.peer),
+            "premissa: sem certificado conhecido"
+        );
 
-        ana.on_hello(peer, None, None, None).unwrap();
+        s.ana.on_hello(s.peer, None, None, None).unwrap();
 
-        assert_eq!(key_packages_sent_to(&ana, peer), 0);
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 0);
         assert_eq!(
-            not_admitted(&events(&mut ana), peer),
+            not_admitted(&events(&mut s.ana), s.peer),
             0,
             "recusa em silêncio"
         );
+    }
+
+    /// P31 (au5 a): a recusa do device revogado sem certificado também é silenciosa com o portão ligado
+    /// (não gera `NotAdmitted`, como o certificado revogado da au3).
+    #[tokio::test]
+    async fn a_hello_without_certificate_from_a_revoked_own_device_stays_silent_with_the_gate_on() {
+        let mut s = own_peer(true);
+        revoke_own(&mut s);
+        assert!(!s.ana.knows(&s.peer), "premissa: device desconhecido");
+
+        s.ana.on_hello(s.peer, None, None, None).unwrap();
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 0);
+        assert_eq!(
+            not_admitted(&events(&mut s.ana), s.peer),
+            0,
+            "sem NotAdmitted com o portão ligado"
+        );
+    }
+
+    /// P31 (au5 a): um device revogado que Ana conhece pelo certificado (de uma conexão anterior) e volta
+    /// numa conexão nova sem certificado também não recebe `KeyPackage`; o certificado aceito é guardado
+    /// para conferir o tombstone com a chave completa.
+    #[tokio::test]
+    async fn a_hello_without_certificate_after_revocation_of_a_known_contact_device_gets_no_new_key_package()
+     {
+        let mut s = live_peer_with(false, true, None);
+        say_hello(&mut s.ana, s.peer, &s.crypto);
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 1, "premissa");
+        revoke_live(&mut s.ana, &s.owner, &s.crypto);
+        s.ana.handle(NodeEvent::PeerDisconnected(s.peer));
+        assert!(
+            !s.ana.hello_certificate.contains_key(&s.peer),
+            "premissa: conexão nova"
+        );
+        assert!(
+            s.ana.known_peer_certificates.contains_key(&s.peer),
+            "premissa: certificado conhecido"
+        );
+
+        send_hellos(&mut s.ana, s.peer, 1);
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 1);
+    }
+
+    /// P31 (au5 a): a conversa pronta guarda o certificado do peer, para reconhecer um tombstone dele depois.
+    #[tokio::test]
+    async fn ready_remembers_the_peers_certificate() {
+        let mut s = live_peer_with(false, false, None);
+        let key_package = s.crypto.key_package().unwrap();
+
+        s.ana.on_key_package(s.peer, &key_package).unwrap();
+
+        assert!(s.ana.is_ready(&s.peer), "premissa");
+        assert!(s.ana.known_peer_certificates.contains_key(&s.peer));
+    }
+
+    /// P31 (au5 a): o certificado do peer também é guardado ao carregar a conversa no `Chat::open`; se o
+    /// tombstone chegou com o processo fechado e derrubou a conversa na reabertura, o `Hello` sem certificado
+    /// do revogado continua recusado.
+    #[tokio::test]
+    async fn a_revoked_contact_device_from_a_reopened_conversation_is_refused_without_certificate()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.db");
+        let bia_id = StandaloneIdentity::generate();
+        let bia_device = DeviceKey::generate();
+        let config = || NodeConfig {
+            mdns: false,
+            ..Default::default()
+        };
+        let mut chat = Chat::open(&bia_id, &bia_device, config(), &db, None).unwrap();
+        let owner = StandaloneIdentity::generate();
+        let (peer, _raw, invite) = add_device_with_invite(&mut chat, &owner);
+        let group_id = chat.conversations.get(&peer).unwrap().id();
+        chat.device.remember(&peer.to_string(), &group_id).unwrap();
+        drop(chat);
+        let crypto = CryptoDevice::open(
+            &bia_id,
+            &bia_device.public_key(),
+            &bia_device.nostr_public_key(),
+            &db,
+            1,
+            None,
+        )
+        .unwrap();
+        let revocation = owner.revoke_device(invite.certificate(), 2).unwrap();
+        crypto.store_revocation(&revocation).unwrap();
+
+        let mut reopened = Chat::open(&bia_id, &bia_device, config(), &db, None).unwrap();
+
+        assert!(!reopened.is_ready(&peer), "premissa: conversa derrubada");
+        assert!(
+            reopened.known_peer_certificates.contains_key(&peer),
+            "premissa: certificado guardado no open"
+        );
+        reopened.on_hello(peer, None, None, None).unwrap();
+        assert_eq!(key_packages_sent_to(&reopened, peer), 0);
     }
 
     /// Controle de (au5 a): um `Hello` sem certificado de uma chave de rede sem tombstone continua recebendo
@@ -7861,6 +8045,41 @@ mod tests {
         ana.on_hello(peer, None, None, None).unwrap();
 
         assert_eq!(key_packages_sent_to(&ana, peer), 1);
+    }
+
+    /// P31 (au5 a), anti-envenenamento: um contato confiável pode assinar um tombstone da identidade dele com
+    /// a chave de rede de um terceiro (a emissão não prova posse da chave de rede). Esse tombstone não pode
+    /// negar o `Hello` sem certificado do terceiro, de outra identidade.
+    #[tokio::test]
+    async fn a_trusted_contacts_tombstone_for_another_network_key_does_not_block_the_hello() {
+        let (id_a, mallory) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let mut keys = [DeviceKey::generate(), DeviceKey::generate()];
+        keys.sort_by_key(|key| key.peer_id());
+        let [victim, dev_a] = keys;
+        let mut ana = chat(&id_a, &dev_a);
+        ana.trust(mallory.id()).unwrap();
+        let signing = DeviceKey::generate();
+        let forged = mallory
+            .authorize_device(
+                &signing.public_key(),
+                &victim.public_key(),
+                &signing.nostr_public_key(),
+                1,
+            )
+            .unwrap();
+        let revocation = mallory.revoke_device(&forged, 2).unwrap();
+        ana.on_revocation(PeerId::random(), &revocation).unwrap();
+        assert!(
+            ana.is_revoked(&forged).unwrap(),
+            "premissa: tombstone aceito"
+        );
+
+        send_hellos(&mut ana, victim.peer_id(), 1);
+
+        assert_eq!(key_packages_sent_to(&ana, victim.peer_id()), 1);
     }
 
     /// Ana (maior Peer ID, aceita `owner`) com o tombstone de um device `owner` cuja chave de rede é `peer`,
@@ -7885,6 +8104,7 @@ mod tests {
             CryptoDevice::new(&owner, &dev_b.public_key(), &dev_b.nostr_public_key(), 3).unwrap();
         let peer = dev_b.peer_id();
         assert_eq!(live.certificate().network_peer_id(), peer);
+        assert_eq!(old.certificate().network_peer_id(), peer, "premissa");
         assert_ne!(old.certificate(), live.certificate(), "premissa: cert novo");
         assert!(ana.is_revoked(old.certificate()).unwrap(), "premissa");
         assert!(!ana.is_revoked(live.certificate()).unwrap(), "premissa");
@@ -7896,6 +8116,27 @@ mod tests {
     #[tokio::test]
     async fn a_recertified_device_gets_a_key_package_when_it_presents_its_live_certificate() {
         let (mut ana, live, peer) = ana_with_a_recertified_device(false);
+        let certificate = live.certificate().to_bytes();
+
+        ana.on_hello(peer, None, Some(certificate), None).unwrap();
+
+        assert_eq!(key_packages_sent_to(&ana, peer), 1);
+    }
+
+    /// Controla (au5 a): com o mapa `hello_certificate` cheio (64), o `Hello` que **traz** certificado vivo
+    /// não entra no mapa, mas é aceito como certificado apresentado nesta mensagem e recebe `KeyPackage`.
+    #[tokio::test]
+    async fn a_recertified_device_gets_a_key_package_when_its_live_certificate_finds_the_map_full()
+    {
+        let (mut ana, live, peer) = ana_with_a_recertified_device(false);
+        while ana.hello_certificate.len() < MAX_HELD_KEY_PACKAGES {
+            let filler = DeviceKey::generate().peer_id();
+            if filler != peer {
+                ana.hello_certificate
+                    .insert(filler, live.certificate().clone());
+            }
+        }
+        assert!(!ana.hello_certificate.contains_key(&peer), "premissa");
         let certificate = live.certificate().to_bytes();
 
         ana.on_hello(peer, None, Some(certificate), None).unwrap();
@@ -8270,6 +8511,32 @@ mod tests {
                 "revoked={revoked}"
             );
         }
+    }
+
+    /// P31 (au5 a): um `KeyPackage` em voo a um peer sem certificado não é reenviado depois que o tombstone
+    /// da própria identidade da qual a chave de rede faz parte chega.
+    #[tokio::test]
+    async fn a_failed_key_package_is_not_resent_to_a_revoked_own_device_after_the_tombstone() {
+        let mut s = own_peer(false);
+        s.ana.connected.insert(s.peer);
+        send_hellos(&mut s.ana, s.peer, 1);
+        let id = *s
+            .ana
+            .handshake
+            .iter()
+            .find(|(_, envelope)| matches!(envelope, Envelope::KeyPackage(_)))
+            .expect("premissa: o KeyPackage está em voo")
+            .0;
+        let revocation = s.owner.revoke_device(s.crypto.certificate(), 2).unwrap();
+        s.ana.on_revocation(PeerId::random(), &revocation).unwrap();
+        assert!(
+            s.ana.is_revoked(s.crypto.certificate()).unwrap(),
+            "premissa"
+        );
+
+        fail_send(&mut s.ana, s.peer, id);
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 1);
     }
 
     /// P31 (au5 b), lado de menor Peer ID: o `KeyPackage` do revogado é descartado, sem conversa, sem vaga

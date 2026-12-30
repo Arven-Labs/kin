@@ -270,16 +270,21 @@ impl CryptoDevice {
         self.0.provider.is_revoked(certificate)
     }
 
-    /// Existe tombstone gravado cuja chave de rede é a do `peer` (P31 au5 a)? O `PeerId` de um device
-    /// Ed25519 carrega a chave de rede; um Peer ID que não é desse formato (ex.: hash) devolve `false`.
-    /// **Não** prova que o device é revogado: o mesmo `peer` pode ter sido re-certificado com outro
-    /// `signing_key`/`nostr_key` e não estar revogado; quem chama decide (o `chat` usa só para recusar o
-    /// `Hello` sem certificado de device desconhecido). Linha inválida no store é erro (P31 bb).
-    pub fn is_network_key_revoked(&self, peer: &PeerId) -> Result<bool, Error> {
+    /// Existe tombstone gravado da **própria identidade** deste device cuja chave de rede é a do `peer`
+    /// (P31 au5 a)? O `PeerId` de um device Ed25519 carrega a chave de rede; um Peer ID que não é desse
+    /// formato (ex.: hash) devolve `false`. **Não** prova que o device é revogado: o mesmo `peer` pode ter
+    /// sido re-certificado com outro `signing_key`/`nostr_key` e não estar revogado; quem chama decide (o
+    /// `chat` usa só para recusar o `Hello` sem certificado de device desconhecido). Só a própria
+    /// identidade: um tombstone de contato confiável com uma `network_key` qualquer não pode negar o
+    /// `Hello` de um peer alheio (o certificado do contato, se conhecido, é conferido por `is_revoked`
+    /// completo). Linha inválida no store é erro (P31 bb).
+    pub fn is_own_network_key_revoked(&self, peer: &PeerId) -> Result<bool, Error> {
         let Some(network) = ed25519_bytes_of_peer_id(peer) else {
             return Ok(false);
         };
-        self.0.provider.has_revocation_for_network_key(&network)
+        self.0
+            .provider
+            .has_revocation_for_network_key(&self.0.identity, &network)
     }
 
     /// Este certificado é um v3 (da mestra) de uma identidade que já foi aceita em regime v4? É o trinco
@@ -448,24 +453,50 @@ mod tests {
         }
     }
 
-    /// P31 (au5 a): a chave de rede de um Peer ID Ed25519 conhece o tombstone; outro Peer ID (inclusive um
-    /// aleatório sem chave Ed25519 decodificável) não.
+    /// P31 (au5 a): a chave de rede de um Peer ID Ed25519 conhece o tombstone da própria identidade;
+    /// outro Peer ID (inclusive um aleatório sem chave Ed25519 decodificável) não. Um tombstone de outra
+    /// identidade com a mesma chave de rede não conta.
     #[test]
-    fn is_network_key_revoked_matches_the_devices_peer_id_only() {
+    fn is_own_network_key_revoked_matches_the_devices_peer_id_only() {
         let owner = StandaloneIdentity::generate();
+        let other_owner = StandaloneIdentity::generate();
         let key = DeviceKey::generate();
         let device =
             CryptoDevice::new(&owner, &key.public_key(), &key.nostr_public_key(), 1).unwrap();
         let revocation = owner.revoke_device(device.certificate(), 2).unwrap();
         device.store_revocation(&revocation).unwrap();
 
-        assert!(device.is_network_key_revoked(&key.peer_id()).unwrap());
+        assert!(device.is_own_network_key_revoked(&key.peer_id()).unwrap());
         assert!(
             !device
-                .is_network_key_revoked(&DeviceKey::generate().peer_id())
+                .is_own_network_key_revoked(&DeviceKey::generate().peer_id())
                 .unwrap()
         );
-        assert!(!device.is_network_key_revoked(&PeerId::random()).unwrap());
+        assert!(
+            !device
+                .is_own_network_key_revoked(&PeerId::random())
+                .unwrap()
+        );
+
+        // Outra identidade também pode assinar um tombstone com a mesma chave de rede; para um device de
+        // uma terceira identidade, isso não é tombstone da própria identidade.
+        let third_owner = StandaloneIdentity::generate();
+        let third =
+            CryptoDevice::new(&third_owner, &key.public_key(), &key.nostr_public_key(), 1).unwrap();
+        let forged = other_owner
+            .authorize_device(
+                &key.public_key(),
+                &key.public_key(),
+                &key.nostr_public_key(),
+                1,
+            )
+            .unwrap();
+        let forged_revocation = other_owner.revoke_device(&forged, 2).unwrap();
+        third.store_revocation(&forged_revocation).unwrap();
+        assert!(
+            !third.is_own_network_key_revoked(&key.peer_id()).unwrap(),
+            "tombstone de outra identidade não bate por network_key"
+        );
 
         // Peer ID em multihash identidade com o protobuf da mesma chave em ordem não canônica: o parse
         // decodifica a chave, mas o roundtrip não confere com o Peer ID; não vira tombstone.
@@ -482,7 +513,7 @@ mod tests {
         multihash.extend_from_slice(&reordered);
         let noncanonical = PeerId::from_bytes(&multihash).unwrap();
         assert_ne!(noncanonical, key.peer_id(), "premissa");
-        assert!(!device.is_network_key_revoked(&noncanonical).unwrap());
+        assert!(!device.is_own_network_key_revoked(&noncanonical).unwrap());
     }
 
     #[test]
