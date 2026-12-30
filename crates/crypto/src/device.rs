@@ -378,7 +378,7 @@ pub(crate) fn ensure_signer_pair(
         return Err(Error::SignerKeyMismatch);
     }
     let public = public_key_from_ed25519(signer.public()).map_err(|_| Error::SignerKeyMismatch)?;
-    let signature = signer.sign(PROBE).map_err(|_| Error::SignerKeyMismatch)?;
+    let signature = signer.sign(PROBE).map_err(Error::mls)?;
     if !public.verify(PROBE, &signature) {
         return Err(Error::SignerKeyMismatch);
     }
