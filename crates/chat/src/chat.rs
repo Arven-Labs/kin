@@ -2602,10 +2602,11 @@ impl Chat {
             }
             introduced = true;
         }
-        // P31 (au5 b): o certificado apresentado nesta conexão é recusado: nem token, nem pedido, nem
+        // P31 (au5 b): o certificado apresentado nesta conexão é recusado; P31 (au5 a): sem certificado, um
+        // peer desconhecido cuja chave de rede tem tombstone também é ignorado: nem token, nem pedido, nem
         // `NotAdmitted`, nem `KeyPackage`. O `lost_state` fica: com uma conversa viva, ele é o que segura a
         // fila.
-        if self.presented_refused(&peer)? {
+        if self.presented_refused(&peer)? || self.refused_without_certificate(&peer)? {
             self.held_key_packages.remove(&peer);
             return Ok(());
         }
@@ -2761,6 +2762,20 @@ impl Chat {
         }
     }
 
+    /// P31 (au5 a): um `Hello` sem certificado de um peer desconhecido cuja chave de rede tem tombstone
+    /// gravado não recebe `KeyPackage` nem abre conversa. Sem certificado só há o Peer ID (a chave de rede):
+    /// se a tabela de tombstones tem uma linha para ela, o device pode ser o revogado. Um device
+    /// re-certificado com a mesma chave de rede continua admitido quando apresenta o certificado vivo
+    /// (`hello_certificate`) ou quando é conhecido (`knows`: conversa, `expected`, `household`,
+    /// `contact_devices` ou `dialed`; os limites de `dialed` e do peer em recuperação ficam como lá).
+    /// Erro de leitura do store sobe (falha fechada).
+    fn refused_without_certificate(&self, peer: &PeerId) -> Result<bool, Error> {
+        if self.hello_certificate.contains_key(peer) || self.knows(peer) {
+            return Ok(false);
+        }
+        Ok(self.device.is_network_key_revoked(peer)?)
+    }
+
     /// O `Hello` de `peer` trouxe `token`. Se é de um convite meu ainda vivo: quem **já é contato** (já tem
     /// conversa) gasta o token na hora, porque `ready` não vai rodar de novo para ele e o link ficaria
     /// vivo (auditoria, baixo 1); quem não é fica admitido até a conversa nascer, quando o token é gasto
@@ -2784,14 +2799,15 @@ impl Chat {
     }
 
     /// `peer` pode abrir conversa comigo? Nunca, se o certificado que ele apresentou nesta conexão foi
-    /// revogado ou é v3 de identidade já em v4 (P31 au5 b; com o mapa de 64 cheio ele não é guardado). Senão:
+    /// revogado ou é v3 de identidade já em v4 (P31 au5 b; com o mapa de 64 cheio ele não é guardado), nem
+    /// se, sem certificado, o Peer ID é desconhecido e tem tombstone pela chave de rede (P31 au5 a). Senão:
     /// sem a exigência, sempre. Com ela, só quem já tem conversa, quem
     /// eu discei (por convite ou por `dial` com Peer ID fixado), os devices de uma identidade confiável
     /// (por lista ou pelo certificado autenticado do `Hello`: a minha identidade e as aceitas por `trust`),
     /// ou quem apresentou um token que **ainda** está vivo (outro peer pode tê-lo gastado ou eu o ter
     /// revogado desde o `Hello`).
     fn admits(&self, peer: &PeerId) -> Result<bool, Error> {
-        if self.presented_refused(peer)? {
+        if self.presented_refused(peer)? || self.refused_without_certificate(peer)? {
             return Ok(false);
         }
         if !self.require_invite
@@ -7828,6 +7844,11 @@ mod tests {
         ana.on_hello(peer, None, None, None).unwrap();
 
         assert_eq!(key_packages_sent_to(&ana, peer), 0);
+        assert_eq!(
+            not_admitted(&events(&mut ana), peer),
+            0,
+            "recusa em silêncio"
+        );
     }
 
     /// Controle de (au5 a): um `Hello` sem certificado de uma chave de rede sem tombstone continua recebendo
