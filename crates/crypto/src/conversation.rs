@@ -314,9 +314,16 @@ impl Conversation {
 
     /// Efetiva as propostas guardadas num commit para os outros membros, que o aplicam com
     /// [`Self::decrypt`]. Só o committer (P9): sem isso, dois lados poderiam commitar da mesma época.
+    /// As propostas `Update` guardadas são reconferidas aqui (P31 aq): um tombstone ou o trinco v4 que
+    /// chegue entre o ingest e o commit também recusa antes de a época andar.
     pub fn commit_pending(&mut self) -> Result<Vec<u8>, Error> {
         if !self.is_committer() {
             return Err(Error::NotCommitter);
+        }
+        for proposal in self.group.pending_proposals() {
+            if let Proposal::Update(update) = proposal.proposal() {
+                self.verify_continuity(update.leaf_node(), proposal.sender())?;
+            }
         }
         let inner = &self.device.0;
         let (commit, _welcome, _) = self
