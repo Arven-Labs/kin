@@ -402,6 +402,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn signer_pair_with_a_malformed_public_key_is_refused() {
+        let valid = SignatureKeyPair::new(SignatureScheme::ED25519).unwrap();
+        let malformed = SignatureKeyPair::from_raw(
+            SignatureScheme::ED25519,
+            valid.private().to_vec(),
+            vec![0u8; 31],
+        );
+        assert!(matches!(
+            ensure_signer_pair(&malformed),
+            Err(Error::SignerKeyMismatch)
+        ));
+    }
+
+    #[test]
     fn key_package_certificate_extracts_the_leaf_certificate_and_checks_its_key() {
         let identity = StandaloneIdentity::generate();
         let key = DeviceKey::generate();
