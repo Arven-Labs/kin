@@ -261,13 +261,14 @@ fn request_at_refusal(error: &kin_crypto::Error) -> bool {
 /// Device novo: grava `primary.id`, abre (ou cria) o `device.key` e o `mls.sqlite` pendente e devolve o
 /// pedido guardado. Repetir devolve o mesmo pedido até vencer (ADR 0019).
 ///
-/// P45: nas recusas de estado determinísticas (`AlreadyPaired`/`IncompleteDeviceState`/`SignerKeyMismatch`
-/// em `PendingDevice::open`; `DeviceMismatch`/`Error::Identity` em `request_at`), o `primary.id` e o
-/// `device.key` criados por esta chamada são apagados pelo guard. Erro de banco/armazenamento nessas
-/// etapas **mantém** as chaves criadas, como no P31 (e): o `mls.sqlite` pode ter recebido estado que as
-/// referencia (um `Storage` do `request_at` pode ser commit ambíguo). `db.key` e `mls.sqlite` criados
-/// aqui não são apagados em nenhum caso (limite): uma recusa depois de criados pode deixar um estado
-/// parcial que a abertura normal do `kin` recusa até um `--data-dir` novo.
+/// P45: falha ao carregar/criar o `device.key` e falha em `open_db_key` apagam o `primary.id`/`device.key`
+/// criados por esta chamada. Em `PendingDevice::open` e `request_at`, só as recusas de estado
+/// determinísticas (`AlreadyPaired`/`IncompleteDeviceState`/`SignerKeyMismatch` em `open`;
+/// `DeviceMismatch`/`Error::Identity` em `request_at`) apagam; qualquer outro erro dessas duas etapas
+/// (banco/armazenamento) **mantém** as chaves criadas, como no P31 (e), porque o `mls.sqlite` pode ter
+/// recebido estado que as referencia (um `Storage` do `request_at` pode ser commit ambíguo). `db.key` e
+/// `mls.sqlite` criados aqui não são apagados em nenhum caso (limite): uma recusa depois de criados pode
+/// deixar um estado parcial que a abertura normal do `kin` recusa até um `--data-dir` novo.
 pub fn request(
     dir: &Path,
     identity: &IdentityId,
@@ -306,9 +307,11 @@ pub fn request(
             crate::keys::CreatedFile::capture(&primary_path)
         }
     };
-    // P45: o guard apaga o `primary.id`/`device.key` que esta chamada criou (e nada preexistente) nas
-    // recusas de estado; `keep` no sucesso e em erro de banco/armazenamento (como `chat_open_refusal` do
-    // P31 (e)). `db.key`/`mls.sqlite` criados aqui ficam (limite declarado na docstring).
+    // P45: o guard apaga o `primary.id`/`device.key` que esta chamada criou (e nada preexistente) ao falhar
+    // em `load_or_create_device_created`/`open_db_key` e nas recusas de estado de
+    // `PendingDevice::open`/`request_at` (`pending_open_refusal`/`request_at_refusal`); `keep` no sucesso e
+    // em qualquer outro erro dessas duas etapas (banco/armazenamento, como `chat_open_refusal` do P31 (e)).
+    // `db.key`/`mls.sqlite` criados aqui ficam (limite declarado na docstring).
     let mut created_guard = crate::keys::CreatedKeyGuard::new([primary_created]);
     let (device, device_created) =
         crate::keys::load_or_create_device_created(&dir.join("device.key"), passphrase, params)
@@ -1106,7 +1109,9 @@ mod tests {
     }
 
     /// Classificação dos erros que limpam ou mantêm as chaves criadas (P45): o mapeamento puro é o
-    /// contrato; o caminho real de `AlreadyPaired`/`DeviceMismatch` é provado nos testes de `request`.
+    /// contrato; o caminho real de `AlreadyPaired`/`DeviceMismatch` é provado nos testes de `request`. O
+    /// ramo `keep` do `request_at` em `Storage` não tem injetor sem costura; fica provado só por este
+    /// mapeamento (limite registrado no PENDING).
     #[test]
     fn the_cleanup_policy_keeps_the_keys_on_storage_and_db_errors() {
         use kin_crypto::Error as CryptoError;

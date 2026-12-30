@@ -552,7 +552,8 @@ pub(crate) struct CreatedFile {
 
 impl CreatedFile {
     /// Só para arquivo que esta chamada **acabou de criar** por operação exclusiva (o chamador garante;
-    /// P45): capturar um arquivo preexistente faria o guard apagá-lo. `None` se não é arquivo regular.
+    /// P45): capturar um arquivo preexistente faria o guard apagá-lo. `None` se o caminho não existe, não
+    /// é arquivo regular ou o metadado não pode ser lido.
     pub(crate) fn capture(path: &Path) -> Option<Self> {
         use std::os::unix::fs::MetadataExt as _;
         let meta = std::fs::symlink_metadata(path).ok()?;
