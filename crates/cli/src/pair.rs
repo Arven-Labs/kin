@@ -276,7 +276,10 @@ pub fn request(
     params: KdfParams,
     now: u64,
 ) -> Result<RequestShown, String> {
-    // Diretório de primário ou de mestra nunca vira device pareado (e aqui não se cria nada nele).
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let _lock = crate::keys::lock_dir(dir).map_err(|e| e.to_string())?;
+    // Diretório de primário ou de mestra nunca vira device pareado. A conferência vem DEPOIS da trava:
+    // um `kin` concorrente pode criar `identity.key`/`authority.key` entre a leitura e a escrita.
     for name in ["authority.key", "authority.cert", "identity.key"] {
         if dir
             .join(name)
@@ -288,7 +291,6 @@ pub fn request(
             ));
         }
     }
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     // A identidade esperada vem de fora de banda e é gravada ANTES do pedido; trocar de primário num
     // diretório que já tem uma é erro (apague o diretório), nunca sobrescrita silenciosa.
     let primary_path = dir.join(PRIMARY_ID_FILE);
@@ -338,6 +340,7 @@ pub fn request(
             return Err(error.to_string());
         }
     };
+    crate::keys::run_test_hook();
     created_guard.keep();
     Ok(RequestShown {
         identity: identity.to_base58(),
@@ -390,6 +393,18 @@ pub fn accept(
     passphrase: Option<&[u8]>,
     now: u64,
 ) -> Result<IdentityId, String> {
+    let _lock = match crate::keys::lock_dir(dir) {
+        Ok(lock) => lock,
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Err(format!(
+                "falta {PRIMARY_ID_FILE} neste --data-dir: rode `kin pair request` antes"
+            ));
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     // Tudo o que não precisa do banco é conferido antes de abri-lo (abrir cria o arquivo se faltar).
     let expected = read_primary_id(dir)?.ok_or(format!(
         "falta {PRIMARY_ID_FILE} neste --data-dir: rode `kin pair request` antes"
@@ -405,6 +420,7 @@ pub fn accept(
     pending
         .install_certificate_at(&device, &certificate, &expected, now)
         .map_err(|e| e.to_string())?;
+    crate::keys::run_test_hook();
     Ok(expected)
 }
 
@@ -509,6 +525,9 @@ mod tests {
     const NOW: u64 = 1_700_000_000;
     /// Prazo do pedido: 900 s (ADR 0019).
     const TTL: u64 = kin_crypto::PAIR_REQUEST_TTL_SECS;
+    /// Texto T1 do diretório ocupado (P31 (f)), copiado para prender mudança acidental.
+    const BUSY_TEXT: &str =
+        "outro comando do kin está usando este --data-dir; espere ele terminar e tente de novo";
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -1398,5 +1417,181 @@ mod tests {
         let link = answer(&primary, &shown.link, &shown.sas, NOW).unwrap();
         assert!(accept(&new, &link, Some(b"senha errada"), NOW).is_err());
         accept(&new, &link, Some(PASS), NOW).unwrap();
+    }
+
+    // ---- P31 (f): trava de diretório entre processos ----
+
+    #[test]
+    fn a_request_refuses_while_another_command_holds_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = kin_identity::StandaloneIdentity::generate().id();
+        let held = crate::keys::lock_dir(dir.path()).unwrap();
+
+        let result = request(dir.path(), &identity, Some(PASS), KdfParams::MIN, NOW);
+
+        assert!(
+            result.is_err(),
+            "pair request rodou enquanto outro processo tinha a trava"
+        );
+        assert_eq!(result.unwrap_err(), BUSY_TEXT);
+        for name in [PRIMARY_ID_FILE, "device.key", crate::keys::DB_KEY_FILE] {
+            assert!(
+                !dir.path().join(name).exists(),
+                "{name} foi criado sob a trava"
+            );
+        }
+        drop(held);
+        request(dir.path(), &identity, Some(PASS), KdfParams::MIN, NOW).unwrap();
+    }
+
+    #[test]
+    fn an_accept_refuses_while_another_command_holds_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let (primary, identity) = primary_in(root.path());
+        let new = root.path().join("new");
+        let shown = ask(&new, &identity, NOW).unwrap();
+        let link = answer(&primary, &shown.link, &shown.sas, NOW).unwrap();
+        let held = crate::keys::lock_dir(&new).unwrap();
+
+        let result = accept(&new, &link, Some(PASS), NOW);
+
+        assert!(
+            result.is_err(),
+            "pair accept rodou enquanto outro processo tinha a trava"
+        );
+        assert_eq!(result.unwrap_err(), BUSY_TEXT);
+        drop(held);
+        accept(&new, &link, Some(PASS), NOW).unwrap();
+    }
+
+    /// A guarda que recusa diretório de primário/mestra vem DEPOIS da trava: com o diretório travado, o
+    /// erro é o de ocupado, não o de "tem identity.key".
+    #[test]
+    fn a_request_checks_the_lock_before_refusing_a_primary_or_master_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let master = dir.path().join("master");
+        std::fs::create_dir_all(&master).unwrap();
+        kin_identity::StandaloneIdentity::generate()
+            .save(&master.join("identity.key"))
+            .unwrap();
+        let identity = kin_identity::StandaloneIdentity::generate().id();
+        let held = crate::keys::lock_dir(&master).unwrap();
+
+        let result = request(&master, &identity, Some(PASS), KdfParams::MIN, NOW);
+
+        assert!(
+            result.is_err(),
+            "pair request passou com o diretório travado"
+        );
+        assert_eq!(result.unwrap_err(), BUSY_TEXT);
+        drop(held);
+        assert!(
+            request(&master, &identity, Some(PASS), KdfParams::MIN, NOW).is_err(),
+            "diretório de mestra devia ser recusado"
+        );
+        assert!(!master.join("device.key").exists());
+    }
+
+    #[test]
+    fn a_request_keeps_the_lock_through_the_request() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let identity = kin_identity::StandaloneIdentity::generate().id();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            crate::keys::set_test_hook(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            request(&path, &identity, Some(PASS), KdfParams::MIN, NOW)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        });
+        if let Err(e) = entered_rx.recv_timeout(Duration::from_secs(10)) {
+            let _ = release_tx.send(());
+            let _ = handle.join();
+            panic!("pair request não chegou ao ponto de pausa: {e}");
+        }
+
+        let busy = crate::keys::lock_dir(dir.path());
+        let _ = release_tx.send(());
+        let result = handle.join().expect("a thread de pair request caiu");
+
+        assert!(
+            busy.is_err(),
+            "pair request soltou a trava antes da 1ª escrita"
+        );
+        assert_eq!(
+            busy.err().expect("o 2º lock devia falhar").to_string(),
+            BUSY_TEXT
+        );
+        result.expect("pair request devia terminar");
+    }
+
+    #[test]
+    fn an_accept_keeps_the_lock_through_the_installation() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let (primary, identity) = primary_in(root.path());
+        let new = root.path().join("new");
+        let shown = ask(&new, &identity, NOW).unwrap();
+        let link = answer(&primary, &shown.link, &shown.sas, NOW).unwrap();
+        let new_thread = new.clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            crate::keys::set_test_hook(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            accept(&new_thread, &link, Some(PASS), NOW)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        });
+        if let Err(e) = entered_rx.recv_timeout(Duration::from_secs(10)) {
+            let _ = release_tx.send(());
+            let _ = handle.join();
+            panic!("pair accept não chegou ao ponto de pausa: {e}");
+        }
+
+        let busy = crate::keys::lock_dir(&new);
+        let _ = release_tx.send(());
+        let result = handle.join().expect("a thread de pair accept caiu");
+
+        assert!(
+            busy.is_err(),
+            "pair accept soltou a trava antes de instalar o certificado"
+        );
+        assert_eq!(
+            busy.err().expect("o 2º lock devia falhar").to_string(),
+            BUSY_TEXT
+        );
+        result.expect("pair accept devia terminar");
+    }
+
+    #[test]
+    fn an_accept_refuses_a_regular_file_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("arquivo");
+        std::fs::write(&file, b"x").unwrap();
+        let err = accept(&file, "lixo", Some(PASS), NOW).unwrap_err();
+        assert!(!err.contains(PRIMARY_ID_FILE), "{err}");
+    }
+
+    #[test]
+    fn accept_with_a_missing_directory_gives_the_domain_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("sumiu");
+        let err = accept(&missing, "lixo", Some(PASS), NOW).unwrap_err();
+        assert_eq!(
+            err,
+            format!("falta {PRIMARY_ID_FILE} neste --data-dir: rode `kin pair request` antes")
+        );
     }
 }
