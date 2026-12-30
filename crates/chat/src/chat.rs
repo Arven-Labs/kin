@@ -2763,12 +2763,13 @@ impl Chat {
     }
 
     /// P31 (au5 a): um `Hello` sem certificado de um peer desconhecido cuja chave de rede tem tombstone
-    /// gravado não recebe `KeyPackage` nem abre conversa. Sem certificado só há o Peer ID (a chave de rede):
-    /// se a tabela de tombstones tem uma linha para ela, o device pode ser o revogado. Um device
+    /// gravado não recebe `KeyPackage` nem gera pedido/evento. Sem certificado só há o Peer ID (a chave de
+    /// rede): se a tabela de tombstones tem uma linha para ela, o device pode ser o revogado. Um device
     /// re-certificado com a mesma chave de rede continua admitido quando apresenta o certificado vivo
     /// (`hello_certificate`) ou quando é conhecido (`knows`: conversa, `expected`, `household`,
     /// `contact_devices` ou `dialed`; os limites de `dialed` e do peer em recuperação ficam como lá).
-    /// Erro de leitura do store sobe (falha fechada).
+    /// Erro de leitura do store sobe (falha fechada). O `on_key_package` não usa esta recusa: o
+    /// `KeyPackage` do revogado segue o caminho de sempre (recusa `Revoked`, `refused_key_packages`).
     fn refused_without_certificate(&self, peer: &PeerId) -> Result<bool, Error> {
         if self.hello_certificate.contains_key(peer) || self.knows(peer) {
             return Ok(false);
@@ -2799,15 +2800,14 @@ impl Chat {
     }
 
     /// `peer` pode abrir conversa comigo? Nunca, se o certificado que ele apresentou nesta conexão foi
-    /// revogado ou é v3 de identidade já em v4 (P31 au5 b; com o mapa de 64 cheio ele não é guardado), nem
-    /// se, sem certificado, o Peer ID é desconhecido e tem tombstone pela chave de rede (P31 au5 a). Senão:
+    /// revogado ou é v3 de identidade já em v4 (P31 au5 b; com o mapa de 64 cheio ele não é guardado). Senão:
     /// sem a exigência, sempre. Com ela, só quem já tem conversa, quem
     /// eu discei (por convite ou por `dial` com Peer ID fixado), os devices de uma identidade confiável
     /// (por lista ou pelo certificado autenticado do `Hello`: a minha identidade e as aceitas por `trust`),
     /// ou quem apresentou um token que **ainda** está vivo (outro peer pode tê-lo gastado ou eu o ter
     /// revogado desde o `Hello`).
     fn admits(&self, peer: &PeerId) -> Result<bool, Error> {
-        if self.presented_refused(peer)? || self.refused_without_certificate(peer)? {
+        if self.presented_refused(peer)? {
             return Ok(false);
         }
         if !self.require_invite
@@ -7916,31 +7916,6 @@ mod tests {
         ana.on_hello(peer, None, None, None).unwrap();
 
         assert_eq!(key_packages_sent_to(&ana, peer), 1);
-    }
-
-    /// P31 (au5 a): o `KeyPackage` de um device revogado sem certificado também não abre grupo no lado de
-    /// menor Peer ID: fica guardado (pode ser de um device re-certificado que ainda vai mandar o `Hello`
-    /// vivo) e nenhum grupo é criado.
-    #[tokio::test]
-    async fn a_key_package_from_a_revoked_device_without_certificate_is_held_without_a_group() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("ana.db");
-        let mut s = live_peer_with(false, false, Some(&db));
-        revoke_live(&mut s.ana, &s.owner, &s.crypto);
-        let key_package = s.crypto.key_package().unwrap();
-        assert!(!s.ana.knows(&s.peer), "premissa: device desconhecido");
-
-        let result = s.ana.on_key_package(s.peer, &key_package);
-
-        assert!(result.is_ok(), "{result:?}");
-        assert!(s.ana.held_key_packages.contains_key(&s.peer), "premissa");
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        let rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM openmls_group_data", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(rows, 0);
     }
 
     /// P31 (au5 b): Ana, que aceita `owner`, e o device `peer` de `owner`, já conectado. `crypto` é o
