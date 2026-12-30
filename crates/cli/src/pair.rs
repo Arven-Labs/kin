@@ -864,6 +864,162 @@ mod tests {
         assert!(ask(&new, &identity, NOW).is_err());
     }
 
+    // ---- P45: arquivos criados em `request` não ficam na recusa posterior ----
+
+    /// `open_db_key` recusa depois de `primary.id` e `device.key` criados: os dois somem (P45).
+    #[test]
+    fn a_refused_request_removes_the_primary_id_and_device_key_it_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, identity) = primary_in(dir.path());
+        let new = dir.path().join("new");
+        std::fs::create_dir_all(&new).unwrap();
+        // `db.key` de outra senha: `open_db_key` recusa ao carregá-lo, depois das duas gravações.
+        kin_identity::DbKey::generate()
+            .save_sealed(
+                &new.join("db.key"),
+                b"senha de outra execucao",
+                KdfParams::MIN,
+            )
+            .unwrap();
+        let err = ask(&new, &identity, NOW).unwrap_err();
+        assert!(!err.is_empty(), "erro vazio");
+        assert!(
+            !new.join("device.key").exists(),
+            "deixou o device.key criado nesta chamada depois da recusa"
+        );
+        assert!(
+            !new.join(PRIMARY_ID_FILE).exists(),
+            "deixou o primary.id criado nesta chamada depois da recusa"
+        );
+        assert!(new.join("db.key").exists(), "apagou o db.key preexistente");
+    }
+
+    /// Falha ao carregar o `device.key` (aqui, um diretório no lugar do arquivo): o `primary.id` criado
+    /// antes some e o caminho alheio fica (P45).
+    #[test]
+    fn a_request_that_fails_to_load_the_device_key_removes_the_primary_id_it_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, identity) = primary_in(dir.path());
+        let new = dir.path().join("new");
+        std::fs::create_dir_all(new.join("device.key")).unwrap();
+        assert!(ask(&new, &identity, NOW).is_err());
+        assert!(
+            !new.join(PRIMARY_ID_FILE).exists(),
+            "deixou o primary.id criado antes da falha ao carregar o device.key"
+        );
+        assert!(
+            new.join("device.key").is_dir(),
+            "mexeu no caminho que não era um arquivo criado por esta chamada"
+        );
+    }
+
+    /// Recusa de estado no `PendingDevice::open` (`AlreadyPaired`): o `device.key` novo some e o
+    /// `primary.id` que já existia fica (P45).
+    #[test]
+    fn a_refused_request_removes_the_new_device_key_and_keeps_the_existing_primary_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (primary, identity) = primary_in(dir.path());
+        let new = dir.path().join("new");
+        let shown = ask(&new, &identity, NOW).unwrap();
+        let link = answer(&primary, &shown.link, &shown.sas, NOW).unwrap();
+        accept(&new, &link, Some(PASS), NOW).unwrap();
+        std::fs::remove_file(new.join("device.key")).unwrap();
+        let err = ask(&new, &identity, NOW).unwrap_err();
+        assert!(err.contains("já tem certificado"), "erro inesperado: {err}");
+        assert!(
+            !new.join("device.key").exists(),
+            "deixou o device.key novo criado nesta chamada depois da recusa"
+        );
+        assert!(
+            new.join(PRIMARY_ID_FILE).exists(),
+            "apagou o primary.id que já existia"
+        );
+    }
+
+    /// Recusa do `request_at` (`DeviceMismatch` com pedido guardado de outro `device.key`): o
+    /// `device.key` novo some; `primary.id` e `mls.sqlite` preexistentes ficam (P45).
+    #[test]
+    fn a_request_refused_by_a_stored_request_of_another_device_key_removes_the_new_device_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, identity) = primary_in(dir.path());
+        let new = dir.path().join("new");
+        ask(&new, &identity, NOW).unwrap();
+        std::fs::remove_file(new.join("device.key")).unwrap();
+        let err = ask(&new, &identity, NOW).unwrap_err();
+        assert!(
+            err.contains("outra chave de rede do device"),
+            "erro inesperado: {err}"
+        );
+        assert!(
+            !new.join("device.key").exists(),
+            "deixou o device.key novo criado nesta chamada depois da recusa"
+        );
+        assert!(
+            new.join(PRIMARY_ID_FILE).exists(),
+            "apagou o primary.id preexistente"
+        );
+        assert!(
+            new.join("mls.sqlite").exists(),
+            "apagou o mls.sqlite preexistente"
+        );
+    }
+
+    /// Controle: `device.key` e `primary.id` preexistentes não são apagados pela recusa; só o
+    /// `primary.id` que esta chamada criou some (P45).
+    #[test]
+    fn a_refused_request_keeps_the_device_key_and_primary_id_that_already_existed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, identity) = primary_in(dir.path());
+        // (a) ambos preexistentes
+        let new = dir.path().join("new");
+        std::fs::create_dir_all(&new).unwrap();
+        DeviceKey::generate()
+            .save_sealed(&new.join("device.key"), PASS, KdfParams::MIN)
+            .unwrap();
+        let device_bytes = std::fs::read(new.join("device.key")).unwrap();
+        write_new_atomic(&new.join(PRIMARY_ID_FILE), identity.to_base58().as_bytes()).unwrap();
+        kin_identity::DbKey::generate()
+            .save_sealed(
+                &new.join("db.key"),
+                b"senha de outra execucao",
+                KdfParams::MIN,
+            )
+            .unwrap();
+        assert!(ask(&new, &identity, NOW).is_err());
+        assert_eq!(
+            std::fs::read(new.join("device.key")).unwrap(),
+            device_bytes,
+            "apagou ou trocou um device.key preexistente"
+        );
+        assert_eq!(
+            std::fs::read_to_string(new.join(PRIMARY_ID_FILE)).unwrap(),
+            identity.to_base58(),
+            "apagou ou trocou um primary.id preexistente"
+        );
+        // (b) só o device.key preexistia: o primary.id criado nesta chamada some, o device.key fica.
+        let only_device = dir.path().join("only_device");
+        std::fs::create_dir_all(&only_device).unwrap();
+        DeviceKey::generate()
+            .save_sealed(&only_device.join("device.key"), PASS, KdfParams::MIN)
+            .unwrap();
+        kin_identity::DbKey::generate()
+            .save_sealed(
+                &only_device.join("db.key"),
+                b"senha de outra execucao",
+                KdfParams::MIN,
+            )
+            .unwrap();
+        assert!(ask(&only_device, &identity, NOW).is_err());
+        assert!(
+            only_device.join("device.key").exists(),
+            "apagou o device.key preexistente"
+        );
+        assert!(
+            !only_device.join(PRIMARY_ID_FILE).exists(),
+            "deixou o primary.id que esta chamada criou"
+        );
+    }
+
     // ---- answer (primário) ----
 
     #[test]
