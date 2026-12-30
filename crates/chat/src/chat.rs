@@ -2770,11 +2770,7 @@ impl Chat {
     /// (re-certificação); novo só entra se houver vaga. Cheio, o `Hello` sem certificado seguinte não tem
     /// este certificado para conferir (limite escrito no PENDING).
     fn remember_known_certificate(&mut self, peer: PeerId, certificate: DeviceCertificate) {
-        if self.known_peer_certificates.contains_key(&peer)
-            || self.known_peer_certificates.len() < MAX_HELD_KEY_PACKAGES
-        {
-            self.known_peer_certificates.insert(peer, certificate);
-        }
+        self.known_peer_certificates.insert(peer, certificate);
     }
 
     /// O certificado que `peer` apresentou nesta conexão é recusado: tem tombstone (P31 au5 b) ou é v3 de
