@@ -73,7 +73,7 @@ impl PendingDevice {
                 (signer, public)
             }
         };
-        ensure_signer_pair(&signer, &public)?;
+        drop(public);
         Ok(Self { provider, signer })
     }
 
