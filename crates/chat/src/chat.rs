@@ -7806,11 +7806,8 @@ mod tests {
 
     /// P31 (au3): a recusa do `Hello` COM certificado revogado não depende do portão. Com `require_invite`
     /// desligado (o portão não recusaria por "sem identidade"), o device revogado também não recebe
-    /// `KeyPackage`. Limite aberto, sem teste (PENDING P31 au5 a): numa conexão nova, um `Hello` SEM
-    /// certificado ainda recebe (não dá para saber qual device é) com o portão desligado, ou ligado e o device
-    /// em `knows` só por `dialed`. Na mesma conexão do certificado está fechado (P31 au5 b). Listado e
-    /// `expected` estão fechados (P31 au5 c, d), exceto o peer em recuperação (P9 c), que mantém o pino até
-    /// `RECOVERING_TTL`.
+    /// `KeyPackage`. Na mesma conexão do certificado está fechado (P31 au5 b). Listado e `expected` estão
+    /// fechados (P31 au5 c, d), exceto o peer em recuperação (P9 c), que mantém o pino até `RECOVERING_TTL`.
     #[tokio::test]
     async fn a_hello_from_a_revoked_device_gets_no_key_package_with_the_gate_off() {
         let (mut ana, peer, certificate) = ana_and_hello_certificate(false, true);
@@ -7818,6 +7815,111 @@ mod tests {
         ana.on_hello(peer, None, Some(certificate), None).unwrap();
 
         assert_eq!(key_packages_sent_to(&ana, peer), 0);
+    }
+
+    /// P31 (au5 a): um device revogado desconhecido que manda `Hello` sem certificado com o portão desligado
+    /// não recebe `KeyPackage`: o Peer ID da chave de rede bate com um tombstone gravado.
+    #[tokio::test]
+    async fn a_hello_without_certificate_from_a_revoked_unknown_device_gets_no_key_package_with_the_gate_off()
+     {
+        let (mut ana, peer, _) = ana_and_hello_certificate(false, true);
+        assert!(!ana.knows(&peer), "premissa: device desconhecido");
+
+        ana.on_hello(peer, None, None, None).unwrap();
+
+        assert_eq!(key_packages_sent_to(&ana, peer), 0);
+    }
+
+    /// Controle de (au5 a): um `Hello` sem certificado de uma chave de rede sem tombstone continua recebendo
+    /// `KeyPackage` com o portão desligado.
+    #[tokio::test]
+    async fn a_hello_without_certificate_from_a_device_without_a_tombstone_gets_a_key_package_with_the_gate_off()
+     {
+        let (mut ana, peer, _) = ana_and_hello_certificate(false, false);
+
+        ana.on_hello(peer, None, None, None).unwrap();
+
+        assert_eq!(key_packages_sent_to(&ana, peer), 1);
+    }
+
+    /// Ana (maior Peer ID, aceita `owner`) com o tombstone de um device `owner` cuja chave de rede é `peer`,
+    /// e o mesmo device re-certificado (outro `signing_key`, mesma chave de rede). Devolve também o
+    /// `CryptoDevice` vivo novo (premissas conferidas).
+    fn ana_with_a_recertified_device(require_invite: bool) -> (Chat, CryptoDevice, PeerId) {
+        let (id_a, owner) = (
+            StandaloneIdentity::generate(),
+            StandaloneIdentity::generate(),
+        );
+        let mut keys = [DeviceKey::generate(), DeviceKey::generate()];
+        keys.sort_by_key(|key| key.peer_id());
+        let [dev_b, dev_a] = keys;
+        let mut ana = chat(&id_a, &dev_a);
+        ana.set_require_invite(require_invite);
+        ana.trust(owner.id()).unwrap();
+        let old =
+            CryptoDevice::new(&owner, &dev_b.public_key(), &dev_b.nostr_public_key(), 1).unwrap();
+        let revocation = owner.revoke_device(old.certificate(), 2).unwrap();
+        ana.device.store_revocation(&revocation).unwrap();
+        let live =
+            CryptoDevice::new(&owner, &dev_b.public_key(), &dev_b.nostr_public_key(), 3).unwrap();
+        let peer = dev_b.peer_id();
+        assert_eq!(live.certificate().network_peer_id(), peer);
+        assert_ne!(old.certificate(), live.certificate(), "premissa: cert novo");
+        assert!(ana.is_revoked(old.certificate()).unwrap(), "premissa");
+        assert!(!ana.is_revoked(live.certificate()).unwrap(), "premissa");
+        (ana, live, peer)
+    }
+
+    /// Controla (au5 a): um device re-certificado com a mesma chave de rede continua admitido quando
+    /// apresenta o certificado vivo, mesmo havendo tombstone do certificado antigo.
+    #[tokio::test]
+    async fn a_recertified_device_gets_a_key_package_when_it_presents_its_live_certificate() {
+        let (mut ana, live, peer) = ana_with_a_recertified_device(false);
+        let certificate = live.certificate().to_bytes();
+
+        ana.on_hello(peer, None, Some(certificate), None).unwrap();
+
+        assert_eq!(key_packages_sent_to(&ana, peer), 1);
+    }
+
+    /// Controla (au5 a): um device re-certificado que já é conhecido (na `household`) recebe `KeyPackage` com
+    /// o portão desligado mesmo mandando `Hello` sem certificado; o tombstone da chave de rede antiga não o
+    /// recusa.
+    #[tokio::test]
+    async fn a_recertified_device_known_in_the_household_gets_a_key_package_without_certificate() {
+        let (mut ana, live, peer) = ana_with_a_recertified_device(false);
+        ana.household
+            .insert(peer, Invite::new(live.certificate().clone(), Vec::new()));
+        assert!(ana.knows(&peer), "premissa: device conhecido");
+
+        ana.on_hello(peer, None, None, None).unwrap();
+
+        assert_eq!(key_packages_sent_to(&ana, peer), 1);
+    }
+
+    /// P31 (au5 a): o `KeyPackage` de um device revogado sem certificado também não abre grupo no lado de
+    /// menor Peer ID: fica guardado (pode ser de um device re-certificado que ainda vai mandar o `Hello`
+    /// vivo) e nenhum grupo é criado.
+    #[tokio::test]
+    async fn a_key_package_from_a_revoked_device_without_certificate_is_held_without_a_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ana.db");
+        let mut s = live_peer_with(false, false, Some(&db));
+        revoke_live(&mut s.ana, &s.owner, &s.crypto);
+        let key_package = s.crypto.key_package().unwrap();
+        assert!(!s.ana.knows(&s.peer), "premissa: device desconhecido");
+
+        let result = s.ana.on_key_package(s.peer, &key_package);
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(s.ana.held_key_packages.contains_key(&s.peer), "premissa");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM openmls_group_data", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 
     /// P31 (au5 b): Ana, que aceita `owner`, e o device `peer` de `owner`, já conectado. `crypto` é o
