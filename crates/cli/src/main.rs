@@ -505,6 +505,7 @@ fn chat_open_refusal(error: &Error) -> bool {
             | kin_crypto::Error::NotPaired
             | kin_crypto::Error::NotAuthorityIssued
             | kin_crypto::Error::PairingInProgress
+            | kin_crypto::Error::DbWrongKey
             | kin_crypto::Error::Identity(kin_identity::Error::InvalidCertificate)
             | kin_crypto::Error::Identity(kin_identity::Error::InvalidAuthorityCertificate)
     )
