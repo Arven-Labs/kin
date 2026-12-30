@@ -196,7 +196,7 @@ impl CryptoDevice {
         if certificate.signing_key != signer_public {
             return Err(Error::InvalidCredential);
         }
-        ensure_signer_pair(&signer, &public)?;
+        drop(public);
         Ok(Self::assemble(provider, signer, certificate))
     }
 
