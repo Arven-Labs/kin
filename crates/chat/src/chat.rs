@@ -2742,10 +2742,10 @@ impl Chat {
         }
         // Com pedido pendente ou aprovado, a identidade que o dono viu é a que vale: um 2º `Hello` com outro
         // certificado do mesmo Peer ID não a troca (P18 d, auditoria, baixo 1).
+        self.remember_known_certificate(peer, certificate.clone());
         if self.pending_approval.contains_key(&peer) || self.approved.contains(&peer) {
             return Ok(true);
         }
-        self.remember_known_certificate(peer, certificate.clone());
         if self.hello_certificate.contains_key(&peer)
             || self.hello_certificate.len() < MAX_HELD_KEY_PACKAGES
         {
