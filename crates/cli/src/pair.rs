@@ -304,7 +304,7 @@ pub fn request(
         None => {
             write_new_atomic(&primary_path, identity.to_base58().as_bytes())
                 .map_err(|e| format!("gravar {PRIMARY_ID_FILE}: {e}"))?;
-            crate::keys::CreatedFile::capture(&primary_path)
+            None
         }
     };
     // P45: o guard apaga o `primary.id`/`device.key` que esta chamada criou (e nada preexistente) ao falhar
