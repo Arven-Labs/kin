@@ -7819,6 +7819,52 @@ mod tests {
         assert_eq!(key_packages_sent_to(&ana, peers[0]), 1);
     }
 
+    /// P31 (au4): falha de storage ao gerar o `KeyPackage` não gasta uma das 8 tentativas do peer.
+    /// `openmls_key_packages` quebrado faz os 8 `Hello` falharem; restaurado o store, os 8 seguintes
+    /// recebem `KeyPackage` e o 9º é ignorado (o teto continua 8).
+    #[tokio::test]
+    async fn a_key_package_storage_failure_does_not_spend_the_hello_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ana.db");
+        let mut s = live_peer_with(false, true, Some(&db));
+        break_key_package_store(&db);
+
+        for round in 1..=MAX_HELLO_KEY_PACKAGES {
+            let err = s.ana.on_hello(s.peer, None, None, None).unwrap_err();
+            assert!(matches!(err, Error::Crypto(_)), "rodada {round}: {err:?}");
+        }
+        assert_eq!(
+            key_packages_sent_to(&s.ana, s.peer),
+            0,
+            "premissa: nada saiu com o store quebrado"
+        );
+
+        restore_key_package_store(&db);
+        send_hellos(&mut s.ana, s.peer, usize::from(MAX_HELLO_KEY_PACKAGES) + 1);
+
+        assert_eq!(
+            key_packages_sent_to(&s.ana, s.peer),
+            usize::from(MAX_HELLO_KEY_PACKAGES)
+        );
+    }
+
+    /// P31 (au4): quebra só a gravação de `KeyPackage` no store do MLS (o `key_package()` do openmls
+    /// grava a chave privada da invocação antes de devolver os bytes).
+    fn break_key_package_store(db: &Path) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER openmls_key_packages_broken BEFORE INSERT ON openmls_key_packages
+             BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+        )
+        .unwrap();
+    }
+
+    fn restore_key_package_store(db: &Path) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch("DROP TRIGGER openmls_key_packages_broken;")
+            .unwrap();
+    }
+
     /// Ana (maior Peer ID, aceita a identidade `owner`) e o `Hello` do device menor `peer`, com o certificado
     /// de `owner` (em bytes). Com `revoked`, Ana já tem o tombstone desse certificado (premissa conferida).
     fn ana_and_hello_certificate(require_invite: bool, revoked: bool) -> (Chat, PeerId, Vec<u8>) {
