@@ -237,9 +237,37 @@ pub(crate) fn read_primary_id(dir: &Path) -> Result<Option<IdentityId>, String> 
         .map_err(|_| corrupted())
 }
 
+/// Recusa de estado de `PendingDevice::open` que não pode ter persistido referência à `device.key`
+/// criada nesta chamada (P45, mesmo critério do P31 (e)): só nesses erros o guard apaga as chaves.
+/// Erro de banco/armazenamento fica com as chaves para não orfanar estado que possa tê-las gravado.
+fn pending_open_refusal(error: &kin_crypto::Error) -> bool {
+    matches!(
+        error,
+        kin_crypto::Error::AlreadyPaired
+            | kin_crypto::Error::IncompleteDeviceState
+            | kin_crypto::Error::SignerKeyMismatch
+    )
+}
+
+/// Recusa determinística de `PendingDevice::request_at` que não referencia a `device.key` nova (P45):
+/// `Storage` pode ter gravado o pedido apesar do erro (commit ambíguo), então fica com as chaves.
+fn request_at_refusal(error: &kin_crypto::Error) -> bool {
+    matches!(
+        error,
+        kin_crypto::Error::DeviceMismatch | kin_crypto::Error::Identity(_)
+    )
+}
+
 /// Device novo: grava `primary.id`, abre (ou cria) o `device.key` e o `mls.sqlite` pendente e devolve o
-/// pedido guardado. Repetir devolve o mesmo pedido até vencer (ADR 0019). Se uma etapa posterior for
-/// recusada, o `primary.id` e o `device.key` criados por esta chamada são apagados (P45).
+/// pedido guardado. Repetir devolve o mesmo pedido até vencer (ADR 0019).
+///
+/// P45: nas recusas de estado determinísticas (`AlreadyPaired`/`IncompleteDeviceState`/`SignerKeyMismatch`
+/// em `PendingDevice::open`; `DeviceMismatch`/`Error::Identity` em `request_at`), o `primary.id` e o
+/// `device.key` criados por esta chamada são apagados pelo guard. Erro de banco/armazenamento nessas
+/// etapas **mantém** as chaves criadas, como no P31 (e): o `mls.sqlite` pode ter recebido estado que as
+/// referencia (um `Storage` do `request_at` pode ser commit ambíguo). `db.key` e `mls.sqlite` criados
+/// aqui não são apagados em nenhum caso (limite): uma recusa depois de criados pode deixar um estado
+/// parcial que a abertura normal do `kin` recusa até um `--data-dir` novo.
 pub fn request(
     dir: &Path,
     identity: &IdentityId,
@@ -278,8 +306,9 @@ pub fn request(
             crate::keys::CreatedFile::capture(&primary_path)
         }
     };
-    // P45: o guard apaga o que esta chamada criou (e nada que já existia) se uma etapa posterior recusar;
-    // `keep` só depois de o pedido estar guardado.
+    // P45: o guard apaga o `primary.id`/`device.key` que esta chamada criou (e nada preexistente) nas
+    // recusas de estado; `keep` no sucesso e em erro de banco/armazenamento (como `chat_open_refusal` do
+    // P31 (e)). `db.key`/`mls.sqlite` criados aqui ficam (limite declarado na docstring).
     let mut created_guard = crate::keys::CreatedKeyGuard::new([primary_created]);
     let (device, device_created) =
         crate::keys::load_or_create_device_created(&dir.join("device.key"), passphrase, params)
@@ -288,11 +317,24 @@ pub fn request(
     // Com senha, o banco pendente já nasce cifrado (P13 fatia 3, ADR 0045).
     let db_key =
         crate::keys::open_db_key(dir, passphrase, false, params).map_err(|e| e.to_string())?;
-    let pending =
-        PendingDevice::open(&dir.join("mls.sqlite"), db_key.as_ref()).map_err(|e| e.to_string())?;
-    let request = pending
-        .request_at(&device, now)
-        .map_err(|e| e.to_string())?;
+    let pending = match PendingDevice::open(&dir.join("mls.sqlite"), db_key.as_ref()) {
+        Ok(pending) => pending,
+        Err(error) => {
+            if !pending_open_refusal(&error) {
+                created_guard.keep();
+            }
+            return Err(error.to_string());
+        }
+    };
+    let request = match pending.request_at(&device, now) {
+        Ok(request) => request,
+        Err(error) => {
+            if !request_at_refusal(&error) {
+                created_guard.keep();
+            }
+            return Err(error.to_string());
+        }
+    };
     created_guard.keep();
     Ok(RequestShown {
         identity: identity.to_base58(),
@@ -893,7 +935,7 @@ mod tests {
             )
             .unwrap();
         let err = ask(&new, &identity, NOW).unwrap_err();
-        assert!(!err.is_empty(), "erro vazio");
+        assert_eq!(err, "senha errada ou arquivo de chave corrompido");
         assert!(
             !new.join("device.key").exists(),
             "deixou o device.key criado nesta chamada depois da recusa"
@@ -913,7 +955,8 @@ mod tests {
         let (_, identity) = primary_in(dir.path());
         let new = dir.path().join("new");
         std::fs::create_dir_all(new.join("device.key")).unwrap();
-        assert!(ask(&new, &identity, NOW).is_err());
+        let err = ask(&new, &identity, NOW).unwrap_err();
+        assert!(err.contains("erro de E/S"), "erro inesperado: {err}");
         assert!(
             !new.join(PRIMARY_ID_FILE).exists(),
             "deixou o primary.id criado antes da falha ao carregar o device.key"
@@ -941,9 +984,10 @@ mod tests {
             !new.join("device.key").exists(),
             "deixou o device.key novo criado nesta chamada depois da recusa"
         );
-        assert!(
-            new.join(PRIMARY_ID_FILE).exists(),
-            "apagou o primary.id que já existia"
+        assert_eq!(
+            std::fs::read_to_string(new.join(PRIMARY_ID_FILE)).unwrap(),
+            identity.to_base58(),
+            "apagou ou trocou o primary.id que já existia"
         );
     }
 
@@ -965,9 +1009,10 @@ mod tests {
             !new.join("device.key").exists(),
             "deixou o device.key novo criado nesta chamada depois da recusa"
         );
-        assert!(
-            new.join(PRIMARY_ID_FILE).exists(),
-            "apagou o primary.id preexistente"
+        assert_eq!(
+            std::fs::read_to_string(new.join(PRIMARY_ID_FILE)).unwrap(),
+            identity.to_base58(),
+            "apagou ou trocou o primary.id preexistente"
         );
         assert!(
             new.join("mls.sqlite").exists(),
@@ -996,7 +1041,8 @@ mod tests {
                 KdfParams::MIN,
             )
             .unwrap();
-        assert!(ask(&new, &identity, NOW).is_err());
+        let err = ask(&new, &identity, NOW).unwrap_err();
+        assert_eq!(err, "senha errada ou arquivo de chave corrompido");
         assert_eq!(
             std::fs::read(new.join("device.key")).unwrap(),
             device_bytes,
@@ -1013,6 +1059,7 @@ mod tests {
         DeviceKey::generate()
             .save_sealed(&only_device.join("device.key"), PASS, KdfParams::MIN)
             .unwrap();
+        let only_device_bytes = std::fs::read(only_device.join("device.key")).unwrap();
         kin_identity::DbKey::generate()
             .save_sealed(
                 &only_device.join("db.key"),
@@ -1020,15 +1067,70 @@ mod tests {
                 KdfParams::MIN,
             )
             .unwrap();
-        assert!(ask(&only_device, &identity, NOW).is_err());
-        assert!(
-            only_device.join("device.key").exists(),
-            "apagou o device.key preexistente"
+        let err = ask(&only_device, &identity, NOW).unwrap_err();
+        assert_eq!(err, "senha errada ou arquivo de chave corrompido");
+        assert_eq!(
+            std::fs::read(only_device.join("device.key")).unwrap(),
+            only_device_bytes,
+            "apagou ou trocou o device.key preexistente"
         );
         assert!(
             !only_device.join(PRIMARY_ID_FILE).exists(),
             "deixou o primary.id que esta chamada criou"
         );
+    }
+
+    /// Erro de banco/armazenamento no `PendingDevice::open` (aqui `DbWrongKey` num `mls.sqlite` que não é
+    /// um banco) mantém as chaves criadas, como o critério conservador do P31 (e); só recusa de estado
+    /// apaga (P45).
+    #[test]
+    fn a_db_error_opening_the_pending_db_keeps_the_created_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, identity) = primary_in(dir.path());
+        let new = dir.path().join("new");
+        std::fs::create_dir_all(&new).unwrap();
+        kin_identity::DbKey::generate()
+            .save_sealed(&new.join("db.key"), PASS, KdfParams::MIN)
+            .unwrap();
+        std::fs::write(new.join("mls.sqlite"), b"isto nao e um banco sqlite").unwrap();
+        let err = ask(&new, &identity, NOW).unwrap_err();
+        assert_eq!(err, "a chave não abre o banco");
+        assert!(
+            new.join("device.key").exists(),
+            "apagou o device.key mesmo num erro de banco (pode haver estado que o referencie)"
+        );
+        assert!(
+            new.join(PRIMARY_ID_FILE).exists(),
+            "apagou o primary.id num erro de banco"
+        );
+    }
+
+    /// Classificação dos erros que limpam ou mantêm as chaves criadas (P45): o mapeamento puro é o
+    /// contrato; o caminho real de `AlreadyPaired`/`DeviceMismatch` é provado nos testes de `request`.
+    #[test]
+    fn the_cleanup_policy_keeps_the_keys_on_storage_and_db_errors() {
+        use kin_crypto::Error as CryptoError;
+        for error in [
+            CryptoError::Storage("disco cheio".into()),
+            CryptoError::DbWrongKey,
+            CryptoError::Clock,
+        ] {
+            assert!(!pending_open_refusal(&error), "{error:?}");
+            assert!(!request_at_refusal(&error), "{error:?}");
+        }
+        for error in [
+            CryptoError::AlreadyPaired,
+            CryptoError::IncompleteDeviceState,
+            CryptoError::SignerKeyMismatch,
+        ] {
+            assert!(pending_open_refusal(&error), "{error:?}");
+        }
+        for error in [
+            CryptoError::DeviceMismatch,
+            CryptoError::Identity(kin_identity::Error::InvalidPairRequest),
+        ] {
+            assert!(request_at_refusal(&error), "{error:?}");
+        }
     }
 
     // ---- answer (primário) ----

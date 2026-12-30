@@ -551,6 +551,8 @@ pub(crate) struct CreatedFile {
 }
 
 impl CreatedFile {
+    /// Só para arquivo que esta chamada **acabou de criar** por operação exclusiva (o chamador garante;
+    /// P45): capturar um arquivo preexistente faria o guard apagá-lo. `None` se não é arquivo regular.
     pub(crate) fn capture(path: &Path) -> Option<Self> {
         use std::os::unix::fs::MetadataExt as _;
         let meta = std::fs::symlink_metadata(path).ok()?;
@@ -606,8 +608,8 @@ impl CreatedKeyGuard {
         }
     }
 
-    /// Acrescenta um arquivo criado depois de o guard já estar armado (ex.: `primary.id` criado antes
-    /// do `device.key`, P45). `None` (já existia) não muda nada.
+    /// Acrescenta um arquivo criado depois de o guard já estar armado (ex.: `device.key` criado depois
+    /// de o `primary.id` já ter entrado em `new`, P45). `None` (já existia) não muda nada.
     pub(crate) fn add(&mut self, file: Option<CreatedFile>) {
         self.files.extend(file);
     }
