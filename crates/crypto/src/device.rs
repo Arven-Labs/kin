@@ -191,8 +191,7 @@ impl CryptoDevice {
         // `open_paired` verifica primeiro, e um certificado adulterado de outra identidade lá dá
         // `InvalidCertificate`, aqui `IdentityMismatch`).
         certificate.verify()?;
-        let signer_public =
-            public_key_from_ed25519(signer.public()).map_err(|_| Error::SignerKeyMismatch)?;
+        let signer_public = public_key_from_ed25519(signer.public())?;
         if certificate.signing_key != signer_public {
             return Err(Error::InvalidCredential);
         }
