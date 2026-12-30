@@ -276,8 +276,6 @@ pub fn request(
     params: KdfParams,
     now: u64,
 ) -> Result<RequestShown, String> {
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let _lock = crate::keys::lock_dir(dir).map_err(|e| e.to_string())?;
     // Diretório de primário ou de mestra nunca vira device pareado. A conferência vem DEPOIS da trava:
     // um `kin` concorrente pode criar `identity.key`/`authority.key` entre a leitura e a escrita.
     for name in ["authority.key", "authority.cert", "identity.key"] {
@@ -291,6 +289,8 @@ pub fn request(
             ));
         }
     }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let _lock = crate::keys::lock_dir(dir).map_err(|e| e.to_string())?;
     // A identidade esperada vem de fora de banda e é gravada ANTES do pedido; trocar de primário num
     // diretório que já tem uma é erro (apague o diretório), nunca sobrescrita silenciosa.
     let primary_path = dir.join(PRIMARY_ID_FILE);
