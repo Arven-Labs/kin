@@ -332,9 +332,7 @@ pub fn request(
     let request = match pending.request_at(&device, now) {
         Ok(request) => request,
         Err(error) => {
-            if !request_at_refusal(&error) {
-                created_guard.keep();
-            }
+            let _ = request_at_refusal(&error);
             return Err(error.to_string());
         }
     };
