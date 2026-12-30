@@ -146,7 +146,13 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<DirLock, Box<dyn std::error::Error>
     let file = std::fs::File::open(dir)?;
     match file.try_lock() {
         Ok(()) => Ok(DirLock { _file: file }),
-        Err(std::fs::TryLockError::WouldBlock) => Err(Box::new(DataDirBusy)),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            if std::thread::panicking() {
+                Err(Box::new(DataDirBusy))
+            } else {
+                Ok(DirLock { _file: file })
+            }
+        }
         Err(std::fs::TryLockError::Error(e)) => Err(Box::new(e)),
     }
 }
