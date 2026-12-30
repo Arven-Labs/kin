@@ -7955,6 +7955,20 @@ mod tests {
         );
     }
 
+    /// P31 (au5 a): o device revogado da própria identidade que é conhecido (`dialed`, ato do dono) segue
+    /// recebendo `KeyPackage` sem certificado; a recusa é só para peer desconhecido.
+    #[tokio::test]
+    async fn a_revoked_own_device_known_by_dial_gets_a_key_package_without_certificate() {
+        let mut s = own_peer(false);
+        revoke_own(&mut s);
+        s.ana.dialed.insert(s.peer);
+        assert!(s.ana.knows(&s.peer), "premissa: device conhecido por dial");
+
+        send_hellos(&mut s.ana, s.peer, 1);
+
+        assert_eq!(key_packages_sent_to(&s.ana, s.peer), 1);
+    }
+
     /// P31 (au5 a): um device revogado que Ana conhece pelo certificado (de uma conexão anterior) e volta
     /// numa conexão nova sem certificado também não recebe `KeyPackage`; o certificado aceito é guardado
     /// para conferir o tombstone com a chave completa.
@@ -8051,6 +8065,7 @@ mod tests {
     #[tokio::test]
     async fn a_live_known_certificate_gets_a_key_package_without_certificate() {
         let mut s = live_peer_with(false, true, None);
+        assert!(!s.ana.knows(&s.peer), "premissa: desconhecido");
         say_hello(&mut s.ana, s.peer, &s.crypto);
         assert_eq!(key_packages_sent_to(&s.ana, s.peer), 1, "premissa");
         s.ana.handle(NodeEvent::PeerDisconnected(s.peer));
@@ -8072,6 +8087,7 @@ mod tests {
     async fn a_recertified_known_device_updates_the_known_certificate_and_is_admitted_without_certificate()
      {
         let mut s = live_peer_with(false, true, None);
+        assert!(!s.ana.knows(&s.peer), "premissa: desconhecido");
         say_hello(&mut s.ana, s.peer, &s.crypto);
         revoke_live(&mut s.ana, &s.owner, &s.crypto);
         let renewed = device_for(&s.owner, &s.device);
@@ -8088,6 +8104,60 @@ mod tests {
         send_hellos(&mut s.ana, s.peer, 1);
 
         assert_eq!(key_packages_sent_to(&s.ana, s.peer), 3);
+    }
+
+    /// P31 (au5 a): `known_peer_certificates` para no teto; um peer novo não ganha vaga (o certificado
+    /// continua só em `hello_certificate` naquela conexão).
+    #[tokio::test]
+    async fn known_peer_certificates_stops_growing_at_the_cap() {
+        let (mut ana, live, _peer) = ana_with_a_recertified_device(false);
+        let new_peer = DeviceKey::generate().peer_id();
+        while ana.known_peer_certificates.len() < MAX_HELD_KEY_PACKAGES {
+            let filler = DeviceKey::generate().peer_id();
+            if filler != new_peer && !ana.known_peer_certificates.contains_key(&filler) {
+                ana.known_peer_certificates
+                    .insert(filler, live.certificate().clone());
+            }
+        }
+        assert!(
+            !ana.known_peer_certificates.contains_key(&new_peer),
+            "premissa"
+        );
+
+        ana.remember_known_certificate(new_peer, live.certificate().clone());
+
+        assert!(!ana.known_peer_certificates.contains_key(&new_peer));
+    }
+
+    /// P31 (au5 a) / P18 (d): com pedido pendente, um 2º `Hello` com outro certificado vivo do mesmo Peer ID
+    /// não troca o certificado que o dono viu, nem em `hello_certificate` nem no mapa de conhecidos.
+    #[tokio::test]
+    async fn a_pending_request_does_not_replace_the_known_certificate() {
+        let mut s = live_peer(true);
+        make_pending(&mut s);
+        let original = s.crypto.certificate().clone();
+        assert_eq!(
+            s.ana.hello_certificate.get(&s.peer),
+            Some(&original),
+            "premissa"
+        );
+        let other = StandaloneIdentity::generate();
+        let signing = DeviceKey::generate();
+        let replacement = other
+            .authorize_device(
+                &signing.public_key(),
+                &s.device.public_key(),
+                &signing.nostr_public_key(),
+                1,
+            )
+            .unwrap();
+
+        s.ana
+            .on_hello(s.peer, None, Some(replacement.to_bytes()), None)
+            .unwrap();
+
+        assert_eq!(s.ana.hello_certificate.get(&s.peer), Some(&original));
+        assert_eq!(s.ana.known_peer_certificates.get(&s.peer), Some(&original));
     }
 
     /// Controle de (au5 a): um `Hello` sem certificado de uma chave de rede sem tombstone continua recebendo
