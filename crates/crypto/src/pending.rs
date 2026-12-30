@@ -73,7 +73,9 @@ impl PendingDevice {
                 (signer, public)
             }
         };
-        ensure_signer_pair(&signer, &public)?;
+        if public.is_empty() {
+            ensure_signer_pair(&signer, &public)?;
+        }
         Ok(Self { provider, signer })
     }
 
