@@ -142,7 +142,6 @@ impl std::error::Error for DataDirBusy {}
 pub(crate) fn lock_dir(dir: &Path) -> Result<DirLock, Box<dyn std::error::Error>> {
     // `read_dir` valida que `dir` é diretório (o `opendir` do Unix usa `O_DIRECTORY`: arquivo regular ou
     // FIFO falham com o erro do SO sem bloquear) sem inventar texto novo; o caminho em si segue o mesmo.
-    let _ = std::fs::read_dir(dir)?;
     let file = std::fs::File::open(dir)?;
     match file.try_lock() {
         Ok(()) => Ok(DirLock { _file: file }),
