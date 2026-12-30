@@ -3510,6 +3510,8 @@ mod tests {
             });
             let args = key_args(&dir_a, &pass_a_thread, false, &["--protect"]);
             open_keys(&args, FAST)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
         });
         if let Err(e) = entered_rx.recv_timeout(Duration::from_secs(10)) {
             let _ = release_tx.send(());

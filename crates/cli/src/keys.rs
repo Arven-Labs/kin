@@ -4549,7 +4549,10 @@ mod tests {
         let first = lock_dir(dir.path()).unwrap();
         let second = lock_dir(dir.path());
         assert!(second.is_err(), "o 2º lock no mesmo diretório foi aceito");
-        assert_eq!(second.unwrap_err().to_string(), BUSY_TEXT);
+        assert_eq!(
+            second.err().expect("o 2º lock devia falhar").to_string(),
+            BUSY_TEXT
+        );
         drop(first);
         let _third = lock_dir(dir.path()).unwrap();
     }
@@ -4558,7 +4561,7 @@ mod tests {
     fn the_busy_directory_error_prints_the_same_text() {
         let dir = tempfile::tempdir().unwrap();
         let _first = lock_dir(dir.path()).unwrap();
-        let err = lock_dir(dir.path()).unwrap_err();
+        let err = lock_dir(dir.path()).err().expect("o 2º lock devia falhar");
         assert_eq!(err.to_string(), BUSY_TEXT);
         assert_eq!(format!("{err:?}"), BUSY_TEXT);
     }
