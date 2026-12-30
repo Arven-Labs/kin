@@ -3433,6 +3433,114 @@ mod tests {
         .unwrap();
     }
 
+    // ---- P31 (f): trava de diretório entre processos ----
+
+    /// Texto T1 do diretório ocupado (P31 (f)), copiado para o teste prender mudança acidental.
+    const BUSY_TEXT: &str =
+        "outro comando do kin está usando este --data-dir; espere ele terminar e tente de novo";
+
+    #[test]
+    fn open_keys_refuses_while_another_command_holds_the_data_dir_lock() {
+        let (dir, pass) = data_dir_and_passphrase();
+        open_keys(&key_args(dir.path(), &pass, false, &[]), FAST).unwrap();
+        let held = keys::lock_dir(dir.path()).unwrap();
+
+        let result = open_keys(&key_args(dir.path(), &pass, false, &[]), FAST);
+
+        assert!(
+            result.is_err(),
+            "open_keys rodou enquanto outro processo tinha a trava"
+        );
+        let err = result.err().unwrap();
+        assert_eq!(err.to_string(), BUSY_TEXT);
+        assert_eq!(format!("{err:?}"), BUSY_TEXT);
+        drop(held);
+        open_keys(&key_args(dir.path(), &pass, false, &[]), FAST).unwrap();
+    }
+
+    #[test]
+    fn the_relay_also_refuses_while_another_command_holds_the_data_dir_lock() {
+        let (dir, pass) = data_dir_and_passphrase();
+        open_keys(&key_args(dir.path(), &pass, true, &[]), FAST).unwrap();
+        let held = keys::lock_dir(dir.path()).unwrap();
+
+        let result = open_keys(&key_args(dir.path(), &pass, true, &[]), FAST);
+
+        assert!(
+            result.is_err(),
+            "o relay rodou enquanto outro processo tinha a trava"
+        );
+        assert_eq!(result.err().unwrap().to_string(), BUSY_TEXT);
+        drop(held);
+        open_keys(&key_args(dir.path(), &pass, true, &[]), FAST).unwrap();
+    }
+
+    /// P31 (f): dois `--protect` com senhas diferentes não podem selar arquivos com senhas mistas. O
+    /// primeiro para entre a conferência e o 1º selo; o segundo tem de falhar com o diretório ocupado, e
+    /// os arquivos têm de abrir só com a senha do primeiro.
+    #[test]
+    fn two_protects_with_different_passphrases_do_not_mix_passwords() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("data");
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = parse(
+            &["--data-dir", dir.to_str().unwrap(), "--no-passphrase"],
+            None,
+        )
+        .unwrap();
+        open_keys(&plain, FAST).unwrap();
+        let (pass_a, pass_b) = (root.path().join("a.txt"), root.path().join("b.txt"));
+        for (path, text) in [(&pass_a, "senha A\n"), (&pass_b, "senha B\n")] {
+            std::fs::write(path, text).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let dir_a = dir.clone();
+        let pass_a_thread = pass_a.clone();
+        let handle = std::thread::spawn(move || {
+            keys::set_protect_hook(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            let args = key_args(&dir_a, &pass_a_thread, false, &["--protect"]);
+            open_keys(&args, FAST)
+        });
+        if let Err(e) = entered_rx.recv_timeout(Duration::from_secs(10)) {
+            let _ = release_tx.send(());
+            let _ = handle.join();
+            panic!("o primeiro --protect não chegou ao ponto de pausa: {e}");
+        }
+
+        let b_result = open_keys(&key_args(&dir, &pass_b, false, &["--protect"]), FAST);
+        let _ = release_tx.send(());
+        let a_result = handle.join().expect("a thread do 1º --protect caiu");
+
+        assert!(
+            b_result.is_err(),
+            "o 2º --protect rodou enquanto o 1º estava entre a conferência e o selo"
+        );
+        let b_err = b_result.err().unwrap();
+        assert_eq!(b_err.to_string(), BUSY_TEXT);
+        assert_eq!(format!("{b_err:?}"), BUSY_TEXT);
+        a_result.expect("o 1º --protect devia terminar selado com a senha A");
+        keys::load(&dir, Some(b"senha A"), false, kin_identity::KdfParams::MIN)
+            .expect("os arquivos deviam abrir com a senha A");
+        assert!(
+            keys::load(&dir, Some(b"senha B"), false, kin_identity::KdfParams::MIN).is_err(),
+            "os arquivos abriram com a senha B: senhas mistas"
+        );
+        assert!(
+            kin_identity::DbKey::load_with(&dir.join(keys::DB_KEY_FILE), b"senha A").is_ok(),
+            "o db.key devia abrir com a senha A"
+        );
+    }
+
     /// P31 (e), achado da revisão (corrida/`--protect` concorrente): o guard só apaga o mesmo arquivo
     /// que esta execução criou; um `device.key` trocado no caminho depois da criação fica.
     #[cfg(unix)]

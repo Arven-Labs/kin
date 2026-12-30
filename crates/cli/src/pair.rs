@@ -509,6 +509,9 @@ mod tests {
     const NOW: u64 = 1_700_000_000;
     /// Prazo do pedido: 900 s (ADR 0019).
     const TTL: u64 = kin_crypto::PAIR_REQUEST_TTL_SECS;
+    /// Texto T1 do diretório ocupado (P31 (f)), copiado para prender mudança acidental.
+    const BUSY_TEXT: &str =
+        "outro comando do kin está usando este --data-dir; espere ele terminar e tente de novo";
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -1397,6 +1400,51 @@ mod tests {
         let shown = ask(&new, &identity, NOW).unwrap();
         let link = answer(&primary, &shown.link, &shown.sas, NOW).unwrap();
         assert!(accept(&new, &link, Some(b"senha errada"), NOW).is_err());
+        accept(&new, &link, Some(PASS), NOW).unwrap();
+    }
+
+    // ---- P31 (f): trava de diretório entre processos ----
+
+    #[test]
+    fn a_request_refuses_while_another_command_holds_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = kin_identity::StandaloneIdentity::generate().id();
+        let held = crate::keys::lock_dir(dir.path()).unwrap();
+
+        let result = request(dir.path(), &identity, Some(PASS), KdfParams::MIN, NOW);
+
+        assert!(
+            result.is_err(),
+            "pair request rodou enquanto outro processo tinha a trava"
+        );
+        assert_eq!(result.unwrap_err(), BUSY_TEXT);
+        for name in [PRIMARY_ID_FILE, "device.key", crate::keys::DB_KEY_FILE] {
+            assert!(
+                !dir.path().join(name).exists(),
+                "{name} foi criado sob a trava"
+            );
+        }
+        drop(held);
+        request(dir.path(), &identity, Some(PASS), KdfParams::MIN, NOW).unwrap();
+    }
+
+    #[test]
+    fn an_accept_refuses_while_another_command_holds_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let (primary, identity) = primary_in(root.path());
+        let new = root.path().join("new");
+        let shown = ask(&new, &identity, NOW).unwrap();
+        let link = answer(&primary, &shown.link, &shown.sas, NOW).unwrap();
+        let held = crate::keys::lock_dir(&new).unwrap();
+
+        let result = accept(&new, &link, Some(PASS), NOW);
+
+        assert!(
+            result.is_err(),
+            "pair accept rodou enquanto outro processo tinha a trava"
+        );
+        assert_eq!(result.unwrap_err(), BUSY_TEXT);
+        drop(held);
         accept(&new, &link, Some(PASS), NOW).unwrap();
     }
 }
