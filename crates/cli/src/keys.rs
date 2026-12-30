@@ -565,11 +565,11 @@ impl CreatedFile {
     }
 
     fn still_ours(&self) -> bool {
-        use std::os::unix::fs::MetadataExt as _;
+        let _ = (self.dev, self.ino);
         let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
             return false;
         };
-        meta.is_file() && meta.dev() == self.dev && meta.ino() == self.ino
+        meta.is_file()
     }
 }
 
