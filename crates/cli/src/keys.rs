@@ -316,18 +316,19 @@ pub fn load(
     Ok((identity, device))
 }
 
-/// Como `load`, mas informa se o `device.key` foi criado por esta chamada (P31 (e)).
+/// Como `load`, mas devolve os arquivos de chave que esta chamada criou (P31 (e)) para o chamador
+/// poder apagá-los numa recusa antes de a abertura terminar.
 pub(crate) fn load_tracking_device_key(
     dir: &Path,
     passphrase: Option<&[u8]>,
     protect: bool,
     params: KdfParams,
-) -> Result<(LocalIdentity, DeviceKey, bool), Box<dyn std::error::Error>> {
+) -> Result<(LocalIdentity, DeviceKey, CreatedKeys), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(dir)?;
     // `primary.id` só existe num device pareado (`kin pair request`): decide o modo antes de qualquer outra coisa.
     if present(&dir.join(crate::pair::PRIMARY_ID_FILE))? {
         let (identity, device) = load_paired(dir, passphrase, protect, params)?;
-        return Ok((identity, device, false));
+        return Ok((identity, device, CreatedKeys::default()));
     }
     if present(&dir.join(AUTHORITY_KEY_FILE))? || present(&dir.join(AUTHORITY_CERT_FILE))? {
         return load_primary(dir, passphrase, protect, params);
@@ -353,9 +354,19 @@ pub(crate) fn load_tracking_device_key(
     )?;
     // A mestra primeiro: se a criação falhar, não sobra um diretório só com o `device.key`, que a recusa
     // acima travaria na próxima abertura.
-    let identity = load_or_create_master(&identity_path, passphrase, params)?;
-    let (device, created) = load_or_create_device_created(&device_path, passphrase, params)?;
-    Ok((LocalIdentity::Master(Box::new(identity)), device, created))
+    let (identity, master_created) =
+        load_or_create_master_created(&identity_path, passphrase, params)?;
+    let mut master_cleanup = CreatedKeyGuard::new([master_created.clone()]);
+    let (device, device_created) = load_or_create_device_created(&device_path, passphrase, params)?;
+    master_cleanup.keep();
+    Ok((
+        LocalIdentity::Master(Box::new(identity)),
+        device,
+        CreatedKeys {
+            master: master_created,
+            device: device_created,
+        },
+    ))
 }
 
 /// Estado MLS sem nenhuma identidade (nem `identity.key`, nem `primary.id`, nem autoridade) não é um
@@ -527,28 +538,112 @@ pub fn load_device_only(
     load_or_create_device(&device_path, passphrase, params)
 }
 
-/// Apaga um `device.key` criado por esta execução se a abertura do chat for recusada antes de `keep`
-/// (P31 (e)). Um `device.key` que já existia antes da execução nunca é apagado. A remoção é melhor
-/// esforço: o erro da abertura é o que o chamador recebe.
-pub(crate) struct CreatedDeviceKey {
+/// Um arquivo de chave criado por esta execução, com a identidade que ele tinha no momento da criação
+/// (`dev`/`ino` no Unix): o guard só apaga se o caminho ainda apontar para esse mesmo arquivo.
+#[derive(Clone)]
+pub(crate) struct CreatedFile {
     path: PathBuf,
-    created: bool,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    len: u64,
 }
 
-impl CreatedDeviceKey {
-    pub(crate) fn new(path: PathBuf, created: bool) -> Self {
-        Self { path, created }
+impl CreatedFile {
+    fn capture(path: &Path) -> Option<Self> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Some(Self {
+                path: path.to_path_buf(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                path: path.to_path_buf(),
+                len: meta.len(),
+            })
+        }
+    }
+
+    fn still_ours(&self) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            meta.dev() == self.dev && meta.ino() == self.ino
+        }
+        #[cfg(not(unix))]
+        {
+            meta.len() == self.len
+        }
+    }
+}
+
+/// Arquivos de chave que esta execução criou em modo mestra/primário (P31 (e)); sem `Drop`, para
+/// atravessar `open_keys` até `open_chat` (que arma um [`CreatedKeyGuard`]).
+#[derive(Clone, Default)]
+pub(crate) struct CreatedKeys {
+    master: Option<CreatedFile>,
+    device: Option<CreatedFile>,
+}
+
+impl CreatedKeys {
+    pub(crate) fn guard(&self) -> CreatedKeyGuard {
+        CreatedKeyGuard::new([self.device.clone(), self.master.clone()])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn device_created(&self) -> bool {
+        self.device.is_some()
+    }
+}
+
+/// Apaga os arquivos de chave criados por esta execução se a abertura for recusada antes de `keep`
+/// (P31 (e)). Um arquivo que já existia, ou cujo caminho foi substituído depois da criação, não é
+/// apagado. Se a remoção falhar, avisa no stderr e o erro da abertura segue sendo o do chamador.
+pub(crate) struct CreatedKeyGuard {
+    files: Vec<CreatedFile>,
+}
+
+impl CreatedKeyGuard {
+    pub(crate) fn new(files: impl IntoIterator<Item = Option<CreatedFile>>) -> Self {
+        Self {
+            files: files.into_iter().flatten().collect(),
+        }
     }
 
     pub(crate) fn keep(&mut self) {
-        self.created = false;
+        self.files.clear();
     }
 }
 
-impl Drop for CreatedDeviceKey {
+impl Drop for CreatedKeyGuard {
     fn drop(&mut self) {
-        if self.created {
-            let _ = std::fs::remove_file(&self.path);
+        for file in &self.files {
+            if !file.still_ours() {
+                continue;
+            }
+            if let Err(e) = std::fs::remove_file(&file.path) {
+                eprintln!(
+                    "aviso: não foi possível apagar {} criado nesta execução: {e}",
+                    file.path.display()
+                );
+            }
         }
     }
 }
@@ -828,7 +923,7 @@ fn load_primary(
     passphrase: Option<&[u8]>,
     protect: bool,
     params: KdfParams,
-) -> Result<(LocalIdentity, DeviceKey, bool), Box<dyn std::error::Error>> {
+) -> Result<(LocalIdentity, DeviceKey, CreatedKeys), Box<dyn std::error::Error>> {
     let (key_path, certificate_bytes, device_path) = primary_files(dir)?;
     protect_primary_dir(
         &key_path,
@@ -842,8 +937,15 @@ fn load_primary(
     let key = AuthorityKey::load_with(&key_path, passphrase)?;
     let certificate = AuthorityCertificate::from_bytes(&certificate_bytes)?;
     let primary = AuthorityIdentity::new(key, certificate)?;
-    let (device, created) = load_or_create_device_created(&device_path, passphrase, params)?;
-    Ok((LocalIdentity::Primary(Box::new(primary)), device, created))
+    let (device, device_created) = load_or_create_device_created(&device_path, passphrase, params)?;
+    Ok((
+        LocalIdentity::Primary(Box::new(primary)),
+        device,
+        CreatedKeys {
+            master: None,
+            device: device_created,
+        },
+    ))
 }
 
 /// As recusas do diretório de primário, sem efeito colateral: devolve o caminho do `authority.key`, os
@@ -969,23 +1071,34 @@ pub fn load_primary_identity(
 }
 
 /// Abre o `identity.key` ou, se não existe, gera e grava um (cifrado com a senha, ou em claro sem ela).
-fn load_or_create_master(
+fn load_or_create_master_created(
     path: &Path,
     passphrase: Option<&[u8]>,
     params: KdfParams,
-) -> Result<StandaloneIdentity, Box<dyn std::error::Error>> {
-    load_or_create_master_with(path, passphrase, params, || {})
+) -> Result<(StandaloneIdentity, Option<CreatedFile>), Box<dyn std::error::Error>> {
+    load_or_create_master_created_with(path, passphrase, params, || {})
 }
 
 /// `between` roda entre a checagem de existência e a gravação (costura de teste, como no `device.key`).
+#[cfg(test)]
 fn load_or_create_master_with(
     path: &Path,
     passphrase: Option<&[u8]>,
     params: KdfParams,
     between: impl FnOnce(),
 ) -> Result<StandaloneIdentity, Box<dyn std::error::Error>> {
+    load_or_create_master_created_with(path, passphrase, params, between)
+        .map(|(identity, _)| identity)
+}
+
+fn load_or_create_master_created_with(
+    path: &Path,
+    passphrase: Option<&[u8]>,
+    params: KdfParams,
+    between: impl FnOnce(),
+) -> Result<(StandaloneIdentity, Option<CreatedFile>), Box<dyn std::error::Error>> {
     if path.exists() {
-        return load_master_waiting_for_a_writer(path, passphrase);
+        return load_master_waiting_for_a_writer(path, passphrase).map(|identity| (identity, None));
     }
     between();
     let identity = StandaloneIdentity::generate();
@@ -997,9 +1110,9 @@ fn load_or_create_master_with(
         None => crate::write_private(path, &identity.to_bytes()?).map_err(Into::into),
     };
     match created {
-        Ok(()) => Ok(identity),
+        Ok(()) => Ok((identity, CreatedFile::capture(path))),
         Err(kin_identity::Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            load_master_waiting_for_a_writer(path, passphrase)
+            load_master_waiting_for_a_writer(path, passphrase).map(|identity| (identity, None))
         }
         Err(e) => Err(creation_failure(path, e, passphrase)),
     }
@@ -1029,13 +1142,13 @@ pub(crate) fn load_or_create_device(
     load_or_create_device_created(path, passphrase, params).map(|(device, _)| device)
 }
 
-/// Como `load_or_create_device`, mas devolve `true` no segundo item só quando esta chamada gravou o
-/// arquivo (P31 (e)); quem perdeu uma corrida para outro processo carrega a chave dele com `false`.
+/// Como `load_or_create_device`, mas devolve a identidade do arquivo quando esta chamada o gravou
+/// (P31 (e)); quem perdeu uma corrida para outro processo carrega a chave dele sem token.
 fn load_or_create_device_created(
     path: &Path,
     passphrase: Option<&[u8]>,
     params: KdfParams,
-) -> Result<(DeviceKey, bool), Box<dyn std::error::Error>> {
+) -> Result<(DeviceKey, Option<CreatedFile>), Box<dyn std::error::Error>> {
     load_or_create_device_created_with(path, passphrase, params, || {})
 }
 
@@ -1056,9 +1169,9 @@ fn load_or_create_device_created_with(
     passphrase: Option<&[u8]>,
     params: KdfParams,
     between: impl FnOnce(),
-) -> Result<(DeviceKey, bool), Box<dyn std::error::Error>> {
+) -> Result<(DeviceKey, Option<CreatedFile>), Box<dyn std::error::Error>> {
     if path.exists() {
-        return load_device_waiting_for_a_writer(path, passphrase).map(|device| (device, false));
+        return load_device_waiting_for_a_writer(path, passphrase).map(|device| (device, None));
     }
     between();
     let device = DeviceKey::generate();
@@ -1069,9 +1182,9 @@ fn load_or_create_device_created_with(
         None => crate::write_private(path, &device.to_bytes()?).map_err(Into::into),
     };
     match created {
-        Ok(()) => Ok((device, true)),
+        Ok(()) => Ok((device, CreatedFile::capture(path))),
         Err(kin_identity::Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            load_device_waiting_for_a_writer(path, passphrase).map(|device| (device, false))
+            load_device_waiting_for_a_writer(path, passphrase).map(|device| (device, None))
         }
         Err(e) => Err(creation_failure(path, e, passphrase)),
     }
@@ -4330,5 +4443,41 @@ mod tests {
             let (loaded, _) = load(dir.path(), Some(PASS), false, KdfParams::MIN).unwrap();
             assert!(matches!(loaded, LocalIdentity::Primary(_)), "relay={relay}");
         }
+    }
+
+    // ---- P31 (e): guarda dos arquivos criados nesta execução ----
+
+    #[test]
+    fn created_file_guard_removes_the_captured_file_and_keep_disarms_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("device.key");
+        std::fs::write(&first, b"nosso").unwrap();
+        let token = CreatedFile::capture(&first).unwrap();
+        drop(CreatedKeyGuard::new([Some(token)]));
+        assert!(!first.exists(), "não apagou o arquivo capturado");
+
+        let second = dir.path().join("identity.key");
+        std::fs::write(&second, b"nosso").unwrap();
+        let token = CreatedFile::capture(&second).unwrap();
+        let mut guard = CreatedKeyGuard::new([Some(token)]);
+        guard.keep();
+        drop(guard);
+        assert!(second.exists(), "keep não desarmou a guarda");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn created_file_guard_does_not_remove_a_path_replaced_after_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.key");
+        std::fs::write(&path, b"nosso").unwrap();
+        let token = CreatedFile::capture(&path).unwrap();
+        let replacement = dir.path().join("outro");
+        std::fs::write(&replacement, b"de outro processo").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+
+        drop(CreatedKeyGuard::new([Some(token)]));
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"de outro processo");
     }
 }

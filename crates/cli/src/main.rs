@@ -386,6 +386,8 @@ fn parse_from(
 /// antigo em claro. Com senha, também cria e abre o `db.key` dos bancos; `--protect` cifra os bancos
 /// em claro (P13 fatia 3, ADR 0045). Com `--serve-relay` isso não acontece: o relay não abre banco nem a
 /// identidade (P31 (g): só o `device.key`), e o primeiro e o terceiro valores devolvidos são `None`.
+/// O quarto valor são os arquivos de chave criados por esta chamada (para `open_chat` apagá-los se a
+/// abertura for recusada, P31 (e)).
 ///
 /// `params` é o custo do Argon2 de tudo o que for criado ou re-selado aqui (`DEFAULT` em produção; os
 /// testes passam `MIN`).
@@ -398,7 +400,7 @@ fn open_keys(
         Option<keys::LocalIdentity>,
         DeviceKey,
         Option<kin_identity::DbKey>,
-        bool,
+        keys::CreatedKeys,
     ),
     Box<dyn std::error::Error>,
 > {
@@ -463,14 +465,13 @@ fn open_keys(
     if args.serve_relay {
         let device =
             keys::load_device_only(dir, pass, protect, params).map_err(with_keyring_hint)?;
-        return Ok((None, device, None, false));
+        return Ok((None, device, None, keys::CreatedKeys::default()));
     }
-    let (identity, device, device_key_created) =
+    let (identity, device, created_keys) =
         keys::load_tracking_device_key(dir, pass, protect, params).map_err(with_keyring_hint)?;
-    let mut created_device_key =
-        keys::CreatedDeviceKey::new(dir.join("device.key"), device_key_created);
+    let mut created_keys_guard = created_keys.guard();
     let db_key = keys::open_db_key(dir, pass, protect, params)?;
-    created_device_key.keep();
+    created_keys_guard.keep();
     // O pareado só se anuncia depois de o `Chat::open_paired` e o `ensure_current_issuer` passarem (em
     // `main`): antes disso ainda pode ser um pareamento pendente ou um banco v3.
     if matches!(identity, keys::LocalIdentity::Primary(_)) {
@@ -482,30 +483,68 @@ fn open_keys(
             "aviso: o certificado deste device é v4; builds antigos do kin não o leem (atualize os outros devices)"
         );
     }
-    Ok((Some(identity), device, db_key, device_key_created))
+    Ok((Some(identity), device, db_key, created_keys))
 }
 
-/// Abre o `Chat` e confere o emissor do certificado em uso. Se o `device.key` foi criado nesta
-/// execução e a abertura é recusada, o arquivo é apagado (P31 (e)); um `device.key` anterior fica.
+/// Erros de `Chat::open`/`open_paired` que são recusa de estado antes de o banco novo ser escrito
+/// (P31 (e)): nesses casos o `device.key` criado nesta execução pode ser apagado. Erro de I/O ou de
+/// armazenamento depois da abertura fica com o `device.key` para não orfanar um `mls.sqlite` já
+/// gravado com o certificado dele.
+fn chat_open_refusal(error: &Error) -> bool {
+    let Error::Crypto(error) = error else {
+        return false;
+    };
+    match error {
+        kin_crypto::Error::IdentityMismatch
+        | kin_crypto::Error::DeviceMismatch
+        | kin_crypto::Error::InvalidCredential
+        | kin_crypto::Error::SignerKeyMismatch
+        | kin_crypto::Error::IncompleteDeviceState
+        | kin_crypto::Error::NotPaired
+        | kin_crypto::Error::NotAuthorityIssued
+        | kin_crypto::Error::PairingInProgress
+        | kin_crypto::Error::DbKeyRequired
+        | kin_crypto::Error::DbWrongKey
+        | kin_crypto::Error::DbNotEncrypted => true,
+        kin_crypto::Error::Identity(kin_identity::Error::InvalidCertificate)
+        | kin_crypto::Error::Identity(kin_identity::Error::InvalidAuthorityCertificate) => true,
+        _ => false,
+    }
+}
+
+/// Abre o `Chat` e confere o emissor do certificado em uso. Numa recusa, apaga os arquivos de chave
+/// criados por esta execução e ainda não usados pelo estado (P31 (e)); um arquivo preexistente fica.
+/// A checagem de emissor fica dentro do guard como defesa em profundidade, embora com um `device.key`
+/// recém-criado o fluxo real costume recusar antes em `Chat::open`.
 fn open_chat(
     data_dir: &Path,
     identity: &keys::LocalIdentity,
     device: &DeviceKey,
     db_key: Option<&kin_identity::DbKey>,
     config: NodeConfig,
-    device_key_created: bool,
+    created_keys: keys::CreatedKeys,
 ) -> Result<Chat, Box<dyn std::error::Error>> {
     let db = data_dir.join("mls.sqlite");
-    let mut created_device_key =
-        keys::CreatedDeviceKey::new(data_dir.join("device.key"), device_key_created);
+    let mut created_keys_guard = created_keys.guard();
     let chat = match identity.provider() {
-        Some(provider) => Chat::open(provider, device, config, &db, db_key)?,
+        Some(provider) => Chat::open(provider, device, config, &db, db_key),
         // Device pareado (ADR 0021): sem provider; o certificado v4 já está no banco e é conferido
         // contra a identidade de `primary.id` a cada abertura.
-        None => Chat::open_paired(&identity.id(), device, config, &db, db_key)?,
+        None => Chat::open_paired(&identity.id(), device, config, &db, db_key),
     };
-    keys::ensure_current_issuer(identity, chat.certificate())?;
-    created_device_key.keep();
+    let chat = match chat {
+        Ok(chat) => chat,
+        Err(error) => {
+            if !chat_open_refusal(&error) {
+                created_keys_guard.keep();
+            }
+            return Err(error.into());
+        }
+    };
+    if let Err(error) = keys::ensure_current_issuer(identity, chat.certificate()) {
+        return Err(error.into());
+    }
+    created_keys_guard.keep();
     Ok(chat)
 }
 
@@ -666,7 +705,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         e
     })?;
-    let (identity, device, db_key, device_key_created) =
+    let (identity, device, db_key, created_keys) =
         open_keys(&args, kin_identity::KdfParams::DEFAULT)?;
     let Some(identity) = identity else {
         return serve_relay(&args, &device).await;
@@ -686,7 +725,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &device,
         db_key.as_ref(),
         config,
-        device_key_created,
+        created_keys,
     )?;
     configure_chat(&mut chat, &args);
     if let Some(notice) = keys::notice_for(&identity) {
@@ -2915,17 +2954,7 @@ mod tests {
         let identity = StandaloneIdentity::generate();
         let device = DeviceKey::generate();
         {
-            let _chat = Chat::open(
-                &identity,
-                &device,
-                NodeConfig {
-                    mdns: false,
-                    ..Default::default()
-                },
-                &db,
-                None,
-            )
-            .unwrap();
+            let _chat = Chat::open(&identity, &device, chat_config(), &db, None).unwrap();
         }
         std::fs::copy(db, path).unwrap();
     }
@@ -2939,17 +2968,8 @@ mod tests {
         let identity = StandaloneIdentity::generate();
         let device = DeviceKey::generate();
         {
-            let _chat = Chat::open(
-                &identity,
-                &device,
-                NodeConfig {
-                    mdns: false,
-                    ..Default::default()
-                },
-                &other_db,
-                Some(&db_key),
-            )
-            .unwrap();
+            let _chat =
+                Chat::open(&identity, &device, chat_config(), &other_db, Some(&db_key)).unwrap();
         }
         std::fs::copy(other_db, db).unwrap();
         std::fs::copy(other_key_path, db_key_path).unwrap();
@@ -2984,7 +3004,10 @@ mod tests {
         .unwrap();
 
         let (identity, device, db_key, created) = open_keys(&args, FAST).unwrap();
-        assert!(created, "premissa: open_keys criou o device.key");
+        assert!(
+            created.device_created(),
+            "premissa: open_keys criou o device.key"
+        );
         assert!(dir.path().join("device.key").exists());
         let err = open_chat(
             dir.path(),
@@ -3030,7 +3053,10 @@ mod tests {
         .unwrap();
 
         let (identity, device, db_key, created) = open_keys(&args, FAST).unwrap();
-        assert!(!created, "premissa: o device.key já existia");
+        assert!(
+            !created.device_created(),
+            "premissa: o device.key já existia"
+        );
         let err = open_chat(
             dir.path(),
             identity.as_ref().unwrap(),
@@ -3081,7 +3107,10 @@ mod tests {
         let args = key_args(&primary, &pass, false, &[]);
 
         let (identity, device, db_key, created) = open_keys(&args, FAST).unwrap();
-        assert!(created, "premissa: open_keys criou o device.key");
+        assert!(
+            created.device_created(),
+            "premissa: open_keys criou o device.key"
+        );
         assert!(
             matches!(identity, Some(keys::LocalIdentity::Primary(_))),
             "premissa: modo primário"
@@ -3131,7 +3160,10 @@ mod tests {
         .unwrap();
 
         let (identity, device, db_key, created) = open_keys(&args, FAST).unwrap();
-        assert!(!created, "premissa: device pareado não cria device.key");
+        assert!(
+            !created.device_created(),
+            "premissa: device pareado não cria device.key"
+        );
         assert!(
             matches!(identity, Some(keys::LocalIdentity::Paired(_))),
             "premissa: modo pareado"
@@ -3179,6 +3211,52 @@ mod tests {
             !dir.path().join("device.key").exists(),
             "deixou o device.key que acabou de criar depois da recusa"
         );
+        assert!(
+            dir.path().join("identity.key").exists(),
+            "apagou a identity.key que já existia"
+        );
+    }
+
+    #[test]
+    fn a_refused_db_key_open_removes_the_master_it_created() {
+        let (dir, pass) = data_dir_and_passphrase();
+        plain_database(&dir.path().join("mls.outbox.db"));
+        let args = key_args(dir.path(), &pass, false, &[]);
+
+        let err = open_keys(&args, FAST)
+            .err()
+            .expect("o chat devia recusar banco em claro com chaves seladas");
+
+        assert!(err.to_string().contains("banco em claro"), "{err}");
+        assert!(
+            !dir.path().join("identity.key").exists(),
+            "deixou a mestra que acabou de criar depois da recusa"
+        );
+        assert!(
+            !dir.path().join("device.key").exists(),
+            "deixou o device.key que acabou de criar depois da recusa"
+        );
+    }
+
+    #[test]
+    fn a_refused_db_key_open_keeps_a_device_key_that_already_existed() {
+        let (dir, pass) = data_dir_and_passphrase();
+        let secret = keys::read_passphrase_file(&pass).unwrap();
+        keys::load(dir.path(), Some(secret.as_slice()), false, FAST).unwrap();
+        plain_database(&dir.path().join("mls.sqlite"));
+        let before = std::fs::read(dir.path().join("device.key")).unwrap();
+        let args = key_args(dir.path(), &pass, false, &[]);
+
+        let err = open_keys(&args, FAST)
+            .err()
+            .expect("o chat devia recusar banco em claro com chaves seladas");
+
+        assert!(err.to_string().contains("banco em claro"), "{err}");
+        assert_eq!(
+            std::fs::read(dir.path().join("device.key")).unwrap(),
+            before,
+            "apagou um device.key preexistente na recusa do open_db_key"
+        );
     }
 
     #[test]
@@ -3195,7 +3273,10 @@ mod tests {
         .unwrap();
 
         let (identity, device, db_key, created) = open_keys(&args, FAST).unwrap();
-        assert!(created, "premissa: open_keys criou o device.key");
+        assert!(
+            created.device_created(),
+            "premissa: open_keys criou o device.key"
+        );
         let _chat = open_chat(
             dir.path(),
             identity.as_ref().unwrap(),
@@ -3209,6 +3290,128 @@ mod tests {
         assert!(
             dir.path().join("device.key").exists(),
             "apagou o device.key de uma abertura bem-sucedida"
+        );
+    }
+
+    /// P31 (e), achado da revisão: erro depois de `Chat::open` gravar o estado MLS com a chave nova
+    /// não pode apagar o `device.key`, senão a próxima abertura recusa por `DeviceMismatch`. O symlink
+    /// pendurado em `mls.outbox.db` passa em `check_db` e falha em `Outbox::open`, depois do certificado
+    /// já gravado em `mls.sqlite`. Retirar o symlink e repetir tem de funcionar com a mesma chave.
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_after_chat_open_wrote_state_keeps_the_new_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = parse(
+            &[
+                "--data-dir",
+                dir.path().to_str().unwrap(),
+                "--no-passphrase",
+            ],
+            None,
+        )
+        .unwrap();
+        let (identity, device, db_key, created) = open_keys(&args, FAST).unwrap();
+        assert!(created.device_created());
+        std::os::unix::fs::symlink(
+            dir.path().join("nao-existe/outbox"),
+            dir.path().join("mls.outbox.db"),
+        )
+        .unwrap();
+
+        let err = open_chat(
+            dir.path(),
+            identity.as_ref().unwrap(),
+            &device,
+            db_key.as_ref(),
+            chat_config(),
+            created,
+        )
+        .map(|_| ())
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                err.downcast_ref::<Error>(),
+                Some(Error::Crypto(kin_crypto::Error::Storage(_)))
+            ),
+            "erro inesperado: {err}"
+        );
+        assert!(
+            dir.path().join("mls.sqlite").exists(),
+            "premissa: o Chat::open gravou o estado com a chave nova"
+        );
+        assert!(
+            dir.path().join("device.key").exists(),
+            "apagou o device.key de um estado MLS que já o referencia"
+        );
+        assert!(
+            dir.path().join("identity.key").exists(),
+            "apagou a identity.key de um estado MLS que já o referencia"
+        );
+
+        std::fs::remove_file(dir.path().join("mls.outbox.db")).unwrap();
+        let (identity, device, db_key, created) = open_keys(&args, FAST).unwrap();
+        assert!(
+            !created.device_created(),
+            "premissa: a chave sobreviveu à falha"
+        );
+        let _chat = open_chat(
+            dir.path(),
+            identity.as_ref().unwrap(),
+            &device,
+            db_key.as_ref(),
+            chat_config(),
+            created,
+        )
+        .unwrap();
+    }
+
+    /// P31 (e), achado da revisão (corrida/`--protect` concorrente): o guard só apaga o mesmo arquivo
+    /// que esta execução criou; um `device.key` trocado no caminho depois da criação fica.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_chat_open_keeps_a_device_key_replaced_after_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        StandaloneIdentity::generate()
+            .save(&dir.path().join("identity.key"))
+            .unwrap();
+        plain_db_of_another_identity(&dir.path().join("mls.sqlite"));
+        let args = parse(
+            &[
+                "--data-dir",
+                dir.path().to_str().unwrap(),
+                "--no-passphrase",
+            ],
+            None,
+        )
+        .unwrap();
+        let (identity, device, db_key, created) = open_keys(&args, FAST).unwrap();
+        assert!(created.device_created());
+        let replacement = dir.path().join("outro-device.key");
+        std::fs::write(&replacement, b"arquivo de outro processo").unwrap();
+        std::fs::rename(&replacement, dir.path().join("device.key")).unwrap();
+
+        let err = open_chat(
+            dir.path(),
+            identity.as_ref().unwrap(),
+            &device,
+            db_key.as_ref(),
+            chat_config(),
+            created,
+        )
+        .map(|_| ())
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                err.downcast_ref::<Error>(),
+                Some(Error::Crypto(kin_crypto::Error::IdentityMismatch))
+            ),
+            "erro inesperado: {err}"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("device.key")).unwrap(),
+            b"arquivo de outro processo"
         );
     }
 }
