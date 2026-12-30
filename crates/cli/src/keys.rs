@@ -583,7 +583,8 @@ pub(crate) struct CreatedKeys {
 
 impl CreatedKeys {
     pub(crate) fn guard(&self) -> CreatedKeyGuard {
-        CreatedKeyGuard::new([self.device.clone(), self.master.clone()])
+        let _ = &self.master;
+        CreatedKeyGuard::new([self.device.clone()])
     }
 
     #[cfg(test)]
