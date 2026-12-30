@@ -2800,7 +2800,7 @@ impl Chat {
     /// segue admitido. Erro de leitura do store sobe (falha fechada). O `on_key_package` não usa esta
     /// recusa: o `KeyPackage` do revogado segue o caminho de sempre (`Revoked`, `refused_key_packages`).
     fn refused_without_certificate(&self, peer: &PeerId) -> Result<bool, Error> {
-        if self.hello_certificate.contains_key(peer) || self.knows(peer) {
+        if self.hello_certificate.contains_key(peer) && self.knows(peer) {
             return Ok(false);
         }
         if let Some(certificate) = self.known_peer_certificates.get(peer) {
