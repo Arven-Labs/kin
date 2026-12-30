@@ -14,7 +14,9 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider as _;
 use openmls_traits::signatures::Signer as _;
 
-use crate::device::{META_CERT, META_REQUEST, META_REQUESTED_AT, META_SIGNER, ensure_signer_pair};
+use crate::device::{
+    META_CERT, META_REQUEST, META_REQUESTED_AT, META_SIGNER, ensure_signer_pair, read_stored_signer,
+};
 use crate::provider::Provider;
 use crate::{CryptoDevice, Error};
 
@@ -58,10 +60,7 @@ impl PendingDevice {
             });
         }
         let signer = match signer_public {
-            Some(public) => {
-                SignatureKeyPair::read(provider.storage(), &public, SignatureScheme::ED25519)
-                    .ok_or_else(|| Error::storage("chave de assinatura ausente no banco"))?
-            }
+            Some(public) => read_stored_signer(&provider, &public)?,
             None => {
                 let signer = SignatureKeyPair::new(SignatureScheme::ED25519).map_err(Error::mls)?;
                 signer.store(provider.storage()).map_err(Error::mls)?;

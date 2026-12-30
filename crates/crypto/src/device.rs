@@ -353,13 +353,28 @@ enum StoredSigner {
     Complete(SignatureKeyPair, Box<kin_identity::DeviceCertificate>),
 }
 
-/// P31 (bc): o `SignatureKeyPair::read` do openmls devolve o par guardado sem conferir a privada contra
-/// a pública. Um par incoerente (banco adulterado) abriria e o device assinaria com uma chave que
+/// P31 (bc): o `SignatureKeyPair::read` do openmls usa a pública só como id e devolve o JSON guardado
+/// sem conferir o campo `public` contra ela. Lê o signer pela pública de `kin_meta` e recusa se o par
+/// guardado é de outra chave.
+pub(crate) fn read_stored_signer(
+    provider: &Provider,
+    public: &[u8],
+) -> Result<SignatureKeyPair, Error> {
+    let signer = SignatureKeyPair::read(provider.storage(), public, SignatureScheme::ED25519)
+        .ok_or_else(|| Error::storage("chave de assinatura ausente no banco"))?;
+    if signer.public() != public {
+        return Err(Error::SignerKeyMismatch);
+    }
+    Ok(signer)
+}
+
+/// P31 (bc): confere que a privada guardada corresponde à pública do signer (o `read` do openmls
+/// não confere). Um par incoerente (banco adulterado) abriria e o device assinaria com uma chave que
 /// ninguém valida (mudo); assina um desafio e confere com a pública guardada.
 pub(crate) fn ensure_signer_pair(signer: &SignatureKeyPair) -> Result<(), Error> {
     const PROBE: &[u8] = b"kin/signer-pair/v1";
+    let public = public_key_from_ed25519(signer.public()).map_err(|_| Error::SignerKeyMismatch)?;
     let signature = signer.sign(PROBE).map_err(|_| Error::SignerKeyMismatch)?;
-    let public = public_key_from_ed25519(signer.public())?;
     if !public.verify(PROBE, &signature) {
         return Err(Error::SignerKeyMismatch);
     }
@@ -375,8 +390,7 @@ fn load_signer(provider: &Provider) -> Result<StoredSigner, Error> {
         (None, Some(_)) => return Ok(StoredSigner::PartialCertificate),
         (Some(public), Some(cert)) => (public, cert),
     };
-    let signer = SignatureKeyPair::read(provider.storage(), &public, SignatureScheme::ED25519)
-        .ok_or_else(|| Error::storage("chave de assinatura ausente no banco"))?;
+    let signer = read_stored_signer(provider, &public)?;
     let cert = kin_identity::DeviceCertificate::from_bytes(&cert)?;
     Ok(StoredSigner::Complete(signer, Box::new(cert)))
 }
