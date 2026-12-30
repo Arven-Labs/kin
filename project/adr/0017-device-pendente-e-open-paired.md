@@ -53,6 +53,11 @@ onde guardar a chave e o pedido entre pedir e receber o certificado, e como reab
   (certificado sem signer) e `PendingDevice::open` (certificado sem signer), sem gravar nem sobrescrever `kin_meta`; pendente/novo
   segue `NotPaired`/`PairingInProgress`/`AlreadyPaired`. `build` chama `certificate.verify()` e confere a chave MLS do certificado
   desde a Sessão 80 (PR #722, S3).
+- **Par privada/pública do signer**: **atualização (Sessão 112, PR #1051, P31 bc)** — o `SignatureKeyPair::read` do openmls devolve o par
+  guardado sem conferir a privada contra a pública; `Error::SignerKeyMismatch` e `ensure_signer_pair` (campo `public` do JSON igual a
+  `signer_public` do `kin_meta`, pública Ed25519 forte e privada que assina/verifica `kin/signer-pair/v1`) rodam em `build`/`open_paired`
+  (depois dos checks de identidade/certificado) e em `PendingDevice::open`. Limite: o `kin` normal imprime o `Debug`
+  (`Error: Crypto(SignerKeyMismatch)`), não o texto do `Display` (só `kin pair` mostra o texto).
 - Dois `request()` concorrentes podem divergir do código mostrado (S1): falha fechado.
 - O signer MLS e o estado MLS seguem **em claro** no SQLite (0600): P13. Restaurar backup antigo reverte contadores (T6 do ADR 0011).
 - Aceita certificado v3 (da mestra) na instalação e na reabertura: o trinco v4 vs v3 é da fatia 3 (S5). **Atualização (Sessão 27): a 3e-i (ADR 0030) passou a recusar v3 nos dois pontos.**
