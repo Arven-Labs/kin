@@ -391,9 +391,6 @@ fn ed25519_bytes_of_peer_id(peer: &PeerId) -> Option<[u8; 32]> {
         return None;
     }
     let key = PublicKey::try_decode_protobuf(key).ok()?;
-    if key.to_peer_id() != *peer {
-        return None;
-    }
     ed25519_bytes(&key).ok()
 }
 
