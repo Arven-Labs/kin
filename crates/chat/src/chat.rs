@@ -2648,16 +2648,22 @@ impl Chat {
                 return Ok(());
             }
             // P31 (au): `Hello` repetido não gera um `KeyPackage` (e uma escrita no banco) a cada vez.
-            if self.key_packages_sent.contains_key(&peer)
-                || self.key_packages_sent.len() < MAX_HELD_KEY_PACKAGES
+            // P31 (au4): a tentativa só é contada depois de `key_package()` dar certo; erro de storage não
+            // gasta o teto de 8.
+            let tracked = self.key_packages_sent.contains_key(&peer)
+                || self.key_packages_sent.len() < MAX_HELD_KEY_PACKAGES;
+            if tracked
+                && self
+                    .key_packages_sent
+                    .get(&peer)
+                    .is_some_and(|sent| *sent >= MAX_HELLO_KEY_PACKAGES)
             {
-                let sent = self.key_packages_sent.entry(peer).or_insert(0);
-                if *sent >= MAX_HELLO_KEY_PACKAGES {
-                    return Ok(());
-                }
-                *sent += 1;
+                return Ok(());
             }
             let kp = self.device.key_package()?;
+            if tracked {
+                *self.key_packages_sent.entry(peer).or_insert(0) += 1;
+            }
             self.transmit(peer, &Envelope::KeyPackage(kp));
         }
         Ok(())
