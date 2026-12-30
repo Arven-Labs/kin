@@ -418,7 +418,11 @@ impl Provider {
             .map_err(Error::storage)?;
         let mut found = false;
         for (row_identity, row_signing, row_network, row_nostr, bytes) in rows {
-            decode_revocation_row(row_identity, row_signing, row_network, row_nostr, bytes)?;
+            if decode_revocation_row(row_identity, row_signing, row_network, row_nostr, bytes)
+                .is_err()
+            {
+                continue;
+            }
             found = true;
         }
         Ok(found)
