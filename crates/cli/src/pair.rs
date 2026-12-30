@@ -254,7 +254,9 @@ fn pending_open_refusal(error: &kin_crypto::Error) -> bool {
 fn request_at_refusal(error: &kin_crypto::Error) -> bool {
     matches!(
         error,
-        kin_crypto::Error::DeviceMismatch | kin_crypto::Error::Identity(_)
+        kin_crypto::Error::DeviceMismatch
+            | kin_crypto::Error::Identity(_)
+            | kin_crypto::Error::Storage(_)
     )
 }
 
