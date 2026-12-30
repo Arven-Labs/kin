@@ -2621,7 +2621,7 @@ impl Chat {
         // com tombstone da própria identidade) também é ignorado: nem token, nem pedido, nem `NotAdmitted`,
         // nem `KeyPackage`. O `lost_state` fica: com uma conversa viva, ele é o que segura a fila.
         if self.presented_refused(&peer)?
-            || (!had_certificate && self.refused_without_certificate(&peer)?)
+            || (had_certificate && self.refused_without_certificate(&peer)?)
         {
             self.held_key_packages.remove(&peer);
             return Ok(());
