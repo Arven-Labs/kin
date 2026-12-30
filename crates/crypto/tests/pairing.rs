@@ -1018,7 +1018,8 @@ fn a_v3_database_of_another_identity_still_reports_identity_mismatch() {
 }
 
 /// P31 (ba): num banco v3 (certificado da mestra), o trinco v4 é dito antes de as chaves de rede e
-/// Nostr serem conferidas; outra chave de rede não esconde `NotAuthorityIssued` atrás de `DeviceMismatch`.
+/// Nostr serem conferidas; as chaves de outro device não escondem `NotAuthorityIssued` atrás de
+/// `DeviceMismatch`.
 #[test]
 fn a_v3_database_reports_not_authority_issued_before_device_mismatch() {
     let master = StandaloneIdentity::generate();
@@ -1040,8 +1041,9 @@ fn a_v3_database_reports_not_authority_issued_before_device_mismatch() {
     assert!(matches!(result, Err(Error::NotAuthorityIssued)));
 }
 
-/// P31 (ba): o certificado guardado num banco v3 não cobre o signer (outro par coerente copiado de
-/// outro banco): o trinco v4 é dito antes de `InvalidCredential`.
+/// P31 (ba): o certificado guardado num banco v3 não cobre o signer copiado de outro banco (o que
+/// também deixa `signer_public` divergente do par): o trinco v4 é dito antes de `InvalidCredential`
+/// e de `SignerKeyMismatch`.
 #[test]
 fn a_v3_database_reports_not_authority_issued_before_invalid_credential() {
     let master = StandaloneIdentity::generate();
@@ -1082,7 +1084,10 @@ fn a_tampered_v3_certificate_fails_verify_before_not_authority_issued() {
     kin_identity::DeviceCertificate::from_bytes(&forged)
         .expect("os bytes adulterados ainda decodificam: a recusa vem do verify, não do parser");
     assert!(
-        broken.verify().is_err(),
+        matches!(
+            broken.verify(),
+            Err(kin_identity::Error::InvalidCertificate)
+        ),
         "o certificado v3 adulterado não passa no verify"
     );
     let conn = rusqlite::Connection::open(&db).unwrap();
