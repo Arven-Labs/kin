@@ -624,6 +624,15 @@ fn truncate_stored_signer_private(db: &Path) {
     replace_stored_signer_blob(db, &serde_json::to_vec(&stored).unwrap());
 }
 
+/// P31 (bc): troca o campo `public` do par guardado por bytes que não são uma chave Ed25519 válida,
+/// mantendo a privada.
+fn replace_stored_signer_public(db: &Path, public: Vec<u8>) {
+    let blob = stored_signer_blob(db);
+    let mut stored: serde_json::Value = serde_json::from_slice(&blob).unwrap();
+    stored["public"] = serde_json::json!(public);
+    replace_stored_signer_blob(db, &serde_json::to_vec(&stored).unwrap());
+}
+
 // ---- P31 (bc): par privada/pública do signer ----
 
 #[test]
@@ -746,6 +755,95 @@ fn a_pending_device_refuses_a_signer_replaced_by_another_coherent_pair() {
     assert!(matches!(result, Err(Error::SignerKeyMismatch)));
     assert_eq!(stored_signer_blob(&db), signer_before);
     assert_eq!(meta_value(&db, "signer_public"), meta_signer_before);
+}
+
+#[test]
+fn opening_a_master_device_refuses_a_signer_with_a_malformed_public_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_in(&dir, "kin.db");
+    let ana = StandaloneIdentity::generate();
+    let device = DeviceKey::generate();
+    let (net, nostr) = (device.public_key(), device.nostr_public_key());
+    drop(CryptoDevice::open(&ana, &net, &nostr, &db, 1, None).unwrap());
+    replace_stored_signer_public(&db, vec![0u8; 31]);
+
+    let result = CryptoDevice::open(&ana, &net, &nostr, &db, 2, None);
+
+    assert!(matches!(result, Err(Error::SignerKeyMismatch)));
+}
+
+#[test]
+fn open_paired_refuses_a_signer_with_a_malformed_public_key() {
+    let master = StandaloneIdentity::generate();
+    let primary = primary_of(&master);
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_in(&dir, "new.db");
+    let key = DeviceKey::generate();
+    drop(pair(&db, &key, &primary));
+    replace_stored_signer_public(&db, vec![0u8; 31]);
+
+    let result = CryptoDevice::open_paired(
+        &master.id(),
+        &key.public_key(),
+        &key.nostr_public_key(),
+        &db,
+        None,
+    );
+
+    assert!(matches!(result, Err(Error::SignerKeyMismatch)));
+}
+
+/// P31 (bc): o par trocado no banco não pode esconder o erro de identidade que vem antes na ordem de
+/// `open_paired` (o certificado é conferido e comparado à identidade esperada antes do signer).
+#[test]
+fn open_paired_reports_identity_mismatch_before_a_swapped_signer_pair() {
+    let master = StandaloneIdentity::generate();
+    let primary = primary_of(&master);
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_in(&dir, "new.db");
+    let other = db_in(&dir, "other.db");
+    let key = DeviceKey::generate();
+    drop(pair(&db, &key, &primary));
+    drop(PendingDevice::open(&other, None).unwrap());
+    replace_stored_signer_blob(&db, &stored_signer_blob(&other));
+    let expected_other = StandaloneIdentity::generate().id();
+
+    let result = CryptoDevice::open_paired(
+        &expected_other,
+        &key.public_key(),
+        &key.nostr_public_key(),
+        &db,
+        None,
+    );
+
+    assert!(matches!(result, Err(Error::IdentityMismatch)));
+}
+
+/// P31 (bc): o par trocado no banco não pode esconder `DeviceMismatch` em `build` (identidade e chaves de
+/// rede são conferidas antes do certificado e do signer).
+#[test]
+fn opening_a_master_device_reports_device_mismatch_before_a_swapped_signer_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_in(&dir, "kin.db");
+    let other = db_in(&dir, "other.db");
+    let ana = StandaloneIdentity::generate();
+    let device = DeviceKey::generate();
+    let wrong = DeviceKey::generate();
+    let (net, nostr) = (device.public_key(), device.nostr_public_key());
+    drop(CryptoDevice::open(&ana, &net, &nostr, &db, 1, None).unwrap());
+    drop(CryptoDevice::open(&ana, &net, &nostr, &other, 1, None).unwrap());
+    replace_stored_signer_blob(&db, &stored_signer_blob(&other));
+
+    let result = CryptoDevice::open(
+        &ana,
+        &wrong.public_key(),
+        &wrong.nostr_public_key(),
+        &db,
+        2,
+        None,
+    );
+
+    assert!(matches!(result, Err(Error::DeviceMismatch)));
 }
 
 #[test]
