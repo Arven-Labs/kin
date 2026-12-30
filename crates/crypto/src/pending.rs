@@ -14,7 +14,7 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider as _;
 use openmls_traits::signatures::Signer as _;
 
-use crate::device::{META_CERT, META_REQUEST, META_REQUESTED_AT, META_SIGNER};
+use crate::device::{META_CERT, META_REQUEST, META_REQUESTED_AT, META_SIGNER, ensure_signer_pair};
 use crate::provider::Provider;
 use crate::{CryptoDevice, Error};
 
@@ -42,7 +42,8 @@ pub struct PendingDevice {
 
 impl PendingDevice {
     /// Abre (ou cria) o banco pendente em `path`. Recusa um banco que já tem certificado
-    /// ([`Error::AlreadyPaired`]) e um certificado sem `signer_public` ([`Error::IncompleteDeviceState`]).
+    /// ([`Error::AlreadyPaired`]), um certificado sem `signer_public` ([`Error::IncompleteDeviceState`])
+    /// e um signer cuja chave privada não corresponde à pública ([`Error::SignerKeyMismatch`], P31 bc).
     /// Reaproveita a chave MLS guardada ou gera uma, sem certificá-la.
     pub fn open(path: &Path, key: Option<&DbKey>) -> Result<Self, Error> {
         let provider = Provider::open(Some(path), key)?;
@@ -68,6 +69,7 @@ impl PendingDevice {
                 signer
             }
         };
+        ensure_signer_pair(&signer)?;
         Ok(Self { provider, signer })
     }
 

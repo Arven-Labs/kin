@@ -11,6 +11,7 @@ use openmls::prelude::{
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider as _;
+use openmls_traits::signatures::Signer as _;
 
 use crate::provider::{Provider, StoreOutcome};
 use crate::{Error, credential};
@@ -54,8 +55,9 @@ impl CryptoDevice {
     /// Device persistente: o estado MLS vive no banco SQLite em `path`. Na primeira vez gera e
     /// certifica a chave; nas seguintes recarrega a mesma. Falha se o banco é de outra identidade ou
     /// foi criado com outra chave de rede ou Nostr, se o certificado guardado não passa em `verify` ou
-    /// não cobre a chave MLS guardada (P31 b), ou se só um de `signer_public`/`device_certificate`
-    /// existe ([`Error::IncompleteDeviceState`], P31 l). Com `key` o banco é cifrado (SQLCipher, P13); a
+    /// não cobre a chave MLS guardada (P31 b), se só um de `signer_public`/`device_certificate`
+    /// existe ([`Error::IncompleteDeviceState`], P31 l) ou se a chave privada guardada não corresponde à
+    /// pública do signer ([`Error::SignerKeyMismatch`], P31 bc). Com `key` o banco é cifrado (SQLCipher, P13); a
     /// política de abertura (chave errada, ausente, banco em claro) está em [`crate::open_db`].
     pub fn open(
         identity: &dyn IdentityProvider,
@@ -80,8 +82,9 @@ impl CryptoDevice {
     /// (o chamador a recebeu fora de banda no pareamento): o certificado é verificado a cada abertura e
     /// tem de ser dela ([`Error::IdentityMismatch`]). Falha também se o banco não tem certificado
     /// ([`Error::NotPaired`]), se há certificado sem `signer_public` no banco
-    /// ([`Error::IncompleteDeviceState`]) ou se as chaves de rede ou Nostr não são as do certificado
-    /// ([`Error::DeviceMismatch`]). O certificado tem de ser v4, de uma autoridade: um banco criado pela
+    /// ([`Error::IncompleteDeviceState`]), se a chave privada guardada não corresponde à pública do
+    /// signer ([`Error::SignerKeyMismatch`], P31 bc) ou se as chaves de rede ou Nostr não são as do
+    /// certificado ([`Error::DeviceMismatch`]). O certificado tem de ser v4, de uma autoridade: um banco criado pela
     /// mestra (v3) é recusado com [`Error::NotAuthorityIssued`] (trinco v4, P30 3e-i).
     pub fn open_paired(
         expected: &IdentityId,
@@ -118,6 +121,7 @@ impl CryptoDevice {
         if certificate.signing_key != public_key_from_ed25519(signer.public())? {
             return Err(Error::InvalidCredential);
         }
+        ensure_signer_pair(&signer)?;
         Ok(Self::assemble(provider, signer, certificate))
     }
 
@@ -186,6 +190,7 @@ impl CryptoDevice {
         if certificate.signing_key != public_key_from_ed25519(signer.public())? {
             return Err(Error::InvalidCredential);
         }
+        ensure_signer_pair(&signer)?;
         Ok(Self::assemble(provider, signer, certificate))
     }
 
@@ -346,6 +351,19 @@ enum StoredSigner {
     Pending,
     PartialCertificate,
     Complete(SignatureKeyPair, Box<kin_identity::DeviceCertificate>),
+}
+
+/// P31 (bc): o `SignatureKeyPair::read` do openmls devolve o par guardado sem conferir a privada contra
+/// a pública. Um par incoerente (banco adulterado) abriria e o device assinaria com uma chave que
+/// ninguém valida (mudo); assina um desafio e confere com a pública guardada.
+pub(crate) fn ensure_signer_pair(signer: &SignatureKeyPair) -> Result<(), Error> {
+    const PROBE: &[u8] = b"kin/signer-pair/v1";
+    let signature = signer.sign(PROBE).map_err(|_| Error::SignerKeyMismatch)?;
+    let public = public_key_from_ed25519(signer.public())?;
+    if !public.verify(PROBE, &signature) {
+        return Err(Error::SignerKeyMismatch);
+    }
+    Ok(())
 }
 
 /// Classifica os metadados do device e recarrega signer e certificado nos dois presentes.
