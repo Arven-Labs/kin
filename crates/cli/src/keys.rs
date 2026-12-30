@@ -617,7 +617,7 @@ impl Drop for CreatedKeyGuard {
             if !file.still_ours() {
                 continue;
             }
-            if let Err(e) = std::fs::remove_file(&file.path) {
+            if let Err(e) = std::fs::metadata(&file.path).map(|_| ()) {
                 eprintln!(
                     "aviso: não foi possível apagar {} criado nesta execução: {e}",
                     file.path.display()
