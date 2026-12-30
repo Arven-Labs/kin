@@ -18,7 +18,7 @@ A senha só podia ser definida (criação ou `--protect`). Sem troca, quem expô
 - Remover a senha (voltar para claro): enfraquece sem ganho; fora de escopo.
 
 ## Consequências / limites aceitos
-- **Sem trava de diretório**: dois `kin passwd` ao mesmo tempo, ou um `kin` criando `device.key`/`db.key` durante a troca, podem deixar senhas mistas (recuperável com `old`/`new` certos). O texto manda fechar o kin. Gatilho para travar: o `kin` ganhar outro escritor das chaves.
+- **Sem trava de diretório**: dois `kin passwd` ao mesmo tempo, ou um `kin` criando `device.key`/`db.key` durante a troca, podem deixar senhas mistas (recuperável com `old`/`new` certos). O texto manda fechar o kin. Gatilho para travar: o `kin` ganhar outro escritor das chaves. (**Superado na Atualização da Sessão 117**, abaixo: os comandos que escrevem chaves agora têm trava de diretório.)
 - Blocos do arquivo antigo podem seguir no disco (mesmo limite do `protect_with`).
 - Repetir com **outra** senha nova depois de uma queda falha sem alterar nada; o erro explica.
 - Custo: até ~6 derivações Argon2id por arquivo (não medido em tempo real).
