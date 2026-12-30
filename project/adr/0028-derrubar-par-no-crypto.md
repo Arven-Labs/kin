@@ -27,7 +27,8 @@ outro certificado por um `Update` (P31 q: o MLS não vincula a credencial do lea
    solta e `UpdatePath`) ou o de cada proposta (`update.sender()`); sender que não é membro vira `Unsupported`, membro ausente vira `Malformed`.
    **Atualização (Sessão 119, P31 aq):** a mesma `verify_continuity` roda em `verify_pending_updates` antes das três operações do committer que
    consomem a fila de propostas (`commit_pending`, `rotate_keys` — via `self_update` — e `invite` — via `add_members`), conferindo a última
-   `Update` de cada membro (a seleção de `filter_proposals` do openmls).
+   `Update` de cada membro (a seleção de `filter_proposals` do openmls; o openmls ainda descarta a própria `Update` do committer do commit,
+   usando o `UpdatePath`, e aqui ela é conferida também — mais estrito. `Sender` que não é membro devolve `Unsupported`).
 
 ## Alternativas descartadas
 

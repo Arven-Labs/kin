@@ -259,10 +259,11 @@ impl Conversation {
     fn verify_pending_updates(&self) -> Result<(), Error> {
         let mut latest: Vec<(u32, &LeafNode, Sender)> = Vec::new();
         for proposal in self.group.pending_proposals() {
-            let (Proposal::Update(update), Sender::Member(index)) =
-                (proposal.proposal(), proposal.sender())
-            else {
+            let Proposal::Update(update) = proposal.proposal() else {
                 continue;
+            };
+            let Sender::Member(index) = proposal.sender() else {
+                return Err(Error::Unsupported);
             };
             let leaf = update.leaf_node();
             if let Some(slot) = latest
@@ -284,7 +285,6 @@ impl Conversation {
     /// `expected` exige identidade e/ou Peer ID de rede específicos. As propostas `Update` guardadas são
     /// reconferidas antes (P31 aq): `add_members` consome a fila do mesmo jeito que o commit.
     pub fn invite(&mut self, key_package: &[u8], expected: &Expected) -> Result<Invite, Error> {
-        self.verify_pending_updates()?;
         let inner = &self.device.0;
         let key_package = KeyPackageIn::tls_deserialize_exact(key_package)
             .map_err(|_| Error::Malformed)?
@@ -297,6 +297,9 @@ impl Conversation {
             &Own::of(inner),
             &inner.provider,
         )?;
+        // A fila é conferida depois de validar o convidado (mantém a precedência dos erros dele) e antes de
+        // marcar o regime (uma recusa da fila não pode deixar a marca de um convidado que não entrou).
+        self.verify_pending_updates()?;
         // O par é aceito a partir daqui (o `expected` já conferiu): marca o regime v4 antes de gravar o
         // commit (ADR 0031). Se o `add_members` falhar depois, a marca fica, na direção segura.
         credential::mark_regime(&who, &Own::of(inner), &inner.provider)?;
@@ -821,6 +824,25 @@ mod tests {
         assert!(matches!(
             p.conv_ana.invite(&key_package, &Expected::default()),
             Err(Error::Revoked)
+        ));
+        assert_eq!(p.conv_ana.epoch(), epoch);
+        assert_eq!(p.conv_ana.group.members().count(), members);
+        assert_queued_update_remains(&p.conv_ana);
+    }
+
+    #[test]
+    fn a_pending_update_of_a_latched_identity_is_refused_by_invite() {
+        let mut p = pair_full();
+        queue_bia_rotation(&mut p);
+        latch_bia_in_ana(&p);
+        let cleo = device_of(&StandaloneIdentity::generate());
+        let key_package = cleo.key_package().unwrap();
+        let epoch = p.conv_ana.epoch();
+        let members = p.conv_ana.group.members().count();
+
+        assert!(matches!(
+            p.conv_ana.invite(&key_package, &Expected::default()),
+            Err(Error::Downgrade)
         ));
         assert_eq!(p.conv_ana.epoch(), epoch);
         assert_eq!(p.conv_ana.group.members().count(), members);
