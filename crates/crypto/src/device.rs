@@ -353,8 +353,8 @@ fn load_signer(provider: &Provider) -> Result<StoredSigner, Error> {
     let (signer, certificate) = (provider.meta(META_SIGNER)?, provider.meta(META_CERT)?);
     let (public, cert) = match (signer, certificate) {
         (None, None) => return Ok(StoredSigner::Absent),
-        (Some(_), None) => return Ok(StoredSigner::Pending),
-        (None, Some(_)) => return Ok(StoredSigner::PartialCertificate),
+        (Some(_), None) => return Ok(StoredSigner::PartialCertificate),
+        (None, Some(_)) => return Ok(StoredSigner::Pending),
         (Some(public), Some(cert)) => (public, cert),
     };
     let signer = SignatureKeyPair::read(provider.storage(), &public, SignatureScheme::ED25519)
