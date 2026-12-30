@@ -72,8 +72,9 @@ pub enum Error {
         "estado do device incompleto no banco: a chave de assinatura e o certificado têm de existir juntos; restaure o backup ou use um --data-dir novo"
     )]
     IncompleteDeviceState,
-    /// P31 (bc): a chave privada do signer guardado no banco não deriva a pública guardada (banco
-    /// adulterado): o device assinaria com algo que ninguém valida, ou seja, mudo.
+    /// P31 (bc): o signer guardado no banco não confere com a pública registrada (`kin_meta`): a
+    /// privada não deriva a pública, o par do JSON é de outra chave ou a pública é inválida (banco
+    /// adulterado). Sem a recusa o device assinaria com algo que ninguém valida, ou seja, mudo.
     #[error(
         "a chave de assinatura guardada no banco não corresponde à chave pública dela; restaure o backup ou use um --data-dir novo"
     )]

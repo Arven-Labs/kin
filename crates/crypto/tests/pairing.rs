@@ -711,10 +711,20 @@ fn opening_a_device_refuses_a_signer_with_a_truncated_private_key() {
     let (net, nostr) = (device.public_key(), device.nostr_public_key());
     drop(CryptoDevice::open(&ana, &net, &nostr, &db, 1, None).unwrap());
     truncate_stored_signer_private(&db);
+    let signer_before = stored_signer_blob(&db);
+    let meta_signer_before = meta_value(&db, "signer_public");
+    let cert_before = meta_value(&db, "device_certificate");
 
     let result = CryptoDevice::open(&ana, &net, &nostr, &db, 2, None);
 
     assert!(matches!(result, Err(Error::SignerKeyMismatch)));
+    assert_eq!(
+        stored_signer_blob(&db),
+        signer_before,
+        "a recusa não apaga nada"
+    );
+    assert_eq!(meta_value(&db, "signer_public"), meta_signer_before);
+    assert_eq!(meta_value(&db, "device_certificate"), cert_before);
 }
 
 /// P31 (bc): trocar o par guardado por outro par coerente (privada e pública juntas) deixando o
