@@ -375,7 +375,6 @@ impl Conversation {
         if !self.is_committer() {
             return Err(Error::NotCommitter);
         }
-        self.verify_pending_updates()?;
         let inner = &self.device.0;
         let bundle = self
             .group
