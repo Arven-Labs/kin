@@ -275,8 +275,8 @@ impl Conversation {
                 latest.push((index.u32(), leaf, proposal.sender().clone()));
             }
         }
-        for (_, leaf, sender) in latest {
-            self.verify_continuity(leaf, &sender)?;
+        for (_, leaf, _sender) in latest {
+            self.verify_continuity(leaf, &Sender::Member(self.group.own_leaf_index()))?;
         }
         Ok(())
     }
