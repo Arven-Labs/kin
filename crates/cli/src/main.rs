@@ -387,7 +387,8 @@ fn parse_from(
 /// em claro (P13 fatia 3, ADR 0045). Com `--serve-relay` isso não acontece: o relay não abre banco nem a
 /// identidade (P31 (g): só o `device.key`), e o primeiro e o terceiro valores devolvidos são `None`.
 /// O quarto valor são os arquivos de chave criados por esta chamada (para `open_chat` apagá-los se a
-/// abertura for recusada, P31 (e)).
+/// abertura for recusada, P31 (e)). O quinto é a trava exclusiva do `--data-dir` (P31 (f)): o chamador a
+/// mantém viva enquanto usa as chaves/bancos (no chat, até depois de `open_chat`; no relay, só até aqui).
 ///
 /// `params` é o custo do Argon2 de tudo o que for criado ou re-selado aqui (`DEFAULT` em produção; os
 /// testes passam `MIN`).
@@ -401,12 +402,13 @@ fn open_keys(
         DeviceKey,
         Option<kin_identity::DbKey>,
         keys::CreatedKeys,
+        keys::DirLock,
     ),
     Box<dyn std::error::Error>,
 > {
     let dir = &args.data_dir;
     std::fs::create_dir_all(dir)?;
-    let _lock = keys::lock_dir(dir)?;
+    let lock = keys::lock_dir(dir)?;
     let state = keys::files_state(dir)?;
     let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
     let access = keys::decide(&args.keys, state, tty)?;
@@ -466,11 +468,12 @@ fn open_keys(
     if args.serve_relay {
         let device =
             keys::load_device_only(dir, pass, protect, params).map_err(with_keyring_hint)?;
-        return Ok((None, device, None, keys::CreatedKeys::default()));
+        return Ok((None, device, None, keys::CreatedKeys::default(), lock));
     }
     let (identity, device, created_keys) =
         keys::load_tracking_device_key(dir, pass, protect, params).map_err(with_keyring_hint)?;
     let mut created_keys_guard = created_keys.guard();
+    keys::run_test_hook();
     let db_key = keys::open_db_key(dir, pass, protect, params)?;
     created_keys_guard.keep();
     // O pareado só se anuncia depois de o `Chat::open_paired` e o `ensure_current_issuer` passarem (em
@@ -484,7 +487,7 @@ fn open_keys(
             "aviso: o certificado deste device é v4; builds antigos do kin não o leem (atualize os outros devices)"
         );
     }
-    Ok((Some(identity), device, db_key, created_keys))
+    Ok((Some(identity), device, db_key, created_keys, lock))
 }
 
 /// Erros de `Chat::open`/`open_paired` que são recusa de estado de identidade/device/certificado,
@@ -704,9 +707,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         e
     })?;
-    let (identity, device, db_key, created_keys) =
+    let (identity, device, db_key, created_keys, lock) =
         open_keys(&args, kin_identity::KdfParams::DEFAULT)?;
     let Some(identity) = identity else {
+        drop(lock);
         return serve_relay(&args, &device).await;
     };
     let config = NodeConfig {
@@ -726,6 +730,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config,
         created_keys,
     )?;
+    // A trava (P31 (f)) cobre a abertura do chat (inclusive a limpeza do `CreatedKeyGuard` e o banco que
+    // o `Chat::open` cria/migra); depois daqui o processo segue vivo sem ela.
+    drop(lock);
     configure_chat(&mut chat, &args);
     if let Some(notice) = keys::notice_for(&identity) {
         eprintln!("{notice}");
@@ -2573,7 +2580,7 @@ mod tests {
     fn serve_relay_with_sealed_keys_does_not_create_a_db_key() {
         let (dir, pass) = data_dir_and_passphrase();
         let args = key_args(dir.path(), &pass, true, &[]);
-        let (identity, _, db_key, _) = open_keys(&args, FAST).unwrap();
+        let (identity, _, db_key, _, _) = open_keys(&args, FAST).unwrap();
         assert!(identity.is_none(), "o relay não abre identidade");
         assert!(db_key.is_none(), "o relay não devolve chave de banco");
         assert!(
@@ -2597,7 +2604,7 @@ mod tests {
     fn the_chat_path_with_sealed_keys_still_creates_the_db_key() {
         let (dir, pass) = data_dir_and_passphrase();
         let args = key_args(dir.path(), &pass, false, &[]);
-        let (_, _, db_key, _) = open_keys(&args, FAST).unwrap();
+        let (_, _, db_key, _, _) = open_keys(&args, FAST).unwrap();
         assert!(db_key.is_some(), "o chat precisa da chave dos bancos");
         let path = dir.path().join(keys::DB_KEY_FILE);
         assert!(kin_identity::key_file_is_sealed(&path).unwrap());
@@ -2617,7 +2624,7 @@ mod tests {
     fn dir_with_the_passphrase_in_the_keyring(relay: bool) -> (tempfile::TempDir, PathBuf) {
         os_keyring::use_mock_store();
         let (dir, pass) = data_dir_and_passphrase();
-        open_keys(&key_args(dir.path(), &pass, relay, &[]), FAST).unwrap();
+        let _ = open_keys(&key_args(dir.path(), &pass, relay, &[]), FAST).unwrap();
         let secret = keys::read_passphrase_file(&pass).unwrap();
         os_keyring::save_verified(dir.path(), &secret).unwrap();
         (dir, pass)
@@ -2628,8 +2635,10 @@ mod tests {
     #[test]
     fn open_keys_with_keyring_opens_the_keys_with_the_stored_passphrase() {
         let (dir, pass) = dir_with_the_passphrase_in_the_keyring(false);
-        let (by_file, _, _, _) = open_keys(&key_args(dir.path(), &pass, false, &[]), FAST).unwrap();
-        let (by_keyring, _, db_key, _) = open_keys(&keyring_args(dir.path(), false), FAST).unwrap();
+        let (by_file, _, _, _, _) =
+            open_keys(&key_args(dir.path(), &pass, false, &[]), FAST).unwrap();
+        let (by_keyring, _, db_key, _, _) =
+            open_keys(&keyring_args(dir.path(), false), FAST).unwrap();
         assert_eq!(
             by_keyring.expect("o chat devolve a identidade").id(),
             by_file.expect("o chat devolve a identidade").id()
@@ -2641,7 +2650,7 @@ mod tests {
     #[test]
     fn open_keys_with_keyring_serves_a_relay_without_a_db_key() {
         let (dir, _) = dir_with_the_passphrase_in_the_keyring(true);
-        let (_, _, db_key, _) = open_keys(&keyring_args(dir.path(), true), FAST).unwrap();
+        let (_, _, db_key, _, _) = open_keys(&keyring_args(dir.path(), true), FAST).unwrap();
         assert!(db_key.is_none());
         assert!(!dir.path().join(keys::DB_KEY_FILE).exists());
     }
@@ -2743,7 +2752,7 @@ mod tests {
         assert!(open_keys(&chat, FAST).is_err(), "o chat devia recusar");
 
         let relay = key_args(dir.path(), &pass, true, &[]);
-        let (_, _, opened, _) = open_keys(&relay, FAST).unwrap();
+        let (_, _, opened, _, _) = open_keys(&relay, FAST).unwrap();
         assert!(opened.is_none());
         assert_eq!(std::fs::read(&db_key).unwrap(), b"isto nao e um db.key");
     }
@@ -2753,7 +2762,7 @@ mod tests {
     #[test]
     fn serve_relay_with_protect_leaves_a_plain_database_and_the_db_key_untouched() {
         let (dir, pass) = data_dir_and_passphrase();
-        open_keys(&key_args(dir.path(), &pass, false, &[]), FAST).unwrap();
+        let _ = open_keys(&key_args(dir.path(), &pass, false, &[]), FAST).unwrap();
         let database = dir.path().join("mls.sqlite");
         plain_database(&database);
         let (database_before, key_before) = (
@@ -2772,7 +2781,7 @@ mod tests {
             std::fs::copy(dir.path().join(name), copy.path().join(name)).unwrap();
         }
         let chat = key_args(copy.path(), &pass, false, &["--protect"]);
-        open_keys(&chat, FAST).unwrap();
+        let _ = open_keys(&chat, FAST).unwrap();
         assert_eq!(
             kin_crypto::db_kind(&copy.path().join("mls.sqlite")).unwrap(),
             kin_crypto::DbKind::Encrypted,
@@ -2780,7 +2789,7 @@ mod tests {
         );
 
         let relay = key_args(dir.path(), &pass, true, &["--protect"]);
-        open_keys(&relay, FAST).unwrap();
+        let _ = open_keys(&relay, FAST).unwrap();
 
         assert_eq!(
             kin_crypto::db_kind(&database).unwrap(),
@@ -2812,7 +2821,7 @@ mod tests {
         assert!(!dir.path().join(keys::DB_KEY_FILE).exists());
 
         let relay = key_args(dir.path(), &pass, true, &[]);
-        let (_, _, db_key, _) = open_keys(&relay, FAST).unwrap();
+        let (_, _, db_key, _, _) = open_keys(&relay, FAST).unwrap();
         assert!(db_key.is_none());
         assert!(!dir.path().join(keys::DB_KEY_FILE).exists());
         assert_eq!(
@@ -2827,10 +2836,10 @@ mod tests {
     #[test]
     fn serve_relay_ignores_an_encrypted_database_with_no_db_key() {
         let (dir, pass) = data_dir_and_passphrase();
-        open_keys(&key_args(dir.path(), &pass, false, &[]), FAST).unwrap();
+        let _ = open_keys(&key_args(dir.path(), &pass, false, &[]), FAST).unwrap();
         let database = dir.path().join("mls.sqlite");
         plain_database(&database);
-        open_keys(&key_args(dir.path(), &pass, false, &["--protect"]), FAST).unwrap();
+        let _ = open_keys(&key_args(dir.path(), &pass, false, &["--protect"]), FAST).unwrap();
         assert_eq!(
             kin_crypto::db_kind(&database).unwrap(),
             kin_crypto::DbKind::Encrypted
@@ -2842,7 +2851,7 @@ mod tests {
         assert!(open_keys(&chat, FAST).is_err(), "o chat devia recusar");
 
         let relay = key_args(dir.path(), &pass, true, &[]);
-        let (_, _, db_key, _) = open_keys(&relay, FAST).unwrap();
+        let (_, _, db_key, _, _) = open_keys(&relay, FAST).unwrap();
         assert!(db_key.is_none());
         assert!(
             !dir.path().join(keys::DB_KEY_FILE).exists(),
@@ -2866,7 +2875,7 @@ mod tests {
         )
         .unwrap();
         // Pelo caminho do chat: o relay já não cria a identidade (P31 (g)).
-        open_keys(&plain, FAST).unwrap();
+        let _ = open_keys(&plain, FAST).unwrap();
         for name in ["identity.key", "device.key"] {
             let path = dir.path().join(name);
             assert!(
@@ -2876,7 +2885,7 @@ mod tests {
         }
 
         let relay = key_args(dir.path(), &pass, true, &["--protect"]);
-        let (_, _, db_key, _) = open_keys(&relay, FAST).unwrap();
+        let (_, _, db_key, _, _) = open_keys(&relay, FAST).unwrap();
         assert!(db_key.is_none());
         for name in ["identity.key", "device.key"] {
             let path = dir.path().join(name);
@@ -3002,7 +3011,7 @@ mod tests {
         )
         .unwrap();
 
-        let (identity, device, db_key, created) = open_keys(&args, FAST).unwrap();
+        let (identity, device, db_key, created, _) = open_keys(&args, FAST).unwrap();
         assert!(
             created.device_created(),
             "premissa: open_keys criou o device.key"
@@ -3051,7 +3060,7 @@ mod tests {
         )
         .unwrap();
 
-        let (identity, device, db_key, created) = open_keys(&args, FAST).unwrap();
+        let (identity, device, db_key, created, _) = open_keys(&args, FAST).unwrap();
         assert!(
             !created.device_created(),
             "premissa: o device.key já existia"
@@ -3105,7 +3114,7 @@ mod tests {
         );
         let args = key_args(&primary, &pass, false, &[]);
 
-        let (identity, device, db_key, created) = open_keys(&args, FAST).unwrap();
+        let (identity, device, db_key, created, _) = open_keys(&args, FAST).unwrap();
         assert!(
             created.device_created(),
             "premissa: open_keys criou o device.key"
@@ -3158,7 +3167,7 @@ mod tests {
         )
         .unwrap();
 
-        let (identity, device, db_key, created) = open_keys(&args, FAST).unwrap();
+        let (identity, device, db_key, created, _) = open_keys(&args, FAST).unwrap();
         assert!(
             !created.device_created(),
             "premissa: device pareado não cria device.key"
@@ -3271,7 +3280,7 @@ mod tests {
         )
         .unwrap();
 
-        let (identity, device, db_key, created) = open_keys(&args, FAST).unwrap();
+        let (identity, device, db_key, created, _) = open_keys(&args, FAST).unwrap();
         assert!(
             created.device_created(),
             "premissa: open_keys criou o device.key"
@@ -3309,7 +3318,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let (identity, device, db_key, created) = open_keys(&args, FAST).unwrap();
+        let (identity, device, db_key, created, _) = open_keys(&args, FAST).unwrap();
         assert!(created.device_created());
         std::os::unix::fs::symlink(
             dir.path().join("nao-existe/outbox"),
@@ -3349,7 +3358,7 @@ mod tests {
         );
 
         std::fs::remove_file(dir.path().join("mls.outbox.db")).unwrap();
-        let (identity, device, db_key, created) = open_keys(&args, FAST).unwrap();
+        let (identity, device, db_key, created, _) = open_keys(&args, FAST).unwrap();
         assert!(
             !created.device_created(),
             "premissa: a chave sobreviveu à falha"
@@ -3383,7 +3392,7 @@ mod tests {
             conn.execute_batch("CREATE TABLE t (v TEXT);").unwrap();
         }
         let args = key_args(dir.path(), &pass, false, &[]);
-        let (identity, device, db_key, created) = open_keys(&args, FAST).unwrap();
+        let (identity, device, db_key, created, _) = open_keys(&args, FAST).unwrap();
         assert!(created.device_created());
 
         let err = open_chat(
@@ -3418,7 +3427,7 @@ mod tests {
         );
 
         std::fs::remove_file(dir.path().join("mls.outbox.db")).unwrap();
-        let (identity, device, db_key, created) = open_keys(&args, FAST).unwrap();
+        let (identity, device, db_key, created, _) = open_keys(&args, FAST).unwrap();
         assert!(
             !created.device_created(),
             "premissa: a chave sobreviveu à falha"
@@ -3443,7 +3452,7 @@ mod tests {
     #[test]
     fn open_keys_refuses_while_another_command_holds_the_data_dir_lock() {
         let (dir, pass) = data_dir_and_passphrase();
-        open_keys(&key_args(dir.path(), &pass, false, &[]), FAST).unwrap();
+        let _ = open_keys(&key_args(dir.path(), &pass, false, &[]), FAST).unwrap();
         let held = keys::lock_dir(dir.path()).unwrap();
 
         let result = open_keys(&key_args(dir.path(), &pass, false, &[]), FAST);
@@ -3456,13 +3465,13 @@ mod tests {
         assert_eq!(err.to_string(), BUSY_TEXT);
         assert_eq!(format!("{err:?}"), BUSY_TEXT);
         drop(held);
-        open_keys(&key_args(dir.path(), &pass, false, &[]), FAST).unwrap();
+        let _ = open_keys(&key_args(dir.path(), &pass, false, &[]), FAST).unwrap();
     }
 
     #[test]
     fn the_relay_also_refuses_while_another_command_holds_the_data_dir_lock() {
         let (dir, pass) = data_dir_and_passphrase();
-        open_keys(&key_args(dir.path(), &pass, true, &[]), FAST).unwrap();
+        let _ = open_keys(&key_args(dir.path(), &pass, true, &[]), FAST).unwrap();
         let held = keys::lock_dir(dir.path()).unwrap();
 
         let result = open_keys(&key_args(dir.path(), &pass, true, &[]), FAST);
@@ -3473,7 +3482,7 @@ mod tests {
         );
         assert_eq!(result.err().unwrap().to_string(), BUSY_TEXT);
         drop(held);
-        open_keys(&key_args(dir.path(), &pass, true, &[]), FAST).unwrap();
+        let _ = open_keys(&key_args(dir.path(), &pass, true, &[]), FAST).unwrap();
     }
 
     /// P31 (f): dois `--protect` com senhas diferentes não podem selar arquivos com senhas mistas. O
@@ -3493,7 +3502,7 @@ mod tests {
             None,
         )
         .unwrap();
-        open_keys(&plain, FAST).unwrap();
+        let _ = open_keys(&plain, FAST).unwrap();
         let (pass_a, pass_b) = (root.path().join("a.txt"), root.path().join("b.txt"));
         for (path, text) in [(&pass_a, "senha A\n"), (&pass_b, "senha B\n")] {
             std::fs::write(path, text).unwrap();
@@ -3505,7 +3514,7 @@ mod tests {
         let dir_a = dir.clone();
         let pass_a_thread = pass_a.clone();
         let handle = std::thread::spawn(move || {
-            keys::set_protect_hook(move || {
+            keys::set_test_hook(move || {
                 entered_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
             });
@@ -3544,6 +3553,83 @@ mod tests {
         );
     }
 
+    #[test]
+    fn open_keys_checks_the_lock_before_deciding_the_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = keys::lock_dir(dir.path()).unwrap();
+        let args = parse(
+            &[
+                "--data-dir",
+                dir.path().to_str().unwrap(),
+                "--no-passphrase",
+                "--protect",
+            ],
+            None,
+        )
+        .unwrap();
+
+        let result = open_keys(&args, FAST);
+
+        assert!(result.is_err(), "open_keys passou com o diretório travado");
+        assert_eq!(result.err().unwrap().to_string(), BUSY_TEXT);
+        drop(held);
+    }
+
+    #[test]
+    fn open_keys_returns_the_held_lock_until_dropped() {
+        let (dir, pass) = data_dir_and_passphrase();
+        let (_, _, _, _, lock) = open_keys(&key_args(dir.path(), &pass, false, &[]), FAST).unwrap();
+        let busy = keys::lock_dir(dir.path());
+        assert!(busy.is_err(), "open_keys soltou a trava ao retornar");
+        assert_eq!(
+            busy.err().expect("o 2º lock devia falhar").to_string(),
+            BUSY_TEXT
+        );
+        drop(lock);
+        let _released = keys::lock_dir(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn open_keys_keeps_the_lock_until_open_db_key() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (dir, pass) = data_dir_and_passphrase();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let dir_thread = dir.path().to_path_buf();
+        let pass_thread = pass.clone();
+        let handle = std::thread::spawn(move || {
+            keys::set_test_hook(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            open_keys(&key_args(&dir_thread, &pass_thread, false, &[]), FAST)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        });
+        if let Err(e) = entered_rx.recv_timeout(Duration::from_secs(10)) {
+            let _ = release_tx.send(());
+            let _ = handle.join();
+            panic!("open_keys não chegou ao ponto antes de open_db_key: {e}");
+        }
+
+        let busy = keys::lock_dir(dir.path());
+        let _ = release_tx.send(());
+        let result = handle.join().expect("a thread de open_keys caiu");
+
+        assert!(
+            busy.is_err(),
+            "a trava foi solta antes de open_db_key (db.key/bancos fora da trava)"
+        );
+        assert_eq!(
+            busy.err().expect("o 2º lock devia falhar").to_string(),
+            BUSY_TEXT
+        );
+        result.expect("open_keys devia terminar");
+        assert!(dir.path().join(keys::DB_KEY_FILE).exists());
+    }
+
     /// P31 (e), achado da revisão (corrida/`--protect` concorrente): o guard só apaga o mesmo arquivo
     /// que esta execução criou; um `device.key` trocado no caminho depois da criação fica.
     #[cfg(unix)]
@@ -3563,7 +3649,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let (identity, device, db_key, created) = open_keys(&args, FAST).unwrap();
+        let (identity, device, db_key, created, _) = open_keys(&args, FAST).unwrap();
         assert!(created.device_created());
         let replacement = dir.path().join("outro-device.key");
         std::fs::write(&replacement, b"arquivo de outro processo").unwrap();

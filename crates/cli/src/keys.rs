@@ -112,6 +112,7 @@ fn present(path: &Path) -> std::io::Result<bool> {
 /// gravam arquivos de chave (o `--protect`, o `kin passwd`, a criação de chaves do `kin` e do `pair`)
 /// se entrelacem. Trava o **descritor do diretório** (`flock`), sem criar arquivo dentro dele; o lock cai
 /// quando o descritor fecha (`Drop`) ou o processo morre. É advisory: só vale para quem chama [`lock_dir`].
+#[must_use = "a trava é solta quando o DirLock é descartado; guarde-o até o fim da seção crítica"]
 pub(crate) struct DirLock {
     _file: std::fs::File,
 }
@@ -139,6 +140,9 @@ impl std::error::Error for DataDirBusy {}
 /// Tenta pegar a trava exclusiva de `dir` **sem esperar**: se outro comando a tem, devolve [`DataDirBusy`].
 /// No Unix, `File::try_lock` é `flock(LOCK_EX | LOCK_NB)` no descritor aberto de `dir` (o CLI é Unix).
 pub(crate) fn lock_dir(dir: &Path) -> Result<DirLock, Box<dyn std::error::Error>> {
+    if !std::fs::metadata(dir)?.is_dir() {
+        return Err(format!("{} não é um diretório", dir.display()).into());
+    }
     let file = std::fs::File::open(dir)?;
     match file.try_lock() {
         Ok(()) => Ok(DirLock { _file: file }),
@@ -423,28 +427,28 @@ fn check_master_dir(dir: &Path, identity_path: &Path) -> Result<(), Box<dyn std:
 
 #[cfg(test)]
 thread_local! {
-    static PROTECT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    static TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
 }
 
-/// Instala um ponto de pausa de uma vez na thread atual, entre a conferência e o 1º selo do `--protect`
-/// (teste determinístico do P31 (f)).
+/// Instala um ponto de pausa de uma vez na thread atual para os testes do P31 (f) provarem que a trava
+/// continua segurada até o ponto em que `run_test_hook` é chamado.
 #[cfg(test)]
-pub(crate) fn set_protect_hook(hook: impl FnOnce() + 'static) {
-    PROTECT_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+pub(crate) fn set_test_hook(hook: impl FnOnce() + 'static) {
+    TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
-/// Ponto de pausa dos testes entre a conferência e o 1º selo do `--protect` (P31 (f)); em produção é vazio.
+/// Ponto de pausa dos testes do P31 (f) (uma vez por thread); em produção é vazio.
 #[cfg(test)]
-fn run_protect_hook() {
-    let hook = PROTECT_HOOK.with(|slot| slot.borrow_mut().take());
+pub(crate) fn run_test_hook() {
+    let hook = TEST_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
 }
 
 #[cfg(not(test))]
-fn run_protect_hook() {}
+pub(crate) fn run_test_hook() {}
 
 /// `--protect` no modo mestra: cifra no lugar o que ainda está em claro (só lê o arquivo em claro).
 fn protect_master_dir(
@@ -460,7 +464,7 @@ fn protect_master_dir(
         check_passphrase_before_sealing(identity_path, device_path, pass, verifier, |path, p| {
             StandaloneIdentity::load_with(path, p).map(|_| ())
         })?;
-        run_protect_hook();
+        run_test_hook();
         // O `device.key` primeiro: uma interrupção entre os dois deixa "mestra em claro e device selado", que o
         // relay sabe terminar (o `device.key` confere a senha). Na ordem inversa sobraria "mestra selada e
         // device em claro", que o relay recusa.
@@ -1041,7 +1045,6 @@ fn protect_primary_dir(
             let certificate = AuthorityCertificate::from_bytes(certificate_bytes)?;
             AuthorityIdentity::new(key, certificate).map(|_| ())
         })?;
-        run_protect_hook();
         // O `device.key` primeiro, pelo mesmo motivo de `protect_master_dir`.
         if device_path.exists() && !kin_identity::key_file_is_sealed(device_path)? {
             DeviceKey::protect(device_path, pass, params)?;
@@ -1409,8 +1412,13 @@ pub fn change_passphrase(
     if new == old {
         return Err("a senha nova é igual à atual".into());
     }
-    if !dir.exists() {
-        return Err("não há arquivo de chave neste --data-dir".into());
+    match std::fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(format!("{} não é um diretório", dir.display()).into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err("não há arquivo de chave neste --data-dir".into());
+        }
+        Err(e) => return Err(e.into()),
     }
     let _lock = lock_dir(dir)?;
     let mut files = Vec::new();
@@ -1459,6 +1467,7 @@ pub fn change_passphrase(
             pending.push((*name, path));
         }
     }
+    run_test_hook();
     let mut changed = Vec::new();
     for (name, path) in pending {
         kin_identity::rekey_file(path, old, new, params)
@@ -4587,6 +4596,77 @@ mod tests {
 
         drop(held);
         change(dir.path()).unwrap();
+        let _released = lock_dir(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn lock_dir_refuses_a_regular_file_as_a_data_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("arquivo");
+        std::fs::write(&file, b"x").unwrap();
+        let err = lock_dir(&file)
+            .err()
+            .expect("arquivo regular devia ser recusado");
+        assert!(err.to_string().contains("não é um diretório"), "{err}");
+    }
+
+    /// A trava vem antes da varredura/validação dos arquivos: num diretório vazio e travado, o erro é o de
+    /// ocupado, não "não há arquivo de chave".
+    #[test]
+    fn change_passphrase_checks_the_lock_before_reading_the_key_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock_dir(dir.path()).unwrap();
+        let result = change(dir.path());
+        assert!(
+            result.is_err(),
+            "change_passphrase passou com o diretório travado"
+        );
+        assert_eq!(result.unwrap_err().to_string(), BUSY_TEXT);
+        drop(held);
+        let err = change(dir.path()).unwrap_err().to_string();
+        assert!(
+            !err.contains("outro comando do kin"),
+            "sem a trava, esperava 'sem arquivo', veio: {err}"
+        );
+    }
+
+    /// A trava fica segurada até o laço que grava os arquivos re-selados.
+    #[test]
+    fn change_passphrase_keeps_the_lock_until_rekeying() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        master_dir(dir.path());
+        let path = dir.path().to_path_buf();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            set_test_hook(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            change(&path).map(|_| ()).map_err(|e| e.to_string())
+        });
+        if let Err(e) = entered_rx.recv_timeout(Duration::from_secs(10)) {
+            let _ = release_tx.send(());
+            let _ = handle.join();
+            panic!("change_passphrase não chegou ao ponto de pausa: {e}");
+        }
+
+        let busy = lock_dir(dir.path());
+        let _ = release_tx.send(());
+        let result = handle.join().expect("a thread de change_passphrase caiu");
+
+        assert!(
+            busy.is_err(),
+            "change_passphrase soltou a trava antes de re-selar os arquivos"
+        );
+        assert_eq!(
+            busy.err().expect("o 2º lock devia falhar").to_string(),
+            BUSY_TEXT
+        );
+        result.expect("change_passphrase devia terminar");
         let _released = lock_dir(dir.path()).unwrap();
     }
 }
