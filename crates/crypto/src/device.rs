@@ -403,12 +403,8 @@ mod tests {
 
     #[test]
     fn signer_pair_with_a_malformed_public_key_is_refused() {
-        let valid = SignatureKeyPair::new(SignatureScheme::ED25519).unwrap();
-        let malformed = SignatureKeyPair::from_raw(
-            SignatureScheme::ED25519,
-            valid.private().to_vec(),
-            vec![0u8; 31],
-        );
+        let malformed =
+            SignatureKeyPair::from_raw(SignatureScheme::ED25519, vec![1u8; 32], vec![0u8; 31]);
         assert!(matches!(
             ensure_signer_pair(&malformed),
             Err(Error::SignerKeyMismatch)
