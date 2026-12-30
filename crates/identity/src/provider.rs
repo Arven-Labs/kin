@@ -91,11 +91,16 @@ mod tests {
     use crate::{DeviceKey, StandaloneIdentity};
 
     /// Peer ID base58 de um multihash identidade (0x00) carregando `payload` cru, sem passar por
-    /// `PublicKey` (o chamador escolhe bytes canônicos ou não).
+    /// `PublicKey` (o chamador escolhe bytes canônicos ou não). `PeerId::from_bytes` só aceita digest
+    /// de até 42 bytes (`MAX_INLINE_KEY_LENGTH`), não os 255 de um `u8`.
     fn identity_multihash_peer_id(payload: &[u8]) -> String {
+        assert!(
+            payload.len() <= 42,
+            "multihash identidade do PeerId aceita até 42 bytes"
+        );
         let mut bytes = vec![
             0x00,
-            u8::try_from(payload.len()).expect("payload cabe em u8"),
+            u8::try_from(payload.len()).expect("payload <= 42 cabe em u8"),
         ];
         bytes.extend_from_slice(payload);
         PeerId::from_bytes(&bytes)
@@ -186,32 +191,45 @@ mod tests {
             "o parser ignora o campo desconhecido"
         );
         let canonical_text = decoded.to_peer_id().to_base58();
-        for payload in [&reordered, &with_unknown] {
+        for (label, payload) in [
+            ("campos fora de ordem", &reordered),
+            ("campo desconhecido", &with_unknown),
+        ] {
             let text = identity_multihash_peer_id(payload);
-            assert_ne!(text, canonical_text, "o texto não canônico é outro");
-            assert!(matches!(
-                IdentityId::from_base58(&text),
-                Err(Error::InvalidIdentityId)
-            ));
+            assert_ne!(
+                text, canonical_text,
+                "{label}: o texto não canônico é outro"
+            );
+            assert!(
+                matches!(
+                    IdentityId::from_base58(&text),
+                    Err(Error::InvalidIdentityId)
+                ),
+                "{label}"
+            );
         }
 
-        // `1` no início é um byte zero à esquerda: outra codificação base58 do mesmo texto/número.
+        // `1` no início é um byte zero à esquerda (base58 do mesmo número com zero extra): recusado
+        // já no parse do PeerId (sobra de bytes no multihash), antes das guardas do `from_base58`.
         for bad in [format!("1{canonical_text}"), format!("111{canonical_text}")] {
-            assert!(matches!(
-                IdentityId::from_base58(&bad),
-                Err(Error::InvalidIdentityId)
-            ));
+            assert!(
+                matches!(IdentityId::from_base58(&bad), Err(Error::InvalidIdentityId)),
+                "aceitou {bad}"
+            );
         }
     }
 
-    /// P31 (w): Peer ID com multihash de hash (0x12) carregando a chave Ed25519 canônica no digest —
-    /// bytes válidos como PeerId, mas não é o multihash identidade (0x00) que `from_base58` exige.
+    /// P31 (w): Peer ID com multihash `0x12` (código sha2-256) e digest de 36 bytes contendo a chave
+    /// Ed25519 canônica — o libp2p 0.3.0 aceita `0x12` com qualquer tamanho até 64, então é um PeerId
+    /// válido, mas não o multihash identidade (0x00) que `from_base58` exige. Sem a guarda do `0x00`,
+    /// o roundtrip ainda recusaria; o teste fixa a recusa da API pública.
     #[test]
     fn base58_rejects_a_hashed_peer_id_that_embeds_a_valid_ed25519_key() {
         let payload = DeviceKey::generate().public_key().encode_protobuf();
         let mut bytes = vec![0x12, u8::try_from(payload.len()).unwrap()];
         bytes.extend_from_slice(&payload);
-        let peer = PeerId::from_bytes(&bytes).expect("multihash sha256 é um PeerId válido");
+        let peer = PeerId::from_bytes(&bytes)
+            .expect("multihash 0x12 de 36 bytes é aceito pelo libp2p 0.3.0");
         assert!(matches!(
             IdentityId::from_base58(&peer.to_base58()),
             Err(Error::InvalidIdentityId)
@@ -219,9 +237,10 @@ mod tests {
     }
 
     /// P31 (w): outros tipos de chave no protobuf (RSA, Secp256k1, ECDSA, desconhecido) não passam.
-    /// Com as features atuais do `libp2p-identity` (só `ed25519`), a recusa vem já no decode
-    /// (`missing_feature`/tipo desconhecido); a guarda `try_into_ed25519().is_err()` fica como defesa
-    /// para quando outra feature for ligada e não é alcançável hoje.
+    /// O `Cargo.toml` liga `libp2p-identity` com `ed25519, peerid, rand`, sem `rsa`, `secp256k1` nem
+    /// `ecdsa`: a recusa vem já no `try_decode_protobuf` (`missing_feature`/tipo desconhecido), e a
+    /// guarda `try_into_ed25519().is_err()` fica como defesa para quando outra feature for ligada —
+    /// não é alcançável hoje e uma mutação que a remove sobrevive.
     #[test]
     fn base58_rejects_non_ed25519_key_types() {
         let valid = DeviceKey::generate().public_key().encode_protobuf();
@@ -252,10 +271,12 @@ mod tests {
         }
     }
 
-    /// P31 (w): o teto de 128 caracteres vale depois do `trim`; o texto com o ID válido cercado por
-    /// mais de 128 bytes de espaço em branco continua sendo aceito.
+    /// P31 (w): fixa a ordem `trim` antes da checagem de tamanho: o ID válido cercado por >128 bytes
+    /// de espaço/newline é aceito. O valor 128 em si não é observável pela API pública (remover o
+    /// teto dá o mesmo erro de parse para entradas grandes); a mutação que move o teto antes do
+    /// `trim` derruba este teste.
     #[test]
-    fn base58_trims_before_applying_the_size_cap() {
+    fn base58_trims_before_the_size_check() {
         let id = StandaloneIdentity::generate().id();
         let padded = format!("{}{}{}", " ".repeat(200), id.to_base58(), "\n".repeat(200));
         assert!(padded.len() > 128);
