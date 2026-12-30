@@ -317,6 +317,7 @@ pub fn request(
         crate::keys::load_or_create_device_created(&dir.join("device.key"), passphrase, params)
             .map_err(|e| e.to_string())?;
     created_guard.add(device_created);
+    created_guard.keep();
     // Com senha, o banco pendente já nasce cifrado (P13 fatia 3, ADR 0045).
     let db_key =
         crate::keys::open_db_key(dir, passphrase, false, params).map_err(|e| e.to_string())?;
