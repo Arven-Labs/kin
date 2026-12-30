@@ -2617,9 +2617,9 @@ impl Chat {
             introduced = true;
         }
         // P31 (au5 b): o certificado apresentado nesta conexão é recusado; P31 (au5 a): sem certificado, um
-        // peer desconhecido cuja chave de rede tem tombstone também é ignorado: nem token, nem pedido, nem
-        // `NotAdmitted`, nem `KeyPackage`. O `lost_state` fica: com uma conversa viva, ele é o que segura a
-        // fila.
+        // peer desconhecido cujo device está revogado (certificado conhecido com tombstone, ou chave de rede
+        // com tombstone da própria identidade) também é ignorado: nem token, nem pedido, nem `NotAdmitted`,
+        // nem `KeyPackage`. O `lost_state` fica: com uma conversa viva, ele é o que segura a fila.
         if self.presented_refused(&peer)?
             || (!had_certificate && self.refused_without_certificate(&peer)?)
         {
@@ -8023,6 +8023,7 @@ mod tests {
         .unwrap();
         let revocation = owner.revoke_device(invite.certificate(), 2).unwrap();
         crypto.store_revocation(&revocation).unwrap();
+        drop(crypto);
 
         let mut reopened = Chat::open(&bia_id, &bia_device, config(), &db, None).unwrap();
 
