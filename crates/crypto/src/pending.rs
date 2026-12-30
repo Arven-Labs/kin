@@ -43,7 +43,8 @@ pub struct PendingDevice {
 impl PendingDevice {
     /// Abre (ou cria) o banco pendente em `path`. Recusa um banco que já tem certificado
     /// ([`Error::AlreadyPaired`]), um certificado sem `signer_public` ([`Error::IncompleteDeviceState`])
-    /// e um signer cuja chave privada não corresponde à pública ([`Error::SignerKeyMismatch`], P31 bc).
+    /// e um signer que não confere com a pública registrada em `signer_public`
+    /// ([`Error::SignerKeyMismatch`], P31 bc).
     /// Reaproveita a chave MLS guardada ou gera uma, sem certificá-la.
     pub fn open(path: &Path, key: Option<&DbKey>) -> Result<Self, Error> {
         let provider = Provider::open(Some(path), key)?;

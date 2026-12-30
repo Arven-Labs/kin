@@ -363,11 +363,12 @@ enum StoredSigner {
     ),
 }
 
-/// P31 (bc): confere o signer guardado contra a pública registrada em `kin_meta`: o
-/// `SignatureKeyPair::read` do openmls usa a pública só como id e devolve o JSON guardado sem conferir
-/// o campo `public` contra ela nem a privada contra a pública. Um par incoerente (banco adulterado)
-/// abriria e o device assinaria com uma chave que ninguém valida (mudo); recusa chave diferente da
-/// registrada, par de outra chave ou privada que não deriva a pública, depois de assinar um desafio.
+/// P31 (bc): confere o signer usado na abertura (guardado no banco ou recém-gerado) contra a pública
+/// registrada em `kin_meta` (para a chave nova, a própria): o `SignatureKeyPair::read` do openmls usa a
+/// pública só como id e devolve o JSON guardado sem conferir o campo `public` contra ela nem a privada
+/// contra a pública. Um par incoerente (banco adulterado) abriria e o device assinaria com uma chave que
+/// ninguém valida (mudo). Recusa se o campo `public` do par não é `expected_public` ou se a pública do
+/// par não é Ed25519 forte; para a privada, assina um desafio e confere com a pública do par.
 pub(crate) fn ensure_signer_pair(
     signer: &SignatureKeyPair,
     expected_public: &[u8],
