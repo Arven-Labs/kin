@@ -396,6 +396,9 @@ fn load_signer(provider: &Provider) -> Result<StoredSigner, Error> {
     };
     let signer = SignatureKeyPair::read(provider.storage(), &public, SignatureScheme::ED25519)
         .ok_or_else(|| Error::storage("chave de assinatura ausente no banco"))?;
+    if signer.public() != public.as_slice() {
+        return Err(Error::SignerKeyMismatch);
+    }
     let cert = kin_identity::DeviceCertificate::from_bytes(&cert)?;
     Ok(StoredSigner::Complete(signer, Box::new(cert), public))
 }
