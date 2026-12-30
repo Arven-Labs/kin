@@ -1412,16 +1412,6 @@ pub fn change_passphrase(
     if new == old {
         return Err("a senha nova é igual à atual".into());
     }
-    let _lock = match lock_dir(dir) {
-        Ok(lock) => lock,
-        Err(e)
-            if e.downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            return Err("não há arquivo de chave neste --data-dir".into());
-        }
-        Err(e) => return Err(e),
-    };
     let mut files = Vec::new();
     for name in SEALED_KEY_FILES {
         let path = dir.join(name);
@@ -1445,6 +1435,16 @@ pub fn change_passphrase(
     if files.is_empty() {
         return Err("não há arquivo de chave neste --data-dir".into());
     }
+    let _lock = match lock_dir(dir) {
+        Ok(lock) => lock,
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Err("não há arquivo de chave neste --data-dir".into());
+        }
+        Err(e) => return Err(e),
+    };
     // Banco cifrado sem `db.key`: o kin recusaria subir depois da troca, e "senha trocada" seria falso alívio.
     if !files.iter().any(|(name, _)| *name == DB_KEY_FILE) {
         for name in DB_FILES {
