@@ -52,10 +52,10 @@ impl CryptoDevice {
     }
 
     /// Device persistente: o estado MLS vive no banco SQLite em `path`. Na primeira vez gera e
-    /// certifica a chave; nas seguintes recarrega a mesma (e falha se o banco é de outra identidade
-    /// ou foi criado com outra chave de rede ou Nostr, se o certificado guardado não passa em `verify` ou
-    /// não cobre a chave MLS guardada: P31 b, ou se só um de `signer_public`/`device_certificate` existe:
-    /// [`Error::IncompleteDeviceState`], P31 l). Com `key` o banco é cifrado (SQLCipher, P13); a
+    /// certifica a chave; nas seguintes recarrega a mesma. Falha se o banco é de outra identidade ou
+    /// foi criado com outra chave de rede ou Nostr, se o certificado guardado não passa em `verify` ou
+    /// não cobre a chave MLS guardada (P31 b), ou se só um de `signer_public`/`device_certificate`
+    /// existe ([`Error::IncompleteDeviceState`], P31 l). Com `key` o banco é cifrado (SQLCipher, P13); a
     /// política de abertura (chave errada, ausente, banco em claro) está em [`crate::open_db`].
     pub fn open(
         identity: &dyn IdentityProvider,
@@ -338,9 +338,9 @@ pub(crate) const META_REQUEST: &str = "pair_request";
 /// Instante (segundos Unix, u64 BE) em que o pedido pendente foi criado: o prazo conta daqui (P30 2d-ii).
 pub(crate) const META_REQUESTED_AT: &str = "pair_requested_at";
 
-/// O que `kin_meta` diz sobre a identidade do device, lendo as duas linhas juntas (P31 l). Só
-/// `Complete` carrega o signer e o certificado; quem abre o banco decide o erro para `Pending` e
-/// `PartialCertificate` conforme o ponto de entrada.
+/// O que `kin_meta` diz sobre a identidade do device, classificando as duas linhas numa única
+/// função (P31 l). Só `Complete` carrega o signer e o certificado; quem abre o banco decide o erro
+/// para `Pending` e `PartialCertificate` conforme o ponto de entrada.
 enum StoredSigner {
     Absent,
     Pending,
@@ -348,7 +348,7 @@ enum StoredSigner {
     Complete(SignatureKeyPair, Box<kin_identity::DeviceCertificate>),
 }
 
-/// Recarrega a chave de assinatura e o certificado salvos, se existirem.
+/// Classifica os metadados do device e recarrega signer e certificado nos dois presentes.
 fn load_signer(provider: &Provider) -> Result<StoredSigner, Error> {
     let (signer, certificate) = (provider.meta(META_SIGNER)?, provider.meta(META_CERT)?);
     let (public, cert) = match (signer, certificate) {
