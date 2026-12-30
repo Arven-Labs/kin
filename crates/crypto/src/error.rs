@@ -72,6 +72,12 @@ pub enum Error {
         "estado do device incompleto no banco: a chave de assinatura e o certificado têm de existir juntos; restaure o backup ou use um --data-dir novo"
     )]
     IncompleteDeviceState,
+    /// P31 (bc): a chave privada do signer guardado no banco não deriva a pública guardada (banco
+    /// adulterado): o device assinaria com algo que ninguém valida, ou seja, mudo.
+    #[error(
+        "a chave de assinatura guardada no banco não corresponde à chave pública dela; restaure o backup ou use um --data-dir novo"
+    )]
+    SignerKeyMismatch,
     /// O banco tem um pedido de pareamento pendente: abri-lo como mestra ou primário criaria outra chave
     /// MLS por cima da que o pedido já declarou.
     #[error("este banco está à espera de um certificado de pareamento")]
