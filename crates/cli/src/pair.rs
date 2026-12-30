@@ -277,7 +277,6 @@ pub fn request(
     now: u64,
 ) -> Result<RequestShown, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let _lock = crate::keys::lock_dir(dir).map_err(|e| e.to_string())?;
     // Diretório de primário ou de mestra nunca vira device pareado. A conferência vem DEPOIS da trava:
     // um `kin` concorrente pode criar `identity.key`/`authority.key` entre a leitura e a escrita.
     for name in ["authority.key", "authority.cert", "identity.key"] {
