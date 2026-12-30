@@ -14,7 +14,7 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider as _;
 use openmls_traits::signatures::Signer as _;
 
-use crate::device::{META_CERT, META_REQUEST, META_REQUESTED_AT, META_SIGNER};
+use crate::device::{META_CERT, META_REQUEST, META_REQUESTED_AT, META_SIGNER, ensure_signer_pair};
 use crate::provider::Provider;
 use crate::{CryptoDevice, Error};
 
@@ -42,7 +42,9 @@ pub struct PendingDevice {
 
 impl PendingDevice {
     /// Abre (ou cria) o banco pendente em `path`. Recusa um banco que já tem certificado
-    /// ([`Error::AlreadyPaired`]) e um certificado sem `signer_public` ([`Error::IncompleteDeviceState`]).
+    /// ([`Error::AlreadyPaired`]), um certificado sem `signer_public` ([`Error::IncompleteDeviceState`])
+    /// e um signer que não confere com a pública registrada em `signer_public`
+    /// ([`Error::SignerKeyMismatch`], P31 bc).
     /// Reaproveita a chave MLS guardada ou gera uma, sem certificá-la.
     pub fn open(path: &Path, key: Option<&DbKey>) -> Result<Self, Error> {
         let provider = Provider::open(Some(path), key)?;
@@ -56,18 +58,22 @@ impl PendingDevice {
                 Error::IncompleteDeviceState
             });
         }
-        let signer = match signer_public {
+        let (signer, public) = match signer_public {
             Some(public) => {
-                SignatureKeyPair::read(provider.storage(), &public, SignatureScheme::ED25519)
-                    .ok_or_else(|| Error::storage("chave de assinatura ausente no banco"))?
+                let signer =
+                    SignatureKeyPair::read(provider.storage(), &public, SignatureScheme::ED25519)
+                        .ok_or_else(|| Error::storage("chave de assinatura ausente no banco"))?;
+                (signer, public)
             }
             None => {
                 let signer = SignatureKeyPair::new(SignatureScheme::ED25519).map_err(Error::mls)?;
                 signer.store(provider.storage()).map_err(Error::mls)?;
-                provider.set_meta(META_SIGNER, signer.public())?;
-                signer
+                let public = signer.public().to_vec();
+                provider.set_meta(META_SIGNER, &public)?;
+                (signer, public)
             }
         };
+        ensure_signer_pair(&signer, &public)?;
         Ok(Self { provider, signer })
     }
 

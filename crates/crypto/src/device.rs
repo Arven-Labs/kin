@@ -11,6 +11,7 @@ use openmls::prelude::{
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider as _;
+use openmls_traits::signatures::Signer as _;
 
 use crate::provider::{Provider, StoreOutcome};
 use crate::{Error, credential};
@@ -54,8 +55,10 @@ impl CryptoDevice {
     /// Device persistente: o estado MLS vive no banco SQLite em `path`. Na primeira vez gera e
     /// certifica a chave; nas seguintes recarrega a mesma. Falha se o banco é de outra identidade ou
     /// foi criado com outra chave de rede ou Nostr, se o certificado guardado não passa em `verify` ou
-    /// não cobre a chave MLS guardada (P31 b), ou se só um de `signer_public`/`device_certificate`
-    /// existe ([`Error::IncompleteDeviceState`], P31 l). Com `key` o banco é cifrado (SQLCipher, P13); a
+    /// não cobre a chave MLS guardada (P31 b), se só um de `signer_public`/`device_certificate`
+    /// existe ([`Error::IncompleteDeviceState`], P31 l) ou se o signer guardado no banco não confere
+    /// com a pública registrada ([`Error::SignerKeyMismatch`], P31 bc). Com `key` o banco é cifrado
+    /// (SQLCipher, P13); a
     /// política de abertura (chave errada, ausente, banco em claro) está em [`crate::open_db`].
     pub fn open(
         identity: &dyn IdentityProvider,
@@ -80,8 +83,9 @@ impl CryptoDevice {
     /// (o chamador a recebeu fora de banda no pareamento): o certificado é verificado a cada abertura e
     /// tem de ser dela ([`Error::IdentityMismatch`]). Falha também se o banco não tem certificado
     /// ([`Error::NotPaired`]), se há certificado sem `signer_public` no banco
-    /// ([`Error::IncompleteDeviceState`]) ou se as chaves de rede ou Nostr não são as do certificado
-    /// ([`Error::DeviceMismatch`]). O certificado tem de ser v4, de uma autoridade: um banco criado pela
+    /// ([`Error::IncompleteDeviceState`]), se o signer guardado no banco não confere com a pública
+    /// registrada ([`Error::SignerKeyMismatch`], P31 bc) ou se as chaves de rede ou Nostr não são as
+    /// do certificado ([`Error::DeviceMismatch`]). O certificado tem de ser v4, de uma autoridade: um banco criado pela
     /// mestra (v3) é recusado com [`Error::NotAuthorityIssued`] (trinco v4, P30 3e-i).
     pub fn open_paired(
         expected: &IdentityId,
@@ -92,8 +96,8 @@ impl CryptoDevice {
     ) -> Result<Self, Error> {
         let provider = Provider::open(Some(path), key)?;
         // P31 (l): pendente/novo é `NotPaired`; certificado sem signer é estado parcial e tem erro próprio.
-        let (signer, certificate) = match load_signer(&provider)? {
-            StoredSigner::Complete(signer, certificate) => (signer, *certificate),
+        let (signer, certificate, public) = match load_signer(&provider)? {
+            StoredSigner::Complete(signer, certificate, public) => (signer, *certificate, public),
             StoredSigner::Absent | StoredSigner::Pending => return Err(Error::NotPaired),
             StoredSigner::PartialCertificate => return Err(Error::IncompleteDeviceState),
         };
@@ -115,9 +119,12 @@ impl CryptoDevice {
         if &certificate.network_key != network_key || &certificate.nostr_key != nostr_key {
             return Err(Error::DeviceMismatch);
         }
-        if certificate.signing_key != public_key_from_ed25519(signer.public())? {
+        let signer_public =
+            public_key_from_ed25519(signer.public()).map_err(|_| Error::SignerKeyMismatch)?;
+        if certificate.signing_key != signer_public {
             return Err(Error::InvalidCredential);
         }
+        ensure_signer_pair(&signer, &public)?;
         Ok(Self::assemble(provider, signer, certificate))
     }
 
@@ -153,17 +160,18 @@ impl CryptoDevice {
         if provider.meta(META_CERT)?.is_none() && provider.meta(META_REQUEST)?.is_some() {
             return Err(Error::PairingInProgress);
         }
-        let (signer, certificate) = match load_signer(&provider)? {
-            StoredSigner::Complete(signer, certificate) => (signer, *certificate),
+        let (signer, certificate, public) = match load_signer(&provider)? {
+            StoredSigner::Complete(signer, certificate, public) => (signer, *certificate, public),
             StoredSigner::Absent => {
                 let signer = SignatureKeyPair::new(SignatureScheme::ED25519).map_err(Error::mls)?;
                 signer.store(provider.storage()).map_err(Error::mls)?;
-                let signing_key = public_key_from_ed25519(signer.public())?;
+                let public = signer.public().to_vec();
+                let signing_key = public_key_from_ed25519(&public)?;
                 let certificate =
                     identity.authorize_device(&signing_key, network_key, nostr_key, created_at)?;
-                provider.set_meta(META_SIGNER, signer.public())?;
+                provider.set_meta(META_SIGNER, &public)?;
                 provider.set_meta(META_CERT, &certificate.to_bytes())?;
-                (signer, certificate)
+                (signer, certificate, public)
             }
             // P31 (l): signer sem certificado (sem pedido) ou certificado sem signer é estado parcial: não
             // gera outra chave/certificado por cima do que já existe.
@@ -183,9 +191,12 @@ impl CryptoDevice {
         // `open_paired` verifica primeiro, e um certificado adulterado de outra identidade lá dá
         // `InvalidCertificate`, aqui `IdentityMismatch`).
         certificate.verify()?;
-        if certificate.signing_key != public_key_from_ed25519(signer.public())? {
+        let signer_public =
+            public_key_from_ed25519(signer.public()).map_err(|_| Error::SignerKeyMismatch)?;
+        if certificate.signing_key != signer_public {
             return Err(Error::InvalidCredential);
         }
+        ensure_signer_pair(&signer, &public)?;
         Ok(Self::assemble(provider, signer, certificate))
     }
 
@@ -345,7 +356,33 @@ enum StoredSigner {
     Absent,
     Pending,
     PartialCertificate,
-    Complete(SignatureKeyPair, Box<kin_identity::DeviceCertificate>),
+    Complete(
+        SignatureKeyPair,
+        Box<kin_identity::DeviceCertificate>,
+        Vec<u8>,
+    ),
+}
+
+/// P31 (bc): confere o signer usado na abertura (guardado no banco ou recém-gerado) contra a pública
+/// registrada em `kin_meta` (para a chave nova, a própria): o `SignatureKeyPair::read` do openmls usa a
+/// pública só como id e devolve o JSON guardado sem conferir o campo `public` contra ela nem a privada
+/// contra a pública. Um par incoerente (banco adulterado) abriria e o device assinaria com uma chave que
+/// ninguém valida (mudo). Recusa se o campo `public` do par não é `expected_public` ou se a pública do
+/// par não é Ed25519 forte; para a privada, assina um desafio e confere com a pública do par.
+pub(crate) fn ensure_signer_pair(
+    signer: &SignatureKeyPair,
+    expected_public: &[u8],
+) -> Result<(), Error> {
+    const PROBE: &[u8] = b"kin/signer-pair/v1";
+    if signer.public() != expected_public {
+        return Err(Error::SignerKeyMismatch);
+    }
+    let public = public_key_from_ed25519(signer.public()).map_err(|_| Error::SignerKeyMismatch)?;
+    let signature = signer.sign(PROBE).map_err(|_| Error::SignerKeyMismatch)?;
+    if !public.verify(PROBE, &signature) {
+        return Err(Error::SignerKeyMismatch);
+    }
+    Ok(())
 }
 
 /// Classifica os metadados do device e recarrega signer e certificado nos dois presentes.
@@ -360,7 +397,7 @@ fn load_signer(provider: &Provider) -> Result<StoredSigner, Error> {
     let signer = SignatureKeyPair::read(provider.storage(), &public, SignatureScheme::ED25519)
         .ok_or_else(|| Error::storage("chave de assinatura ausente no banco"))?;
     let cert = kin_identity::DeviceCertificate::from_bytes(&cert)?;
-    Ok(StoredSigner::Complete(signer, Box::new(cert)))
+    Ok(StoredSigner::Complete(signer, Box::new(cert), public))
 }
 
 #[cfg(test)]
@@ -368,6 +405,19 @@ mod tests {
     use kin_identity::{DeviceKey, StandaloneIdentity};
 
     use super::*;
+
+    #[test]
+    fn signer_pair_with_a_malformed_or_weak_public_key_is_refused() {
+        for public in [vec![0u8; 31], vec![0u8; 32]] {
+            let malformed =
+                SignatureKeyPair::from_raw(SignatureScheme::ED25519, vec![1u8; 32], public);
+            let expected = malformed.public().to_vec();
+            assert!(matches!(
+                ensure_signer_pair(&malformed, &expected),
+                Err(Error::SignerKeyMismatch)
+            ));
+        }
+    }
 
     #[test]
     fn key_package_certificate_extracts_the_leaf_certificate_and_checks_its_key() {

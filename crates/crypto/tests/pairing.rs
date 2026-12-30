@@ -582,6 +582,278 @@ fn meta_value(db: &Path, key: &str) -> Option<Vec<u8>> {
         .map(|row| row.get::<_, Vec<u8>>(0).unwrap())
 }
 
+fn stored_signer_blob(db: &Path) -> Vec<u8> {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.query_row(
+        "SELECT signature_key FROM openmls_signature_keys",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+fn replace_stored_signer_blob(db: &Path, blob: &[u8]) {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE openmls_signature_keys SET signature_key = ?1",
+            [blob],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "a chave de assinatura estava no banco");
+}
+
+/// P31 (bc): troca um byte da chave privada que o openmls guarda, deixando a pública (e o
+/// certificado) como estavam; o par privada/pública deixa de conferir.
+fn corrupt_stored_signer_private(db: &Path) {
+    let blob = stored_signer_blob(db);
+    let mut stored: serde_json::Value = serde_json::from_slice(&blob).unwrap();
+    let private = stored["private"].as_array_mut().unwrap();
+    let first = private[0].as_u64().unwrap() as u8;
+    private[0] = serde_json::json!(first ^ 1);
+    replace_stored_signer_blob(db, &serde_json::to_vec(&stored).unwrap());
+}
+
+/// P31 (bc): encurta a chave privada guardada (31 bytes): `SignatureKeyPair::sign` falha antes de
+/// assinar.
+fn truncate_stored_signer_private(db: &Path) {
+    let blob = stored_signer_blob(db);
+    let mut stored: serde_json::Value = serde_json::from_slice(&blob).unwrap();
+    let private = stored["private"].as_array_mut().unwrap();
+    private.pop().expect("a privada tinha 32 bytes");
+    replace_stored_signer_blob(db, &serde_json::to_vec(&stored).unwrap());
+}
+
+/// P31 (bc): troca o campo `public` do par guardado por bytes que não são uma chave Ed25519 válida,
+/// mantendo a privada.
+fn replace_stored_signer_public(db: &Path, public: Vec<u8>) {
+    let blob = stored_signer_blob(db);
+    let mut stored: serde_json::Value = serde_json::from_slice(&blob).unwrap();
+    stored["public"] = serde_json::json!(public);
+    replace_stored_signer_blob(db, &serde_json::to_vec(&stored).unwrap());
+}
+
+// ---- P31 (bc): par privada/pública do signer ----
+
+#[test]
+fn opening_a_master_device_refuses_a_signer_whose_private_key_does_not_match_the_public_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_in(&dir, "kin.db");
+    let ana = StandaloneIdentity::generate();
+    let device = DeviceKey::generate();
+    let (net, nostr) = (device.public_key(), device.nostr_public_key());
+    drop(CryptoDevice::open(&ana, &net, &nostr, &db, 1, None).unwrap());
+    corrupt_stored_signer_private(&db);
+    let signer_before = stored_signer_blob(&db);
+    let meta_signer_before = meta_value(&db, "signer_public");
+    let cert_before = meta_value(&db, "device_certificate");
+
+    let result = CryptoDevice::open(&ana, &net, &nostr, &db, 2, None);
+
+    assert!(matches!(result, Err(Error::SignerKeyMismatch)));
+    assert_eq!(
+        stored_signer_blob(&db),
+        signer_before,
+        "a recusa não apaga nada"
+    );
+    assert_eq!(meta_value(&db, "signer_public"), meta_signer_before);
+    assert_eq!(meta_value(&db, "device_certificate"), cert_before);
+}
+
+#[test]
+fn open_paired_refuses_a_signer_whose_private_key_does_not_match_the_public_one() {
+    let master = StandaloneIdentity::generate();
+    let primary = primary_of(&master);
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_in(&dir, "new.db");
+    let key = DeviceKey::generate();
+    drop(pair(&db, &key, &primary));
+    corrupt_stored_signer_private(&db);
+    let signer_before = stored_signer_blob(&db);
+    let meta_signer_before = meta_value(&db, "signer_public");
+    let cert_before = meta_value(&db, "device_certificate");
+
+    let result = CryptoDevice::open_paired(
+        &master.id(),
+        &key.public_key(),
+        &key.nostr_public_key(),
+        &db,
+        None,
+    );
+
+    assert!(matches!(result, Err(Error::SignerKeyMismatch)));
+    assert_eq!(
+        stored_signer_blob(&db),
+        signer_before,
+        "a recusa não apaga nada"
+    );
+    assert_eq!(meta_value(&db, "signer_public"), meta_signer_before);
+    assert_eq!(meta_value(&db, "device_certificate"), cert_before);
+}
+
+#[test]
+fn a_pending_device_refuses_a_signer_whose_private_key_does_not_match_the_public_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_in(&dir, "new.db");
+    drop(PendingDevice::open(&db, None).unwrap());
+    corrupt_stored_signer_private(&db);
+    let signer_before = stored_signer_blob(&db);
+    let meta_signer_before = meta_value(&db, "signer_public");
+
+    let result = PendingDevice::open(&db, None);
+
+    assert!(matches!(result, Err(Error::SignerKeyMismatch)));
+    assert_eq!(
+        stored_signer_blob(&db),
+        signer_before,
+        "a recusa não apaga nada"
+    );
+    assert_eq!(meta_value(&db, "signer_public"), meta_signer_before);
+}
+
+#[test]
+fn opening_a_device_refuses_a_signer_with_a_truncated_private_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_in(&dir, "kin.db");
+    let ana = StandaloneIdentity::generate();
+    let device = DeviceKey::generate();
+    let (net, nostr) = (device.public_key(), device.nostr_public_key());
+    drop(CryptoDevice::open(&ana, &net, &nostr, &db, 1, None).unwrap());
+    truncate_stored_signer_private(&db);
+    let signer_before = stored_signer_blob(&db);
+    let meta_signer_before = meta_value(&db, "signer_public");
+    let cert_before = meta_value(&db, "device_certificate");
+
+    let result = CryptoDevice::open(&ana, &net, &nostr, &db, 2, None);
+
+    assert!(matches!(result, Err(Error::SignerKeyMismatch)));
+    assert_eq!(
+        stored_signer_blob(&db),
+        signer_before,
+        "a recusa não apaga nada"
+    );
+    assert_eq!(meta_value(&db, "signer_public"), meta_signer_before);
+    assert_eq!(meta_value(&db, "device_certificate"), cert_before);
+}
+
+/// P31 (bc): trocar o par guardado por outro par coerente (privada e pública juntas) deixando o
+/// `signer_public` de `kin_meta` como estava: o `SignatureKeyPair::read` usa a pública do meta só
+/// como id e devolveria o par novo; a leitura confere o campo `public` do JSON contra o meta.
+#[test]
+fn a_pending_device_refuses_a_signer_replaced_by_another_coherent_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_in(&dir, "new.db");
+    let other = db_in(&dir, "other.db");
+    drop(PendingDevice::open(&db, None).unwrap());
+    drop(PendingDevice::open(&other, None).unwrap());
+    replace_stored_signer_blob(&db, &stored_signer_blob(&other));
+    let signer_before = stored_signer_blob(&db);
+    let meta_signer_before = meta_value(&db, "signer_public");
+
+    let result = PendingDevice::open(&db, None);
+
+    assert!(matches!(result, Err(Error::SignerKeyMismatch)));
+    assert_eq!(stored_signer_blob(&db), signer_before);
+    assert_eq!(meta_value(&db, "signer_public"), meta_signer_before);
+}
+
+#[test]
+fn opening_a_master_device_refuses_a_signer_with_a_malformed_public_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_in(&dir, "kin.db");
+    let ana = StandaloneIdentity::generate();
+    let device = DeviceKey::generate();
+    let (net, nostr) = (device.public_key(), device.nostr_public_key());
+    drop(CryptoDevice::open(&ana, &net, &nostr, &db, 1, None).unwrap());
+    replace_stored_signer_public(&db, vec![0u8; 31]);
+
+    let result = CryptoDevice::open(&ana, &net, &nostr, &db, 2, None);
+
+    assert!(matches!(result, Err(Error::SignerKeyMismatch)));
+}
+
+#[test]
+fn open_paired_refuses_a_signer_with_a_malformed_public_key() {
+    let master = StandaloneIdentity::generate();
+    let primary = primary_of(&master);
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_in(&dir, "new.db");
+    let key = DeviceKey::generate();
+    drop(pair(&db, &key, &primary));
+    replace_stored_signer_public(&db, vec![0u8; 31]);
+
+    let result = CryptoDevice::open_paired(
+        &master.id(),
+        &key.public_key(),
+        &key.nostr_public_key(),
+        &db,
+        None,
+    );
+
+    assert!(matches!(result, Err(Error::SignerKeyMismatch)));
+}
+
+/// P31 (bc): o par trocado no banco não pode esconder o erro de identidade que vem antes na ordem de
+/// `open_paired` (o certificado é conferido e comparado à identidade esperada antes do signer).
+#[test]
+fn open_paired_reports_identity_mismatch_before_a_swapped_signer_pair() {
+    let master = StandaloneIdentity::generate();
+    let primary = primary_of(&master);
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_in(&dir, "new.db");
+    let other = db_in(&dir, "other.db");
+    let key = DeviceKey::generate();
+    drop(pair(&db, &key, &primary));
+    drop(PendingDevice::open(&other, None).unwrap());
+    replace_stored_signer_blob(&db, &stored_signer_blob(&other));
+    let expected_other = StandaloneIdentity::generate().id();
+
+    let result = CryptoDevice::open_paired(
+        &expected_other,
+        &key.public_key(),
+        &key.nostr_public_key(),
+        &db,
+        None,
+    );
+
+    assert!(matches!(result, Err(Error::IdentityMismatch)));
+}
+
+/// P31 (bc): o par trocado no banco não pode esconder `DeviceMismatch` em `build` (identidade e chaves de
+/// rede são conferidas antes do certificado e do signer).
+#[test]
+fn opening_a_master_device_reports_device_mismatch_before_a_swapped_signer_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_in(&dir, "kin.db");
+    let other = db_in(&dir, "other.db");
+    let ana = StandaloneIdentity::generate();
+    let device = DeviceKey::generate();
+    let wrong = DeviceKey::generate();
+    let (net, nostr) = (device.public_key(), device.nostr_public_key());
+    drop(CryptoDevice::open(&ana, &net, &nostr, &db, 1, None).unwrap());
+    drop(CryptoDevice::open(&ana, &net, &nostr, &other, 1, None).unwrap());
+    replace_stored_signer_blob(&db, &stored_signer_blob(&other));
+
+    let result = CryptoDevice::open(
+        &ana,
+        &wrong.public_key(),
+        &wrong.nostr_public_key(),
+        &db,
+        2,
+        None,
+    );
+
+    assert!(matches!(result, Err(Error::DeviceMismatch)));
+}
+
+#[test]
+fn signer_key_mismatch_carries_the_defined_message() {
+    assert_eq!(
+        Error::SignerKeyMismatch.to_string(),
+        "a chave de assinatura guardada no banco não corresponde à chave pública dela; restaure o backup ou use um --data-dir novo"
+    );
+}
+
 // ---- P31 (l): estados parciais de signer/certificado ----
 
 #[test]
