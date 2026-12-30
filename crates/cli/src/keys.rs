@@ -305,16 +305,29 @@ pub fn read_passphrase_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
 /// No modo mestra, recusa um `--data-dir` com `device.key` sem `identity.key` (P31 f8): não cria uma
 /// identidade nova em cima de um device que sobrou. A recusa vem antes do `--protect`, sem tocar em arquivo.
 /// Primário e pareado despacham antes, no começo desta função, e não passam por esta checagem.
+#[cfg(test)]
 pub fn load(
     dir: &Path,
     passphrase: Option<&[u8]>,
     protect: bool,
     params: KdfParams,
 ) -> Result<(LocalIdentity, DeviceKey), Box<dyn std::error::Error>> {
+    let (identity, device, _) = load_tracking_device_key(dir, passphrase, protect, params)?;
+    Ok((identity, device))
+}
+
+/// Como `load`, mas informa se o `device.key` foi criado por esta chamada (P31 (e)).
+pub(crate) fn load_tracking_device_key(
+    dir: &Path,
+    passphrase: Option<&[u8]>,
+    protect: bool,
+    params: KdfParams,
+) -> Result<(LocalIdentity, DeviceKey, bool), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(dir)?;
     // `primary.id` só existe num device pareado (`kin pair request`): decide o modo antes de qualquer outra coisa.
     if present(&dir.join(crate::pair::PRIMARY_ID_FILE))? {
-        return load_paired(dir, passphrase, protect, params);
+        let (identity, device) = load_paired(dir, passphrase, protect, params)?;
+        return Ok((identity, device, false));
     }
     if present(&dir.join(AUTHORITY_KEY_FILE))? || present(&dir.join(AUTHORITY_CERT_FILE))? {
         return load_primary(dir, passphrase, protect, params);
@@ -341,8 +354,8 @@ pub fn load(
     // A mestra primeiro: se a criação falhar, não sobra um diretório só com o `device.key`, que a recusa
     // acima travaria na próxima abertura.
     let identity = load_or_create_master(&identity_path, passphrase, params)?;
-    let device = load_or_create_device(&device_path, passphrase, params)?;
-    Ok((LocalIdentity::Master(Box::new(identity)), device))
+    let (device, created) = load_or_create_device_created(&device_path, passphrase, params)?;
+    Ok((LocalIdentity::Master(Box::new(identity)), device, created))
 }
 
 /// Estado MLS sem nenhuma identidade (nem `identity.key`, nem `primary.id`, nem autoridade) não é um
@@ -789,7 +802,7 @@ fn load_primary(
     passphrase: Option<&[u8]>,
     protect: bool,
     params: KdfParams,
-) -> Result<(LocalIdentity, DeviceKey), Box<dyn std::error::Error>> {
+) -> Result<(LocalIdentity, DeviceKey, bool), Box<dyn std::error::Error>> {
     let (key_path, certificate_bytes, device_path) = primary_files(dir)?;
     protect_primary_dir(
         &key_path,
@@ -803,8 +816,8 @@ fn load_primary(
     let key = AuthorityKey::load_with(&key_path, passphrase)?;
     let certificate = AuthorityCertificate::from_bytes(&certificate_bytes)?;
     let primary = AuthorityIdentity::new(key, certificate)?;
-    let device = load_or_create_device(&device_path, passphrase, params)?;
-    Ok((LocalIdentity::Primary(Box::new(primary)), device))
+    let (device, created) = load_or_create_device_created(&device_path, passphrase, params)?;
+    Ok((LocalIdentity::Primary(Box::new(primary)), device, created))
 }
 
 /// As recusas do diretório de primário, sem efeito colateral: devolve o caminho do `authority.key`, os
@@ -987,19 +1000,39 @@ pub(crate) fn load_or_create_device(
     passphrase: Option<&[u8]>,
     params: KdfParams,
 ) -> Result<DeviceKey, Box<dyn std::error::Error>> {
-    load_or_create_device_with(path, passphrase, params, || {})
+    load_or_create_device_created(path, passphrase, params).map(|(device, _)| device)
+}
+
+/// Como `load_or_create_device`, mas devolve `true` no segundo item só quando esta chamada gravou o
+/// arquivo (P31 (e)); quem perdeu uma corrida para outro processo carrega a chave dele com `false`.
+fn load_or_create_device_created(
+    path: &Path,
+    passphrase: Option<&[u8]>,
+    params: KdfParams,
+) -> Result<(DeviceKey, bool), Box<dyn std::error::Error>> {
+    load_or_create_device_created_with(path, passphrase, params, || {})
 }
 
 /// `between` roda entre a checagem de existência e a gravação: nos testes, é onde outro processo "chega
 /// primeiro" (P31 (h)); em produção é vazio.
+#[cfg(test)]
 fn load_or_create_device_with(
     path: &Path,
     passphrase: Option<&[u8]>,
     params: KdfParams,
     between: impl FnOnce(),
 ) -> Result<DeviceKey, Box<dyn std::error::Error>> {
+    load_or_create_device_created_with(path, passphrase, params, between).map(|(device, _)| device)
+}
+
+fn load_or_create_device_created_with(
+    path: &Path,
+    passphrase: Option<&[u8]>,
+    params: KdfParams,
+    between: impl FnOnce(),
+) -> Result<(DeviceKey, bool), Box<dyn std::error::Error>> {
     if path.exists() {
-        return load_device_waiting_for_a_writer(path, passphrase);
+        return load_device_waiting_for_a_writer(path, passphrase).map(|device| (device, false));
     }
     between();
     let device = DeviceKey::generate();
@@ -1010,9 +1043,9 @@ fn load_or_create_device_with(
         None => crate::write_private(path, &device.to_bytes()?).map_err(Into::into),
     };
     match created {
-        Ok(()) => Ok(device),
+        Ok(()) => Ok((device, true)),
         Err(kin_identity::Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            load_device_waiting_for_a_writer(path, passphrase)
+            load_device_waiting_for_a_writer(path, passphrase).map(|device| (device, false))
         }
         Err(e) => Err(creation_failure(path, e, passphrase)),
     }
