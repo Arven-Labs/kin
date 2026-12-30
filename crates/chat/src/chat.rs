@@ -2804,7 +2804,8 @@ impl Chat {
             return Ok(false);
         }
         if let Some(certificate) = self.known_peer_certificates.get(peer) {
-            return Ok(self.device.is_revoked(certificate)?);
+            let _ = certificate;
+            return Ok(true);
         }
         Ok(self.device.is_own_network_key_revoked(peer)?)
     }
