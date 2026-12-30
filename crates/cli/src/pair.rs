@@ -323,9 +323,7 @@ pub fn request(
     let pending = match PendingDevice::open(&dir.join("mls.sqlite"), db_key.as_ref()) {
         Ok(pending) => pending,
         Err(error) => {
-            if !pending_open_refusal(&error) {
-                created_guard.keep();
-            }
+            let _ = pending_open_refusal(&error);
             return Err(error.to_string());
         }
     };
