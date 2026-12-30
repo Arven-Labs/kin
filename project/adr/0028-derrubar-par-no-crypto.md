@@ -25,6 +25,10 @@ outro certificado por um `Update` (P31 q: o MLS não vincula a credencial do lea
    (`member_at`), sem tombstone (ADR 0027), e com a **chave de assinatura e a chave Nostr iguais** às atuais, senão
    `Error::DeviceKeysChanged`. Roda **antes** de `store_pending_proposal` e de `merge_staged_commit`. O `Sender` é o do enquadramento (proposta
    solta e `UpdatePath`) ou o de cada proposta (`update.sender()`); sender que não é membro vira `Unsupported`, membro ausente vira `Malformed`.
+   **Atualização (Sessão 119, P31 aq):** a mesma `verify_continuity` roda em `verify_pending_updates` antes das três operações do committer que
+   consomem a fila de propostas (`commit_pending`, `rotate_keys` — via `self_update` — e `invite` — via `add_members`), conferindo a última
+   `Update` de cada membro (a seleção de `filter_proposals` do openmls; o openmls ainda descarta a própria `Update` do committer do commit,
+   usando o `UpdatePath`, e aqui ela é conferida também — mais estrito. `Sender` que não é membro devolve `Unsupported`).
 
 ## Alternativas descartadas
 
@@ -39,8 +43,9 @@ outro certificado por um `Update` (P31 q: o MLS não vincula a credencial do lea
 ## Consequências
 
 - A rotação legítima (`propose_rotation`, `rotate_keys`) segue aceita: ela usa o mesmo certificado.
-- O `commit_pending` do committer não reverifica as propostas guardadas (foram verificadas ao entrar na fila); um tombstone que chegue entre
-  o ingest e o commit não é visto aí (a 3d-ii-b derruba o par quando o tombstone chega).
+- O `commit_pending`, o `rotate_keys` e o `invite` do committer reconferem as propostas `Update` guardadas antes de consumir a fila
+  (Sessão 119, P31 aq): um tombstone ou o trinco v4 que chegue entre o ingest e o commit recusa antes de a época andar. Na recusa a proposta
+  fica na fila (o openmls não expõe limpeza em `Conversation`): o chamador deve descartar a conversa (`delete`), não seguir usando-a.
 - Quem chama `delete` tem de garantir **uma instância por id**: um `Conversation::load` depois (o `CryptoDevice` clona o `Provider`) pode regravar
   linhas parciais.
 
@@ -54,7 +59,9 @@ outro certificado por um `Update` (P31 q: o MLS não vincula a credencial do lea
   proposta já foi checada ao entrar na fila. A mutação desse ponto não é pega; vale quando a Fase 5 levantar o teto.
 - **`Storage` transitório em `is_revoked` dentro de `decrypt`** descarta um commit com `UpdatePath` cujo ratchet o `process_message` já
   consumiu (o reenvio vira `Duplicate`): já existia no `Add` e a fatia amplia o alcance (P31 ao).
-- Sem teste de sender que não é membro nem de que a época e a fila ficam intactas em todo caso de rejeição (só no de identidade diferente).
+- Sem teste de sender que não é membro; época, fila e `pending_commit` intactos agora têm teste para `Revoked`/`Downgrade` nas três operações
+  que consomem a fila (Sessão 119). O caso de duas `Update` do mesmo membro (antiga inválida, última válida) segue sem teste (a seleção segue
+  `filter_proposals`; ver P31 aq).
 
 ## Verificação (resultado real)
 
