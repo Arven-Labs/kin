@@ -291,7 +291,6 @@ pub fn request(
             ));
         }
     }
-    crate::keys::run_test_hook();
     // A identidade esperada vem de fora de banda e é gravada ANTES do pedido; trocar de primário num
     // diretório que já tem uma é erro (apague o diretório), nunca sobrescrita silenciosa.
     let primary_path = dir.join(PRIMARY_ID_FILE);
@@ -341,6 +340,7 @@ pub fn request(
             return Err(error.to_string());
         }
     };
+    crate::keys::run_test_hook();
     created_guard.keep();
     Ok(RequestShown {
         identity: identity.to_base58(),
@@ -393,17 +393,18 @@ pub fn accept(
     passphrase: Option<&[u8]>,
     now: u64,
 ) -> Result<IdentityId, String> {
-    match std::fs::metadata(dir) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Err(format!("{} não é um diretório", dir.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    let _lock = match crate::keys::lock_dir(dir) {
+        Ok(lock) => lock,
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
             return Err(format!(
                 "falta {PRIMARY_ID_FILE} neste --data-dir: rode `kin pair request` antes"
             ));
         }
         Err(e) => return Err(e.to_string()),
-    }
-    let _lock = crate::keys::lock_dir(dir).map_err(|e| e.to_string())?;
+    };
     // Tudo o que não precisa do banco é conferido antes de abri-lo (abrir cria o arquivo se faltar).
     let expected = read_primary_id(dir)?.ok_or(format!(
         "falta {PRIMARY_ID_FILE} neste --data-dir: rode `kin pair request` antes"
@@ -416,10 +417,10 @@ pub fn accept(
     let pending =
         PendingDevice::open(&dir.join("mls.sqlite"), db_key.as_ref()).map_err(|e| e.to_string())?;
     // `expected` vem do `primary.id`, nunca do certificado (ADR 0016, item 4).
-    crate::keys::run_test_hook();
     pending
         .install_certificate_at(&device, &certificate, &expected, now)
         .map_err(|e| e.to_string())?;
+    crate::keys::run_test_hook();
     Ok(expected)
 }
 
@@ -1572,5 +1573,14 @@ mod tests {
             BUSY_TEXT
         );
         result.expect("pair accept devia terminar");
+    }
+
+    #[test]
+    fn an_accept_refuses_a_regular_file_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("arquivo");
+        std::fs::write(&file, b"x").unwrap();
+        let err = accept(&file, "lixo", Some(PASS), NOW).unwrap_err();
+        assert!(!err.contains("falta primary.id"), "{err}");
     }
 }

@@ -473,9 +473,9 @@ fn open_keys(
     let (identity, device, created_keys) =
         keys::load_tracking_device_key(dir, pass, protect, params).map_err(with_keyring_hint)?;
     let mut created_keys_guard = created_keys.guard();
-    keys::run_test_hook();
     let db_key = keys::open_db_key(dir, pass, protect, params)?;
     created_keys_guard.keep();
+    keys::run_test_hook();
     // O pareado só se anuncia depois de o `Chat::open_paired` e o `ensure_current_issuer` passarem (em
     // `main`): antes disso ainda pode ser um pareamento pendente ou um banco v3.
     if matches!(identity, keys::LocalIdentity::Primary(_)) {
@@ -3573,6 +3573,36 @@ mod tests {
         assert!(result.is_err(), "open_keys passou com o diretório travado");
         assert_eq!(result.err().unwrap().to_string(), BUSY_TEXT);
         drop(held);
+    }
+
+    #[test]
+    fn open_keys_checks_the_lock_before_files_state() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("identity.key")).unwrap();
+        let held = keys::lock_dir(dir.path()).unwrap();
+        let args = parse(
+            &[
+                "--data-dir",
+                dir.path().to_str().unwrap(),
+                "--no-passphrase",
+            ],
+            None,
+        )
+        .unwrap();
+
+        let result = open_keys(&args, FAST);
+
+        assert!(result.is_err(), "open_keys passou com o diretório travado");
+        assert_eq!(result.err().unwrap().to_string(), BUSY_TEXT);
+        drop(held);
+        let err = open_keys(&args, FAST)
+            .err()
+            .expect("identity.key como diretório devia falhar em files_state")
+            .to_string();
+        assert!(
+            !err.contains("outro comando do kin"),
+            "sem a trava, esperava erro de files_state, veio: {err}"
+        );
     }
 
     #[test]

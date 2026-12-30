@@ -140,9 +140,9 @@ impl std::error::Error for DataDirBusy {}
 /// Tenta pegar a trava exclusiva de `dir` **sem esperar**: se outro comando a tem, devolve [`DataDirBusy`].
 /// No Unix, `File::try_lock` é `flock(LOCK_EX | LOCK_NB)` no descritor aberto de `dir` (o CLI é Unix).
 pub(crate) fn lock_dir(dir: &Path) -> Result<DirLock, Box<dyn std::error::Error>> {
-    if !std::fs::metadata(dir)?.is_dir() {
-        return Err(format!("{} não é um diretório", dir.display()).into());
-    }
+    // `read_dir` valida que `dir` é diretório (o `opendir` do Unix usa `O_DIRECTORY`: arquivo regular ou
+    // FIFO falham com o erro do SO sem bloquear) sem inventar texto novo; o caminho em si segue o mesmo.
+    let _ = std::fs::read_dir(dir)?;
     let file = std::fs::File::open(dir)?;
     match file.try_lock() {
         Ok(()) => Ok(DirLock { _file: file }),
@@ -1412,15 +1412,16 @@ pub fn change_passphrase(
     if new == old {
         return Err("a senha nova é igual à atual".into());
     }
-    match std::fs::metadata(dir) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Err(format!("{} não é um diretório", dir.display()).into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    let _lock = match lock_dir(dir) {
+        Ok(lock) => lock,
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
             return Err("não há arquivo de chave neste --data-dir".into());
         }
-        Err(e) => return Err(e.into()),
-    }
-    let _lock = lock_dir(dir)?;
+        Err(e) => return Err(e),
+    };
     let mut files = Vec::new();
     for name in SEALED_KEY_FILES {
         let path = dir.join(name);
@@ -1467,13 +1468,13 @@ pub fn change_passphrase(
             pending.push((*name, path));
         }
     }
-    run_test_hook();
     let mut changed = Vec::new();
     for (name, path) in pending {
         kin_identity::rekey_file(path, old, new, params)
             .map_err(|e| format!("{name}: {e} (repita o comando para terminar a troca)"))?;
         changed.push(name.to_string());
     }
+    run_test_hook();
     Ok(changed)
 }
 
@@ -4607,7 +4608,24 @@ mod tests {
         let err = lock_dir(&file)
             .err()
             .expect("arquivo regular devia ser recusado");
-        assert!(err.to_string().contains("não é um diretório"), "{err}");
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(std::io::ErrorKind::NotADirectory)
+        );
+    }
+
+    #[test]
+    fn change_passphrase_refuses_a_regular_file_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("arquivo");
+        std::fs::write(&file, b"x").unwrap();
+        let err = change_passphrase(&file, PASS, NEW_PASS, KdfParams::MIN)
+            .err()
+            .expect("caminho regular devia ser recusado");
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(std::io::ErrorKind::NotADirectory)
+        );
     }
 
     /// A trava vem antes da varredura/validação dos arquivos: num diretório vazio e travado, o erro é o de
