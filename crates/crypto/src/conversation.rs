@@ -986,6 +986,15 @@ mod tests {
         queue_bia_rotation(&mut p);
         p.conv_ana.propose_rotation().unwrap();
         assert_eq!(p.conv_ana.group.pending_proposals().count(), 2);
+        assert_eq!(
+            p.conv_ana
+                .group
+                .pending_proposals()
+                .last()
+                .unwrap()
+                .sender(),
+            &Sender::Member(p.conv_ana.group.own_leaf_index())
+        );
         revoke_bia_in_ana(&p);
         let epoch = p.conv_ana.epoch();
 
