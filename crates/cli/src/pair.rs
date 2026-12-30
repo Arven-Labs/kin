@@ -243,9 +243,7 @@ pub(crate) fn read_primary_id(dir: &Path) -> Result<Option<IdentityId>, String> 
 fn pending_open_refusal(error: &kin_crypto::Error) -> bool {
     matches!(
         error,
-        kin_crypto::Error::AlreadyPaired
-            | kin_crypto::Error::IncompleteDeviceState
-            | kin_crypto::Error::SignerKeyMismatch
+        kin_crypto::Error::IncompleteDeviceState | kin_crypto::Error::SignerKeyMismatch
     )
 }
 
