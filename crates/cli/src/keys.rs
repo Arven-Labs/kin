@@ -1414,12 +1414,6 @@ pub fn change_passphrase(
     }
     let _lock = match lock_dir(dir) {
         Ok(lock) => lock,
-        Err(e)
-            if e.downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            return Err("não há arquivo de chave neste --data-dir".into());
-        }
         Err(e) => return Err(e),
     };
     let mut files = Vec::new();
