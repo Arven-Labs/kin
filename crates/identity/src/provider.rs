@@ -38,10 +38,10 @@ impl IdentityId {
     /// coisa é [`Error::InvalidIdentityId`], sem detalhe do que veio.
     pub fn from_base58(text: &str) -> Result<Self, Error> {
         // Um Peer ID Ed25519 em base58 tem ~52 caracteres; o teto barra entrada gigante antes do parse.
-        let text = text.trim();
         if text.is_empty() || text.len() > 128 {
             return Err(Error::InvalidIdentityId);
         }
+        let text = text.trim();
         let peer_id: PeerId = text.parse().map_err(|_| Error::InvalidIdentityId)?;
         // Multihash identidade: código 0x00, tamanho, chave protobuf. Qualquer outro formato não carrega
         // a chave (é só um hash), então não dá para voltar à identidade.
