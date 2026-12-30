@@ -400,7 +400,7 @@ impl Provider {
             .conn
             .prepare(
                 "SELECT identity, signing_key, network_key, nostr_key, tombstone FROM kin_revocations
-                     WHERE identity = ?1 AND network_key = ?2",
+                     WHERE identity = ?1 AND network_key = ?2 OR network_key = ?2",
             )
             .map_err(Error::storage)?;
         let rows = stmt
