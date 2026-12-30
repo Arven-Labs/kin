@@ -283,7 +283,7 @@ impl Conversation {
 
     /// Convida o dono do KeyPackage. Valida o KeyPackage e a credencial dele antes de aceitar;
     /// `expected` exige identidade e/ou Peer ID de rede específicos. As propostas `Update` guardadas são
-    /// reconferidas antes (P31 aq): `add_members` consome a fila do mesmo jeito que o commit.
+    /// reconferidas antes de consumir a fila (P31 aq): `add_members` consome a fila do mesmo jeito que o commit.
     pub fn invite(&mut self, key_package: &[u8], expected: &Expected) -> Result<Invite, Error> {
         let inner = &self.device.0;
         let key_package = KeyPackageIn::tls_deserialize_exact(key_package)
@@ -830,6 +830,7 @@ mod tests {
         assert_queued_update_remains(&p.conv_ana);
     }
 
+    /// O trinco v4 recusa o convite antes de mudar membros ou época.
     #[test]
     fn a_pending_update_of_a_latched_identity_is_refused_by_invite() {
         let mut p = pair_full();
