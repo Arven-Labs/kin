@@ -238,7 +238,8 @@ pub(crate) fn read_primary_id(dir: &Path) -> Result<Option<IdentityId>, String> 
 }
 
 /// Device novo: grava `primary.id`, abre (ou cria) o `device.key` e o `mls.sqlite` pendente e devolve o
-/// pedido guardado. Repetir devolve o mesmo pedido até vencer (ADR 0019).
+/// pedido guardado. Repetir devolve o mesmo pedido até vencer (ADR 0019). Se uma etapa posterior for
+/// recusada, o `primary.id` e o `device.key` criados por esta chamada são apagados (P45).
 pub fn request(
     dir: &Path,
     identity: &IdentityId,
@@ -261,20 +262,29 @@ pub fn request(
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     // A identidade esperada vem de fora de banda e é gravada ANTES do pedido; trocar de primário num
     // diretório que já tem uma é erro (apague o diretório), nunca sobrescrita silenciosa.
-    match read_primary_id(dir)? {
+    let primary_path = dir.join(PRIMARY_ID_FILE);
+    let primary_created = match read_primary_id(dir)? {
         Some(recorded) if &recorded != identity => {
             return Err(format!(
                 "este --data-dir já está ligado à identidade {}: use um diretório novo para outro primário",
                 recorded.to_base58()
             ));
         }
-        Some(_) => {}
+        Some(_) => None,
         // Atômico: nunca fica um `primary.id` vazio ou pela metade depois de uma queda (auditoria I1).
-        None => write_new_atomic(&dir.join(PRIMARY_ID_FILE), identity.to_base58().as_bytes())
-            .map_err(|e| format!("gravar {PRIMARY_ID_FILE}: {e}"))?,
-    }
-    let device = crate::keys::load_or_create_device(&dir.join("device.key"), passphrase, params)
-        .map_err(|e| e.to_string())?;
+        None => {
+            write_new_atomic(&primary_path, identity.to_base58().as_bytes())
+                .map_err(|e| format!("gravar {PRIMARY_ID_FILE}: {e}"))?;
+            crate::keys::CreatedFile::capture(&primary_path)
+        }
+    };
+    // P45: o guard apaga o que esta chamada criou (e nada que já existia) se uma etapa posterior recusar;
+    // `keep` só depois de o pedido estar guardado.
+    let mut created_guard = crate::keys::CreatedKeyGuard::new([primary_created]);
+    let (device, device_created) =
+        crate::keys::load_or_create_device_created(&dir.join("device.key"), passphrase, params)
+            .map_err(|e| e.to_string())?;
+    created_guard.add(device_created);
     // Com senha, o banco pendente já nasce cifrado (P13 fatia 3, ADR 0045).
     let db_key =
         crate::keys::open_db_key(dir, passphrase, false, params).map_err(|e| e.to_string())?;
@@ -283,6 +293,7 @@ pub fn request(
     let request = pending
         .request_at(&device, now)
         .map_err(|e| e.to_string())?;
+    created_guard.keep();
     Ok(RequestShown {
         identity: identity.to_base58(),
         link: request_to_link(&request),
