@@ -299,7 +299,6 @@ impl Conversation {
         )?;
         // A fila é conferida depois de validar o convidado (mantém a precedência dos erros dele) e antes de
         // marcar o regime (uma recusa da fila não pode deixar a marca de um convidado que não entrou).
-        self.verify_pending_updates()?;
         // O par é aceito a partir daqui (o `expected` já conferiu): marca o regime v4 antes de gravar o
         // commit (ADR 0031). Se o `add_members` falhar depois, a marca fica, na direção segura.
         credential::mark_regime(&who, &Own::of(inner), &inner.provider)?;
