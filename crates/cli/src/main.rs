@@ -542,7 +542,6 @@ fn open_chat(
     if let Err(error) = keys::ensure_current_issuer(identity, chat.certificate()) {
         return Err(error.into());
     }
-    created_keys_guard.keep();
     Ok(chat)
 }
 
