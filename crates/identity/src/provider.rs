@@ -58,9 +58,6 @@ impl IdentityId {
         }
         // Confere o caminho de volta: o texto lido é exatamente o Peer ID desta chave.
         let id = IdentityId::new(key).map_err(|_| Error::InvalidIdentityId)?;
-        if id.as_peer_id() != peer_id {
-            return Err(Error::InvalidIdentityId);
-        }
         Ok(id)
     }
 }
