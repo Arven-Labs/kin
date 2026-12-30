@@ -4620,8 +4620,7 @@ mod tests {
         let file = dir.path().join("arquivo");
         std::fs::write(&file, b"x").unwrap();
         let err = change_passphrase(&file, PASS, NEW_PASS, KdfParams::MIN)
-            .err()
-            .expect("caminho regular devia ser recusado");
+            .expect_err("caminho regular devia ser recusado");
         assert_eq!(
             err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
             Some(std::io::ErrorKind::NotADirectory)
