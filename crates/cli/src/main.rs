@@ -470,8 +470,8 @@ fn open_keys(
     let (identity, device, created_keys) =
         keys::load_tracking_device_key(dir, pass, protect, params).map_err(with_keyring_hint)?;
     let mut created_keys_guard = created_keys.guard();
-    let db_key = keys::open_db_key(dir, pass, protect, params)?;
     created_keys_guard.keep();
+    let db_key = keys::open_db_key(dir, pass, protect, params)?;
     // O pareado só se anuncia depois de o `Chat::open_paired` e o `ensure_current_issuer` passarem (em
     // `main`): antes disso ainda pode ser um pareamento pendente ou um banco v3.
     if matches!(identity, keys::LocalIdentity::Primary(_)) {
