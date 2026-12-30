@@ -48,8 +48,11 @@ onde guardar a chave e o pedido entre pedir e receber o certificado, e como reab
 - O compare-and-swap do `finish_pairing` **não tem prova de vermelho**: pegar a corrida exige dois processos ou falha injetada.
 - Cada checagem de chave contra a `device.key` está mascarada pelas outras nos testes (não dá para construir uma `DeviceKey` com
   uma chave só trocada).
-- **Estados parciais** (signer sem certificado, certificado sem signer) não têm erro próprio no `build`, em `PendingDevice::open`
-  nem em `open_paired` (S2). `build` não chama `certificate.verify()` nem confere a chave MLS do certificado (S3, já era assim).
+- **Estados parciais** (signer sem certificado, certificado sem signer): **atualização (Sessão 111, PR #1040, P31 l)** —
+  `Error::IncompleteDeviceState` próprio em `build` (signer sem certificado sem pedido, ou certificado sem signer), `open_paired`
+  (certificado sem signer) e `PendingDevice::open` (certificado sem signer), sem gravar nem sobrescrever `kin_meta`; pendente/novo
+  segue `NotPaired`/`PairingInProgress`/`AlreadyPaired`. `build` chama `certificate.verify()` e confere a chave MLS do certificado
+  desde a Sessão 80 (PR #722, S3).
 - Dois `request()` concorrentes podem divergir do código mostrado (S1): falha fechado.
 - O signer MLS e o estado MLS seguem **em claro** no SQLite (0600): P13. Restaurar backup antigo reverte contadores (T6 do ADR 0011).
 - Aceita certificado v3 (da mestra) na instalação e na reabertura: o trinco v4 vs v3 é da fatia 3 (S5). **Atualização (Sessão 27): a 3e-i (ADR 0030) passou a recusar v3 nos dois pontos.**
@@ -65,8 +68,8 @@ Sem bypass da verificação do certificado, sem panic novo; a atomicidade do `fi
 | I1: `open_paired` não fixava a identidade; certificado válido de outra identidade para as mesmas chaves passava | importante | **feito**: `expected` fora do banco; teste que falhou antes |
 | I2: `install_certificate` não amarrava o pedido à `device.key`; gravação sem compare-and-swap | importante | **feito** (CAS sem prova de vermelho); teste da `device.key` que falhou antes |
 | S1: dois `request()` concorrentes | sugestão | **pendência** (P31) |
-| S2: matriz de estados parciais no `build` | sugestão | **pendência** (P31) |
-| S3: `build` sem `verify()` | sugestão | **pendência** (P31(b)) |
+| S2: matriz de estados parciais no `build` | sugestão | **feito na Sessão 111 (PR #1040, P31 l)** |
+| S3: `build` sem `verify()` | sugestão | **feito na Sessão 80 (PR #722, P31 b)** |
 | S4: pedido eterno, sem descarte | sugestão | **feito**: `discard_request`; o TTL de 15 min ficou no `PendingDevice` (ADR 0019) |
-| S5: certificado v3 aceito no secundário | sugestão | **pendência** (fatia 3) |
+| S5: certificado v3 aceito no secundário | sugestão | **feito na Sessão 27 (ADR 0030)** |
 | S6: nome `AlreadyPaired` enganoso | sugestão | **feito**: mensagem ajustada |

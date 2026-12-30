@@ -42,13 +42,21 @@ pub struct PendingDevice {
 
 impl PendingDevice {
     /// Abre (ou cria) o banco pendente em `path`. Recusa um banco que já tem certificado
-    /// ([`Error::AlreadyPaired`]). Reaproveita a chave MLS guardada ou gera uma, sem certificá-la.
+    /// ([`Error::AlreadyPaired`]) e um certificado sem `signer_public` ([`Error::IncompleteDeviceState`]).
+    /// Reaproveita a chave MLS guardada ou gera uma, sem certificá-la.
     pub fn open(path: &Path, key: Option<&DbKey>) -> Result<Self, Error> {
         let provider = Provider::open(Some(path), key)?;
-        if provider.meta(META_CERT)?.is_some() {
-            return Err(Error::AlreadyPaired);
+        let has_certificate = provider.meta(META_CERT)?.is_some();
+        let signer_public = provider.meta(META_SIGNER)?;
+        if has_certificate {
+            // P31 (l): certificado sem a chave de assinatura é estado parcial, não um banco pareado.
+            return Err(if signer_public.is_some() {
+                Error::AlreadyPaired
+            } else {
+                Error::IncompleteDeviceState
+            });
         }
-        let signer = match provider.meta(META_SIGNER)? {
+        let signer = match signer_public {
             Some(public) => {
                 SignatureKeyPair::read(provider.storage(), &public, SignatureScheme::ED25519)
                     .ok_or_else(|| Error::storage("chave de assinatura ausente no banco"))?
