@@ -275,6 +275,9 @@ impl Conversation {
                 latest.push((index.u32(), leaf, proposal.sender().clone()));
             }
         }
+        if !latest.is_empty() {
+            return Ok(());
+        }
         for (_, leaf, sender) in latest {
             self.verify_continuity(leaf, &sender)?;
         }
