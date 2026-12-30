@@ -252,9 +252,39 @@ impl Conversation {
         Ok(())
     }
 
+    /// Reconferência das propostas `Update` guardadas que o openmls vai efetivar (P31 aq): um tombstone ou
+    /// o trinco v4 que chegue entre o ingest e o commit precisa recusar antes de a fila ser consumida. O
+    /// openmls usa só a **última** `Update` de cada membro (`filter_proposals`: "Only keep the last
+    /// Update"); uma anterior superada fica de fora, como fica no commit. `decrypt` só guarda `Update`.
+    fn verify_pending_updates(&self) -> Result<(), Error> {
+        let mut latest: Vec<(u32, &LeafNode, Sender)> = Vec::new();
+        for proposal in self.group.pending_proposals() {
+            let (Proposal::Update(update), Sender::Member(index)) =
+                (proposal.proposal(), proposal.sender())
+            else {
+                continue;
+            };
+            let leaf = update.leaf_node();
+            if let Some(slot) = latest
+                .iter_mut()
+                .find(|(member, _, _)| *member == index.u32())
+            {
+                slot.1 = leaf;
+            } else {
+                latest.push((index.u32(), leaf, proposal.sender().clone()));
+            }
+        }
+        for (_, leaf, sender) in latest {
+            self.verify_continuity(leaf, &sender)?;
+        }
+        Ok(())
+    }
+
     /// Convida o dono do KeyPackage. Valida o KeyPackage e a credencial dele antes de aceitar;
-    /// `expected` exige identidade e/ou Peer ID de rede específicos.
+    /// `expected` exige identidade e/ou Peer ID de rede específicos. As propostas `Update` guardadas são
+    /// reconferidas antes (P31 aq): `add_members` consome a fila do mesmo jeito que o commit.
     pub fn invite(&mut self, key_package: &[u8], expected: &Expected) -> Result<Invite, Error> {
+        self.verify_pending_updates()?;
         let inner = &self.device.0;
         let key_package = KeyPackageIn::tls_deserialize_exact(key_package)
             .map_err(|_| Error::Malformed)?
@@ -315,16 +345,14 @@ impl Conversation {
     /// Efetiva as propostas guardadas num commit para os outros membros, que o aplicam com
     /// [`Self::decrypt`]. Só o committer (P9): sem isso, dois lados poderiam commitar da mesma época.
     /// As propostas `Update` guardadas são reconferidas aqui (P31 aq): um tombstone ou o trinco v4 que
-    /// chegue entre o ingest e o commit também recusa antes de a época andar.
+    /// chegue entre o ingest e o commit recusa antes de a fila ser consumida. Uma recusa deixa a proposta
+    /// ofensora na fila (`encrypt` recusa com proposta pendente e não há API para limpá-la): o chamador
+    /// deve descartar a conversa (`delete`), não seguir usando-a.
     pub fn commit_pending(&mut self) -> Result<Vec<u8>, Error> {
         if !self.is_committer() {
             return Err(Error::NotCommitter);
         }
-        for proposal in self.group.pending_proposals() {
-            if let Proposal::Update(update) = proposal.proposal() {
-                self.verify_continuity(update.leaf_node(), proposal.sender())?;
-            }
-        }
+        self.verify_pending_updates()?;
         let inner = &self.device.0;
         let (commit, _welcome, _) = self
             .group
@@ -338,11 +366,13 @@ impl Conversation {
 
     /// Renova as chaves do grupo (post-compromise security). Devolve o commit para os outros
     /// membros, que o aplicam com [`Self::decrypt`]. Só o committer (P9); os demais usam
-    /// [`Self::propose_rotation`].
+    /// [`Self::propose_rotation`]. As propostas `Update` guardadas são reconferidas antes (P31 aq): o
+    /// `self_update` do openmls também consome a fila.
     pub fn rotate_keys(&mut self) -> Result<Vec<u8>, Error> {
         if !self.is_committer() {
             return Err(Error::NotCommitter);
         }
+        self.verify_pending_updates()?;
         let inner = &self.device.0;
         let bundle = self
             .group
@@ -687,46 +717,114 @@ mod tests {
         ));
     }
 
-    /// P31 (aq): a proposta `Update` já na fila do committer é conferida de novo na hora do commit. Se o
-    /// device dela ganhou tombstone depois de a proposta entrar na fila, `commit_pending` recusa e a época
-    /// não anda (sem isso o committer efetivaria uma proposta de um device revogado).
-    #[test]
-    fn a_pending_update_from_a_revoked_device_is_refused_at_commit() {
-        let mut p = pair_full();
+    /// Põe na fila de Ana uma proposta `Update` legítima de Bia (P31 aq).
+    fn queue_bia_rotation(p: &mut Pair) {
         let proposal = p.conv_bia.propose_rotation().unwrap();
         assert!(matches!(
             p.conv_ana.decrypt(&proposal),
             Ok(Decrypted::ProposalQueued)
         ));
+    }
+
+    /// Revoga o device de Bia no store de Ana depois de a proposta entrar na fila.
+    fn revoke_bia_in_ana(p: &Pair) {
         let certificate = p.conv_ana.peer_certificates().unwrap().remove(0);
         p.ana
             .store_revocation(&p.bia_id.revoke_device(&certificate, 2_000).unwrap())
             .unwrap();
-        let epoch = p.conv_ana.epoch();
-
-        assert!(matches!(p.conv_ana.commit_pending(), Err(Error::Revoked)));
-        assert_eq!(p.conv_ana.epoch(), epoch);
     }
 
-    /// O mesmo para o trinco v4: a identidade de quem propôs vira regime v4 depois de a proposta entrar
-    /// na fila; o commit do committer recusa `Downgrade` e não avança a época.
-    #[test]
-    fn a_pending_update_of_a_latched_identity_is_refused_at_commit() {
-        let mut p = pair_full();
-        let proposal = p.conv_bia.propose_rotation().unwrap();
-        assert!(matches!(
-            p.conv_ana.decrypt(&proposal),
-            Ok(Decrypted::ProposalQueued)
-        ));
+    /// Marca a identidade de Bia no trinco v4 de Ana depois de a proposta entrar na fila.
+    fn latch_bia_in_ana(p: &Pair) {
         p.ana
             .0
             .provider
             .mark_authority_regime(&p.bia_id.id())
             .unwrap();
+    }
+
+    /// A recusa não consome a proposta nem deixa commit pendente: a fila continua com a ofensora.
+    fn assert_queued_update_remains(conversation: &Conversation) {
+        assert_eq!(conversation.group.pending_proposals().count(), 1);
+        assert!(conversation.group.pending_commit().is_none());
+    }
+
+    /// P31 (aq): a proposta `Update` já na fila do committer é conferida de novo na hora do commit. Se o
+    /// device dela ganhou tombstone depois de a proposta entrar na fila, `commit_pending` recusa e a época
+    /// não anda (sem isso o committer efetivaria uma proposta de um device revogado). A fila fica intacta.
+    #[test]
+    fn a_pending_update_from_a_revoked_device_is_refused_at_commit() {
+        let mut p = pair_full();
+        queue_bia_rotation(&mut p);
+        revoke_bia_in_ana(&p);
+        let epoch = p.conv_ana.epoch();
+
+        assert!(matches!(p.conv_ana.commit_pending(), Err(Error::Revoked)));
+        assert_eq!(p.conv_ana.epoch(), epoch);
+        assert_queued_update_remains(&p.conv_ana);
+        assert!(matches!(p.conv_ana.commit_pending(), Err(Error::Revoked)));
+    }
+
+    /// O mesmo para o trinco v4: a identidade de quem propôs vira regime v4 depois de a proposta entrar
+    /// na fila; o commit do committer recusa `Downgrade`, não avança a época e mantém a fila.
+    #[test]
+    fn a_pending_update_of_a_latched_identity_is_refused_at_commit() {
+        let mut p = pair_full();
+        queue_bia_rotation(&mut p);
+        latch_bia_in_ana(&p);
         let epoch = p.conv_ana.epoch();
 
         assert!(matches!(p.conv_ana.commit_pending(), Err(Error::Downgrade)));
         assert_eq!(p.conv_ana.epoch(), epoch);
+        assert_queued_update_remains(&p.conv_ana);
+        assert!(matches!(p.conv_ana.commit_pending(), Err(Error::Downgrade)));
+    }
+
+    /// P31 (aq), auditoria: `rotate_keys` usa `self_update`, que também consome a fila de propostas; a
+    /// proposta já na fila é reconferida e a recusa não avança a época.
+    #[test]
+    fn a_pending_update_from_a_revoked_device_is_refused_by_rotate_keys() {
+        let mut p = pair_full();
+        queue_bia_rotation(&mut p);
+        revoke_bia_in_ana(&p);
+        let epoch = p.conv_ana.epoch();
+
+        assert!(matches!(p.conv_ana.rotate_keys(), Err(Error::Revoked)));
+        assert_eq!(p.conv_ana.epoch(), epoch);
+        assert_queued_update_remains(&p.conv_ana);
+    }
+
+    #[test]
+    fn a_pending_update_of_a_latched_identity_is_refused_by_rotate_keys() {
+        let mut p = pair_full();
+        queue_bia_rotation(&mut p);
+        latch_bia_in_ana(&p);
+        let epoch = p.conv_ana.epoch();
+
+        assert!(matches!(p.conv_ana.rotate_keys(), Err(Error::Downgrade)));
+        assert_eq!(p.conv_ana.epoch(), epoch);
+        assert_queued_update_remains(&p.conv_ana);
+    }
+
+    /// P31 (aq), auditoria: `invite` usa `add_members`, que também consome a fila; a proposta revogada
+    /// recusa o convite antes de mudar membros ou época.
+    #[test]
+    fn a_pending_update_from_a_revoked_device_is_refused_by_invite() {
+        let mut p = pair_full();
+        queue_bia_rotation(&mut p);
+        revoke_bia_in_ana(&p);
+        let cleo = device_of(&StandaloneIdentity::generate());
+        let key_package = cleo.key_package().unwrap();
+        let epoch = p.conv_ana.epoch();
+        let members = p.conv_ana.group.members().count();
+
+        assert!(matches!(
+            p.conv_ana.invite(&key_package, &Expected::default()),
+            Err(Error::Revoked)
+        ));
+        assert_eq!(p.conv_ana.epoch(), epoch);
+        assert_eq!(p.conv_ana.group.members().count(), members);
+        assert_queued_update_remains(&p.conv_ana);
     }
 
     /// A rotação legítima (mesma credencial) segue aceita, como proposta e como commit.
