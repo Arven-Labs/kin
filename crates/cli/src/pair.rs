@@ -252,10 +252,7 @@ fn pending_open_refusal(error: &kin_crypto::Error) -> bool {
 /// Recusa determinística de `PendingDevice::request_at` que não referencia a `device.key` nova (P45):
 /// `Storage` pode ter gravado o pedido apesar do erro (commit ambíguo), então fica com as chaves.
 fn request_at_refusal(error: &kin_crypto::Error) -> bool {
-    matches!(
-        error,
-        kin_crypto::Error::DeviceMismatch | kin_crypto::Error::Identity(_)
-    )
+    matches!(error, kin_crypto::Error::Identity(_))
 }
 
 /// Device novo: grava `primary.id`, abre (ou cria) o `device.key` e o `mls.sqlite` pendente e devolve o
