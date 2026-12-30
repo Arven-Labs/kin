@@ -1105,9 +1105,6 @@ impl Chat {
             identities_by_peer.insert(*peer, Some(identities));
         }
         chat.conversation_identities = identities_by_peer;
-        for (peer, certificate) in known_certificates {
-            chat.remember_known_certificate(peer, certificate);
-        }
         // Um device revogado com o processo fechado (ou cuja derrubada parou no meio) não volta vivo (P30,
         // 3d-ii-c). Antes de qualquer `set_mailbox`: a caixa postal nunca aprende o revogado. Se não consigo
         // consultar o store, não sei quem está revogado: a abertura falha (falha fechada), sem abrir "vivo".
