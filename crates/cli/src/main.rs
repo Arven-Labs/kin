@@ -486,10 +486,11 @@ fn open_keys(
     Ok((Some(identity), device, db_key, created_keys))
 }
 
-/// Erros de `Chat::open`/`open_paired` que são recusa de estado antes de o banco novo ser escrito
-/// (P31 (e)): nesses casos o `device.key` criado nesta execução pode ser apagado. Erro de I/O ou de
-/// armazenamento depois da abertura fica com o `device.key` para não orfanar um `mls.sqlite` já
-/// gravado com o certificado dele.
+/// Erros de `Chat::open`/`open_paired` que são recusa de estado de identidade/device/certificado,
+/// antes de o banco novo ser escrito (P31 (e)): nesses casos o `device.key` criado nesta execução pode
+/// ser apagado. Erro de I/O, de armazenamento ou de chave dos bancos (que também pode sair de
+/// `Outbox::open` depois de `mls.sqlite` já gravado) fica com o `device.key` para não orfanar um
+/// estado que já o referencia. O critério é conservador: recusa fora da lista deixa as chaves criadas.
 fn chat_open_refusal(error: &Error) -> bool {
     let Error::Crypto(error) = error else {
         return false;
@@ -504,9 +505,6 @@ fn chat_open_refusal(error: &Error) -> bool {
             | kin_crypto::Error::NotPaired
             | kin_crypto::Error::NotAuthorityIssued
             | kin_crypto::Error::PairingInProgress
-            | kin_crypto::Error::DbKeyRequired
-            | kin_crypto::Error::DbWrongKey
-            | kin_crypto::Error::DbNotEncrypted
             | kin_crypto::Error::Identity(kin_identity::Error::InvalidCertificate)
             | kin_crypto::Error::Identity(kin_identity::Error::InvalidAuthorityCertificate)
     )
@@ -3364,6 +3362,59 @@ mod tests {
             created,
         )
         .unwrap();
+    }
+
+    /// P31 (e), achado da revisão adversarial do delta: `DbWrongKey` também sai de `Outbox::open`
+    /// depois de `Chat::open` gravar `mls.sqlite` com a chave nova; não pode apagar o `device.key` que
+    /// o estado já referencia.
+    #[test]
+    fn a_db_wrong_key_after_chat_open_wrote_state_keeps_the_new_device_key() {
+        let (dir, pass) = data_dir_and_passphrase();
+        let secret = keys::read_passphrase_file(&pass).unwrap();
+        StandaloneIdentity::generate()
+            .save_sealed(&dir.path().join("identity.key"), secret.as_slice(), FAST)
+            .unwrap();
+        let db_key = kin_identity::DbKey::generate();
+        db_key
+            .save_sealed(&dir.path().join(keys::DB_KEY_FILE), secret.as_slice(), FAST)
+            .unwrap();
+        let wrong = kin_identity::DbKey::generate();
+        {
+            let conn =
+                kin_crypto::open_db(&dir.path().join("mls.outbox.db"), Some(&wrong)).unwrap();
+            conn.execute_batch("CREATE TABLE t (v TEXT);").unwrap();
+        }
+        let args = key_args(dir.path(), &pass, false, &[]);
+        let (identity, device, db_key, created) = open_keys(&args, FAST).unwrap();
+        assert!(created.device_created());
+
+        let err = open_chat(
+            dir.path(),
+            identity.as_ref().unwrap(),
+            &device,
+            db_key.as_ref(),
+            chat_config(),
+            created,
+        )
+        .map(|_| ())
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                err.downcast_ref::<Error>(),
+                Some(Error::Crypto(kin_crypto::Error::DbWrongKey))
+            ),
+            "erro inesperado: {err}"
+        );
+        assert!(
+            dir.path().join("mls.sqlite").exists(),
+            "premissa: o Chat::open gravou o estado com a chave nova"
+        );
+        assert!(
+            dir.path().join("device.key").exists(),
+            "apagou o device.key de um estado MLS que já o referencia"
+        );
+        assert!(dir.path().join("identity.key").exists());
     }
 
     /// P31 (e), achado da revisão (corrida/`--protect` concorrente): o guard só apaga o mesmo arquivo

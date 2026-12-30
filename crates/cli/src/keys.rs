@@ -539,58 +539,37 @@ pub fn load_device_only(
 }
 
 /// Um arquivo de chave criado por esta execução, com a identidade que ele tinha no momento da criação
-/// (`dev`/`ino` no Unix): o guard só apaga se o caminho ainda apontar para esse mesmo arquivo.
+/// (`dev`/`ino`; o CLI é Unix, como `std::os::unix` de `write_private`): o guard só apaga se o caminho
+/// ainda apontar para esse mesmo arquivo. Ainda sobra a janela entre conferir e apagar, o mesmo inode
+/// em uso por outro processo não é distinguido, e `capture` roda depois da gravação (uma troca
+/// concorrente nesse intervalo não é distinguida).
 #[derive(Clone)]
 pub(crate) struct CreatedFile {
     path: PathBuf,
-    #[cfg(unix)]
     dev: u64,
-    #[cfg(unix)]
     ino: u64,
-    #[cfg(not(unix))]
-    len: u64,
 }
 
 impl CreatedFile {
     fn capture(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
         let meta = std::fs::symlink_metadata(path).ok()?;
         if !meta.is_file() {
             return None;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            Some(Self {
-                path: path.to_path_buf(),
-                dev: meta.dev(),
-                ino: meta.ino(),
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            Some(Self {
-                path: path.to_path_buf(),
-                len: meta.len(),
-            })
-        }
+        Some(Self {
+            path: path.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
     }
 
     fn still_ours(&self) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
         let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
             return false;
         };
-        if !meta.is_file() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            meta.dev() == self.dev && meta.ino() == self.ino
-        }
-        #[cfg(not(unix))]
-        {
-            meta.len() == self.len
-        }
+        meta.is_file() && meta.dev() == self.dev && meta.ino() == self.ino
     }
 }
 
