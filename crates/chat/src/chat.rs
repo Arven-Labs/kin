@@ -5212,7 +5212,7 @@ impl Chat {
         if matches!(envelope, Envelope::KeyPackage(_)) {
             let refused = match self.presented_refused(&peer) {
                 Ok(true) => Ok(true),
-                Ok(false) => self.refused_without_certificate(&peer),
+                Ok(false) => Ok(self.conversations.contains_key(&peer)),
                 Err(e) => Err(e),
             };
             match refused {
