@@ -1017,6 +1017,97 @@ fn a_v3_database_of_another_identity_still_reports_identity_mismatch() {
     assert!(matches!(result, Err(Error::IdentityMismatch)));
 }
 
+/// P31 (ba): num banco v3 (certificado da mestra), o trinco v4 é dito antes de as chaves de rede e
+/// Nostr serem conferidas; as chaves de outro device não escondem `NotAuthorityIssued` atrás de
+/// `DeviceMismatch`.
+#[test]
+fn a_v3_database_reports_not_authority_issued_before_device_mismatch() {
+    let master = StandaloneIdentity::generate();
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_in(&dir, "v3.db");
+    let key = DeviceKey::generate();
+    let (net, nostr) = (key.public_key(), key.nostr_public_key());
+    drop(CryptoDevice::open(&master, &net, &nostr, &db, 1, None).unwrap());
+    let other = DeviceKey::generate();
+
+    let result = CryptoDevice::open_paired(
+        &master.id(),
+        &other.public_key(),
+        &other.nostr_public_key(),
+        &db,
+        None,
+    );
+
+    assert!(matches!(result, Err(Error::NotAuthorityIssued)));
+}
+
+/// P31 (ba): o certificado guardado num banco v3 não cobre o signer copiado de outro banco (o que
+/// também deixa `signer_public` divergente do par): o trinco v4 é dito antes de `InvalidCredential`
+/// e de `SignerKeyMismatch`.
+#[test]
+fn a_v3_database_reports_not_authority_issued_before_invalid_credential() {
+    let master = StandaloneIdentity::generate();
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_in(&dir, "v3.db");
+    let key = DeviceKey::generate();
+    let (net, nostr) = (key.public_key(), key.nostr_public_key());
+    drop(CryptoDevice::open(&master, &net, &nostr, &db, 1, None).unwrap());
+
+    let other_db = db_in(&dir, "other.db");
+    PendingDevice::open(&other_db, None)
+        .unwrap()
+        .request(&DeviceKey::generate())
+        .unwrap();
+    replace_stored_signer_blob(&db, &stored_signer_blob(&other_db));
+
+    let result = CryptoDevice::open_paired(&master.id(), &net, &nostr, &db, None);
+
+    assert!(matches!(result, Err(Error::NotAuthorityIssued)));
+}
+
+/// P31 (ba): um certificado v3 adulterado não chega ao trinco: o `verify` da abertura o recusa com
+/// `InvalidCertificate`, não `NotAuthorityIssued`.
+#[test]
+fn a_tampered_v3_certificate_fails_verify_before_not_authority_issued() {
+    let master = StandaloneIdentity::generate();
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_in(&dir, "v3.db");
+    let key = DeviceKey::generate();
+    let (net, nostr) = (key.public_key(), key.nostr_public_key());
+    let stored = CryptoDevice::open(&master, &net, &nostr, &db, 1, None)
+        .unwrap()
+        .certificate()
+        .clone();
+    let mut broken = stored.clone();
+    broken.signature[0] ^= 1;
+    let forged = broken.to_bytes();
+    kin_identity::DeviceCertificate::from_bytes(&forged)
+        .expect("os bytes adulterados ainda decodificam: a recusa vem do verify, não do parser");
+    assert!(
+        matches!(
+            broken.verify(),
+            Err(kin_identity::Error::InvalidCertificate)
+        ),
+        "o certificado v3 adulterado não passa no verify"
+    );
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE kin_meta SET value = ?1 WHERE key = 'device_certificate'",
+            [forged],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "o certificado estava no banco");
+    drop(conn);
+
+    let result = CryptoDevice::open_paired(&master.id(), &net, &nostr, &db, None);
+
+    assert!(matches!(
+        result,
+        Err(Error::Identity(kin_identity::Error::InvalidCertificate))
+    ));
+}
+
 // ---- um banco pendente não vira mestra ou primário por engano ----
 
 #[test]
