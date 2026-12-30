@@ -538,11 +538,11 @@ pub fn load_device_only(
     load_or_create_device(&device_path, passphrase, params)
 }
 
-/// Um arquivo de chave criado por esta execução, com a identidade que ele tinha no momento da criação
-/// (`dev`/`ino`; o CLI é Unix, como `std::os::unix` de `write_private`): o guard só apaga se o caminho
-/// ainda apontar para esse mesmo arquivo. Ainda sobra a janela entre conferir e apagar, o mesmo inode
-/// em uso por outro processo não é distinguido, e `capture` roda depois da gravação (uma troca
-/// concorrente nesse intervalo não é distinguida).
+/// Um arquivo de chave (ou `primary.id`, P45) criado por esta execução, com a identidade que ele tinha
+/// no momento da criação (`dev`/`ino`; o CLI é Unix, como `std::os::unix` de `write_private`): o guard
+/// só apaga se o caminho ainda apontar para esse mesmo arquivo. Ainda sobra a janela entre conferir e
+/// apagar, o mesmo inode em uso por outro processo não é distinguido, e `capture` roda depois da
+/// gravação (uma troca concorrente nesse intervalo não é distinguida).
 #[derive(Clone)]
 pub(crate) struct CreatedFile {
     path: PathBuf,
@@ -551,7 +551,10 @@ pub(crate) struct CreatedFile {
 }
 
 impl CreatedFile {
-    fn capture(path: &Path) -> Option<Self> {
+    /// Só para arquivo que esta chamada **acabou de criar** por operação exclusiva (o chamador garante;
+    /// P45): capturar um arquivo preexistente faria o guard apagá-lo. `None` se o caminho não existe, não
+    /// é arquivo regular ou o metadado não pode ser lido.
+    pub(crate) fn capture(path: &Path) -> Option<Self> {
         use std::os::unix::fs::MetadataExt as _;
         let meta = std::fs::symlink_metadata(path).ok()?;
         if !meta.is_file() {
@@ -592,9 +595,9 @@ impl CreatedKeys {
     }
 }
 
-/// Apaga os arquivos de chave criados por esta execução se a abertura for recusada antes de `keep`
-/// (P31 (e)). Um arquivo que já existia, ou cujo caminho foi substituído depois da criação, não é
-/// apagado. Se a remoção falhar, avisa no stderr e o erro da abertura segue sendo o do chamador.
+/// Apaga os arquivos criados por esta execução se a abertura ou o pedido de pareamento for recusado
+/// antes de `keep` (P31 (e), P45). Um arquivo que já existia, ou cujo caminho foi substituído depois da
+/// criação, não é apagado. Se a remoção falhar, avisa no stderr e o erro do chamador segue sendo o dele.
 pub(crate) struct CreatedKeyGuard {
     files: Vec<CreatedFile>,
 }
@@ -604,6 +607,12 @@ impl CreatedKeyGuard {
         Self {
             files: files.into_iter().flatten().collect(),
         }
+    }
+
+    /// Acrescenta um arquivo criado depois de o guard já estar armado (ex.: `device.key` criado depois
+    /// de o `primary.id` já ter entrado em `new`, P45). `None` (já existia) não muda nada.
+    pub(crate) fn add(&mut self, file: Option<CreatedFile>) {
+        self.files.extend(file);
     }
 
     pub(crate) fn keep(&mut self) {
@@ -1123,7 +1132,7 @@ pub(crate) fn load_or_create_device(
 
 /// Como `load_or_create_device`, mas devolve a identidade do arquivo quando esta chamada o gravou
 /// (P31 (e)); quem perdeu uma corrida para outro processo carrega a chave dele sem token.
-fn load_or_create_device_created(
+pub(crate) fn load_or_create_device_created(
     path: &Path,
     passphrase: Option<&[u8]>,
     params: KdfParams,
