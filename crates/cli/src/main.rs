@@ -467,7 +467,10 @@ fn open_keys(
     }
     let (identity, device, device_key_created) =
         keys::load_tracking_device_key(dir, pass, protect, params).map_err(with_keyring_hint)?;
+    let mut created_device_key =
+        keys::CreatedDeviceKey::new(dir.join("device.key"), device_key_created);
     let db_key = keys::open_db_key(dir, pass, protect, params)?;
+    created_device_key.keep();
     // O pareado só se anuncia depois de o `Chat::open_paired` e o `ensure_current_issuer` passarem (em
     // `main`): antes disso ainda pode ser um pareamento pendente ou um banco v3.
     if matches!(identity, keys::LocalIdentity::Primary(_)) {
@@ -482,16 +485,19 @@ fn open_keys(
     Ok((Some(identity), device, db_key, device_key_created))
 }
 
-/// Abre o `Chat` e confere o emissor do certificado em uso.
+/// Abre o `Chat` e confere o emissor do certificado em uso. Se o `device.key` foi criado nesta
+/// execução e a abertura é recusada, o arquivo é apagado (P31 (e)); um `device.key` anterior fica.
 fn open_chat(
     data_dir: &Path,
     identity: &keys::LocalIdentity,
     device: &DeviceKey,
     db_key: Option<&kin_identity::DbKey>,
     config: NodeConfig,
-    _device_key_created: bool,
+    device_key_created: bool,
 ) -> Result<Chat, Box<dyn std::error::Error>> {
     let db = data_dir.join("mls.sqlite");
+    let mut created_device_key =
+        keys::CreatedDeviceKey::new(data_dir.join("device.key"), device_key_created);
     let chat = match identity.provider() {
         Some(provider) => Chat::open(provider, device, config, &db, db_key)?,
         // Device pareado (ADR 0021): sem provider; o certificado v4 já está no banco e é conferido
@@ -499,6 +505,7 @@ fn open_chat(
         None => Chat::open_paired(&identity.id(), device, config, &db, db_key)?,
     };
     keys::ensure_current_issuer(identity, chat.certificate())?;
+    created_device_key.keep();
     Ok(chat)
 }
 

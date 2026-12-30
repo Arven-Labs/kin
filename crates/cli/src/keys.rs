@@ -527,6 +527,32 @@ pub fn load_device_only(
     load_or_create_device(&device_path, passphrase, params)
 }
 
+/// Apaga um `device.key` criado por esta execução se a abertura do chat for recusada antes de `keep`
+/// (P31 (e)). Um `device.key` que já existia antes da execução nunca é apagado. A remoção é melhor
+/// esforço: o erro da abertura é o que o chamador recebe.
+pub(crate) struct CreatedDeviceKey {
+    path: PathBuf,
+    created: bool,
+}
+
+impl CreatedDeviceKey {
+    pub(crate) fn new(path: PathBuf, created: bool) -> Self {
+        Self { path, created }
+    }
+
+    pub(crate) fn keep(&mut self) {
+        self.created = false;
+    }
+}
+
+impl Drop for CreatedDeviceKey {
+    fn drop(&mut self) {
+        if self.created {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// O relay recusou criar o `device.key`. Tipo próprio para a `main` não pôr a dica do keyring (que é de
 /// senha velha) numa recusa que não tem a ver com a senha do keyring.
 #[derive(Debug)]
@@ -795,8 +821,8 @@ fn read_authority_cert(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error
 
 /// Carrega o **primário** (P30 2b, ADR 0015): `authority.key` + `authority.cert`, sem a mestra.
 /// Tudo o que este passo recusa é conferido **antes** de criar o `device.key`. O `Chat::open` ainda
-/// pode recusar depois (estado MLS de outra identidade, `ensure_current_issuer`), com o `device.key`
-/// já criado, como no modo mestra.
+/// pode recusar depois (estado MLS de outra identidade, `ensure_current_issuer`); nesse caso o
+/// `device.key` criado nesta execução é apagado por [`CreatedDeviceKey`], como no modo mestra (P31 (e)).
 fn load_primary(
     dir: &Path,
     passphrase: Option<&[u8]>,
