@@ -494,22 +494,22 @@ fn chat_open_refusal(error: &Error) -> bool {
     let Error::Crypto(error) = error else {
         return false;
     };
-    match error {
+    matches!(
+        error,
         kin_crypto::Error::IdentityMismatch
-        | kin_crypto::Error::DeviceMismatch
-        | kin_crypto::Error::InvalidCredential
-        | kin_crypto::Error::SignerKeyMismatch
-        | kin_crypto::Error::IncompleteDeviceState
-        | kin_crypto::Error::NotPaired
-        | kin_crypto::Error::NotAuthorityIssued
-        | kin_crypto::Error::PairingInProgress
-        | kin_crypto::Error::DbKeyRequired
-        | kin_crypto::Error::DbWrongKey
-        | kin_crypto::Error::DbNotEncrypted => true,
-        kin_crypto::Error::Identity(kin_identity::Error::InvalidCertificate)
-        | kin_crypto::Error::Identity(kin_identity::Error::InvalidAuthorityCertificate) => true,
-        _ => false,
-    }
+            | kin_crypto::Error::DeviceMismatch
+            | kin_crypto::Error::InvalidCredential
+            | kin_crypto::Error::SignerKeyMismatch
+            | kin_crypto::Error::IncompleteDeviceState
+            | kin_crypto::Error::NotPaired
+            | kin_crypto::Error::NotAuthorityIssued
+            | kin_crypto::Error::PairingInProgress
+            | kin_crypto::Error::DbKeyRequired
+            | kin_crypto::Error::DbWrongKey
+            | kin_crypto::Error::DbNotEncrypted
+            | kin_crypto::Error::Identity(kin_identity::Error::InvalidCertificate)
+            | kin_crypto::Error::Identity(kin_identity::Error::InvalidAuthorityCertificate)
+    )
 }
 
 /// Abre o `Chat` e confere o emissor do certificado em uso. Numa recusa, apaga os arquivos de chave
