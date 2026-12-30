@@ -2745,7 +2745,6 @@ impl Chat {
         if self.pending_approval.contains_key(&peer) || self.approved.contains(&peer) {
             return Ok(true);
         }
-        self.remember_known_certificate(peer, certificate.clone());
         if self.hello_certificate.contains_key(&peer)
             || self.hello_certificate.len() < MAX_HELD_KEY_PACKAGES
         {
