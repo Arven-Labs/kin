@@ -497,8 +497,7 @@ fn chat_open_refusal(error: &Error) -> bool {
     };
     matches!(
         error,
-        kin_crypto::Error::IdentityMismatch
-            | kin_crypto::Error::DeviceMismatch
+        kin_crypto::Error::DeviceMismatch
             | kin_crypto::Error::InvalidCredential
             | kin_crypto::Error::SignerKeyMismatch
             | kin_crypto::Error::IncompleteDeviceState
