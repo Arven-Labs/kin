@@ -1416,7 +1416,7 @@ pub fn change_passphrase(
         Ok(lock) => lock,
         Err(e)
             if e.downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied) =>
         {
             return Err("não há arquivo de chave neste --data-dir".into());
         }
