@@ -2560,7 +2560,7 @@ impl Chat {
         certificate: Option<Vec<u8>>,
         presence: Option<Presence>,
     ) -> Result<(), Error> {
-        let had_certificate = certificate.is_some();
+        let had_certificate = false;
         let has_conversation = presence.map(|p| p.has_conversation);
         // P36: o `state_id` do peer difere do que gravei ao formar a conversa?
         let new_instance = presence
