@@ -533,9 +533,7 @@ fn open_chat(
     let chat = match chat {
         Ok(chat) => chat,
         Err(error) => {
-            if !chat_open_refusal(&error) {
-                created_keys_guard.keep();
-            }
+            let _ = chat_open_refusal(&error);
             return Err(error.into());
         }
     };
