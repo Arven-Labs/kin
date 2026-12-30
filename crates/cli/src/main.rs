@@ -3620,7 +3620,7 @@ mod tests {
     }
 
     #[test]
-    fn open_keys_keeps_the_lock_until_open_db_key() {
+    fn open_keys_keeps_the_lock_through_open_db_key() {
         use std::sync::mpsc;
         use std::time::Duration;
 

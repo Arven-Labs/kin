@@ -1493,7 +1493,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_keeps_the_lock_until_the_first_write() {
+    fn a_request_keeps_the_lock_through_the_request() {
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -1533,7 +1533,7 @@ mod tests {
     }
 
     #[test]
-    fn an_accept_keeps_the_lock_until_installing_the_certificate() {
+    fn an_accept_keeps_the_lock_through_the_installation() {
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -1581,6 +1581,17 @@ mod tests {
         let file = dir.path().join("arquivo");
         std::fs::write(&file, b"x").unwrap();
         let err = accept(&file, "lixo", Some(PASS), NOW).unwrap_err();
-        assert!(!err.contains("falta primary.id"), "{err}");
+        assert!(!err.contains(PRIMARY_ID_FILE), "{err}");
+    }
+
+    #[test]
+    fn accept_with_a_missing_directory_gives_the_domain_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("sumiu");
+        let err = accept(&missing, "lixo", Some(PASS), NOW).unwrap_err();
+        assert_eq!(
+            err,
+            format!("falta {PRIMARY_ID_FILE} neste --data-dir: rode `kin pair request` antes")
+        );
     }
 }

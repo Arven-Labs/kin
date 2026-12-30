@@ -4615,6 +4615,16 @@ mod tests {
     }
 
     #[test]
+    fn change_passphrase_with_a_missing_directory_gives_the_domain_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("sumiu");
+        let err = change_passphrase(&missing, PASS, NEW_PASS, KdfParams::MIN)
+            .expect_err("diretório ausente devia falhar")
+            .to_string();
+        assert_eq!(err, "não há arquivo de chave neste --data-dir");
+    }
+
+    #[test]
     fn change_passphrase_refuses_a_regular_file_path() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("arquivo");
@@ -4649,7 +4659,7 @@ mod tests {
 
     /// A trava fica segurada até o laço que grava os arquivos re-selados.
     #[test]
-    fn change_passphrase_keeps_the_lock_until_rekeying() {
+    fn change_passphrase_keeps_the_lock_through_the_rekey() {
         use std::sync::mpsc;
         use std::time::Duration;
 
