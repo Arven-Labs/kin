@@ -3371,9 +3371,6 @@ mod tests {
     fn a_db_wrong_key_after_chat_open_wrote_state_keeps_the_new_device_key() {
         let (dir, pass) = data_dir_and_passphrase();
         let secret = keys::read_passphrase_file(&pass).unwrap();
-        StandaloneIdentity::generate()
-            .save_sealed(&dir.path().join("identity.key"), secret.as_slice(), FAST)
-            .unwrap();
         let db_key = kin_identity::DbKey::generate();
         db_key
             .save_sealed(&dir.path().join(keys::DB_KEY_FILE), secret.as_slice(), FAST)
@@ -3414,7 +3411,26 @@ mod tests {
             dir.path().join("device.key").exists(),
             "apagou o device.key de um estado MLS que já o referencia"
         );
-        assert!(dir.path().join("identity.key").exists());
+        assert!(
+            dir.path().join("identity.key").exists(),
+            "apagou a identity.key de um estado MLS que já o referencia"
+        );
+
+        std::fs::remove_file(dir.path().join("mls.outbox.db")).unwrap();
+        let (identity, device, db_key, created) = open_keys(&args, FAST).unwrap();
+        assert!(
+            !created.device_created(),
+            "premissa: a chave sobreviveu à falha"
+        );
+        let _chat = open_chat(
+            dir.path(),
+            identity.as_ref().unwrap(),
+            &device,
+            db_key.as_ref(),
+            chat_config(),
+            created,
+        )
+        .unwrap();
     }
 
     /// P31 (e), achado da revisão (corrida/`--protect` concorrente): o guard só apaga o mesmo arquivo
