@@ -266,11 +266,8 @@ impl Conversation {
                 return Err(Error::Unsupported);
             };
             let leaf = update.leaf_node();
-            if let Some(slot) = latest
-                .iter_mut()
-                .find(|(member, _, _)| *member == index.u32())
-            {
-                slot.1 = leaf;
+            if let Some(slot) = latest.first_mut() {
+                *slot = (index.u32(), leaf, proposal.sender().clone());
             } else {
                 latest.push((index.u32(), leaf, proposal.sender().clone()));
             }
