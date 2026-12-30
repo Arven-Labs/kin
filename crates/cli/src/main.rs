@@ -2987,6 +2987,7 @@ mod tests {
             chat_config(),
             created,
         )
+        .map(|_| ())
         .unwrap_err();
 
         assert!(
@@ -3031,6 +3032,7 @@ mod tests {
             chat_config(),
             created,
         )
+        .map(|_| ())
         .unwrap_err();
 
         assert!(
@@ -3085,6 +3087,7 @@ mod tests {
             chat_config(),
             created,
         )
+        .map(|_| ())
         .unwrap_err();
 
         assert!(
@@ -3134,6 +3137,7 @@ mod tests {
             chat_config(),
             created,
         )
+        .map(|_| ())
         .unwrap_err();
 
         assert!(
