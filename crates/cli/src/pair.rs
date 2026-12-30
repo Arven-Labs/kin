@@ -1108,10 +1108,40 @@ mod tests {
         );
     }
 
+    /// Erro de armazenamento ao ler o pedido guardado em `request_at` mantém o `device.key` criado: um
+    /// `Storage` pode ser commit ambíguo do pedido, que referencia a chave (P45, critério conservador do
+    /// P31 (e)). Um valor `TEXT` em `pair_request` faz `meta()` devolver erro de armazenamento (P31 (t)).
+    #[test]
+    fn a_storage_error_reading_the_stored_request_keeps_the_created_device_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, identity) = primary_in(dir.path());
+        let new = dir.path().join("new");
+        ask(&new, &identity, NOW).unwrap();
+        let db_key = kin_identity::DbKey::load_with(&new.join("db.key"), PASS).unwrap();
+        {
+            let conn = kin_crypto::open_db(&new.join("mls.sqlite"), Some(&db_key)).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO kin_meta (key, value) VALUES ('pair_request', 'texto')",
+                [],
+            )
+            .unwrap();
+        }
+        std::fs::remove_file(new.join("device.key")).unwrap();
+        let err = ask(&new, &identity, NOW).unwrap_err();
+        assert!(err.starts_with("armazenamento:"), "erro inesperado: {err}");
+        assert!(
+            new.join("device.key").exists(),
+            "apagou o device.key criado depois de um erro de armazenamento no request_at"
+        );
+        assert!(
+            new.join(PRIMARY_ID_FILE).exists(),
+            "apagou o primary.id preexistente"
+        );
+    }
+
     /// Classificação dos erros que limpam ou mantêm as chaves criadas (P45): o mapeamento puro é o
-    /// contrato; o caminho real de `AlreadyPaired`/`DeviceMismatch` é provado nos testes de `request`. O
-    /// ramo `keep` do `request_at` em `Storage` não tem injetor sem costura; fica provado só por este
-    /// mapeamento (limite registrado no PENDING).
+    /// contrato; os caminhos reais de `AlreadyPaired`/`DbWrongKey`/`DeviceMismatch`/`Storage` são provados
+    /// nos testes de `request`.
     #[test]
     fn the_cleanup_policy_keeps_the_keys_on_storage_and_db_errors() {
         use kin_crypto::Error as CryptoError;
