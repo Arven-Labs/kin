@@ -113,16 +113,16 @@ impl CryptoDevice {
         // Trinco v4 (P30 3e-i): um pareado só vive de certificado de autoridade. Um v3 (assinado pela
         // mestra, num banco criado por ela) deixaria a mestra neste device. Depois da identidade, para
         // não esconder `IdentityMismatch`.
+        let signer_public =
+            public_key_from_ed25519(signer.public()).map_err(|_| Error::SignerKeyMismatch)?;
+        if certificate.signing_key != signer_public {
+            return Err(Error::InvalidCredential);
+        }
         if !matches!(certificate.issuer, Issuer::Authority(_)) {
             return Err(Error::NotAuthorityIssued);
         }
         if &certificate.network_key != network_key || &certificate.nostr_key != nostr_key {
             return Err(Error::DeviceMismatch);
-        }
-        let signer_public =
-            public_key_from_ed25519(signer.public()).map_err(|_| Error::SignerKeyMismatch)?;
-        if certificate.signing_key != signer_public {
-            return Err(Error::InvalidCredential);
         }
         ensure_signer_pair(&signer, &public)?;
         Ok(Self::assemble(provider, signer, certificate))
