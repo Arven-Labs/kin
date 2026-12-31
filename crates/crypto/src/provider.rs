@@ -156,7 +156,7 @@ impl Provider {
                 r.get(0)
             })
             .optional()
-            .map_err(Error::storage)?;
+            .unwrap_or(None);
         Ok(match value {
             Some(rusqlite::types::Value::Blob(bytes)) => Some(bytes),
             _ => None,
