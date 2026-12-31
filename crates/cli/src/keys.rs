@@ -319,7 +319,7 @@ pub fn files_state(dir: &Path) -> Result<FilesState, Box<dyn std::error::Error>>
         }
         let device = dir.join("device.key");
         if !present(&device)? {
-            return Ok(FilesState::PairedWithoutDeviceKey);
+            return Ok(FilesState::New);
         }
         return Ok(if kin_identity::key_file_is_sealed(&device)? {
             FilesState::Sealed
