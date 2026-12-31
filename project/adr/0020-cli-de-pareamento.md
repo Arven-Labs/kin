@@ -54,7 +54,7 @@ três comandos **offline** (sem rede e sem `Chat`, como o `kin cold`); o transpo
 - **Uso real em 2 máquinas e o lab** (2d-iii); o `run` (prompt do SAS, leitura de senha) não tem teste, só as funções que ele chama.
 - **`KIN_PASSPHRASE_FILE` é fallback único** para papéis diferentes: a senha do arquivo da autoridade pode selar o `device.key` novo
   sem aviso (S3).
-- `accept` abre o `mls.sqlite` com `PendingDevice::open`, que cria o arquivo e um signer novo se faltar (inofensivo, sem pedido).
+- ~~`accept` abre o `mls.sqlite` com `PendingDevice::open`, que cria o arquivo e um signer novo se faltar (inofensivo, sem pedido).~~ **Fechado em parte na Sessão 126 (PR #1177):** sem `mls.sqlite` (ou com link pendurado) `accept` recusa com o texto de `NotPending` depois de `DeviceKey::load_with` e antes de `open_db_key`/`PendingDevice::open`, sem criar `db.key` nem banco; `ELOOP` vira erro de leitura com o caminho. Continua aberto o `mls.sqlite` existente sem pedido (vazio ou depois de `discard_request`), que ainda cria `db.key`/signer e só então recebe `NotPending`; com o arquivo ausente, `NotPending` vence erros de `open_db_key` (ex.: `db.key` presente com `--no-passphrase`).
 - Sobra de queda com o mesmo PID: o `create_new` do temporário falha com erro claro (não é apagada às cegas).
 - O caminho do pedido passa por `to_string_lossy` (S7); caminho não UTF-8 viraria outro arquivo.
 - `IdentityId::from_base58`: a ramificação "não Ed25519" e a checagem de tamanho são defensivas e sem teste que as isole (sem chave
