@@ -2358,7 +2358,7 @@ mod tests {
         std::fs::remove_file(&loop_target).unwrap();
         std::os::unix::fs::symlink("nao-existe", &primary).unwrap();
         let err = files_state(dir.path()).unwrap_err().to_string();
-        assert_eq!(err, PRIMARY_ID_MISSING);
+        assert_eq!(err, "primary.id sumiu enquanto o diretório era aberto");
         std::fs::remove_file(dev_path(dir.path())).unwrap();
         assert_eq!(
             files_state(dir.path()).unwrap(),
