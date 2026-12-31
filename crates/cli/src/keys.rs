@@ -222,7 +222,7 @@ pub fn decide(opts: &KeyOptions, state: FilesState, tty: bool) -> Result<Access,
     // sem `device.key` não é diretório novo; chave de mestra/autoridade junto do `primary.id` não vira
     // orientação sobre `--protect`.
     match state {
-        FilesState::PairedWithoutDeviceKey => return Err(PAIRED_WITHOUT_DEVICE_KEY.into()),
+        FilesState::PairedWithoutDeviceKey => {}
         FilesState::PairedWithForbiddenKey(name) => return Err(paired_with_forbidden_key(name)),
         _ => {}
     }
