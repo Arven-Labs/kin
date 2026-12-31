@@ -2952,14 +2952,17 @@ mod tests {
     }
 
     /// P31 (ae): `--protect` num pareado válido sela o `device.key` em claro e nada mais: mantém a
-    /// identidade e o device, não cria mestra/autoridade, e repetir o `--protect` é idempotente (não
-    /// chama `protect` de novo sobre o arquivo já selado).
+    /// identidade, o device e o conteúdo byte a byte de `primary.id`/`mls.sqlite`, não cria
+    /// mestra/autoridade, e repetir o `--protect` é idempotente (não chama `protect` de novo sobre o
+    /// arquivo já selado).
     #[test]
     fn protect_on_a_valid_paired_dir_seals_only_its_device_key() {
         let root = tempfile::tempdir().unwrap();
         let (dir, identity) = paired_plain_dir(root.path());
         let before_names = names(&dir);
         let plain_bytes = std::fs::read(dev_path(&dir)).unwrap();
+        let primary_bytes = std::fs::read(dir.join(crate::pair::PRIMARY_ID_FILE)).unwrap();
+        let db_bytes = std::fs::read(dir.join("mls.sqlite")).unwrap();
         let peer_before = DeviceKey::load_with(&dev_path(&dir), None)
             .unwrap()
             .peer_id();
@@ -2978,17 +2981,28 @@ mod tests {
             before_names,
             "o --protect do pareado criou/apagou arquivo"
         );
+        assert_eq!(
+            std::fs::read(dir.join(crate::pair::PRIMARY_ID_FILE)).unwrap(),
+            primary_bytes
+        );
+        assert_eq!(std::fs::read(dir.join("mls.sqlite")).unwrap(), db_bytes);
         assert_eq!(files_state(&dir).unwrap(), FilesState::Sealed);
         let sealed_bytes = std::fs::read(dev_path(&dir)).unwrap();
         let (again, device_again) = load(&dir, Some(PASS), true, KdfParams::MIN).unwrap();
         assert_eq!(again.id(), identity);
         assert_eq!(device_again.peer_id(), peer_before);
         assert_eq!(std::fs::read(dev_path(&dir)).unwrap(), sealed_bytes);
+        assert_eq!(
+            std::fs::read(dir.join(crate::pair::PRIMARY_ID_FILE)).unwrap(),
+            primary_bytes
+        );
+        assert_eq!(std::fs::read(dir.join("mls.sqlite")).unwrap(), db_bytes);
     }
 
-    /// P31 (ae): `primary.id` como link pendurado continua sendo modo pareado (`present` usa
-    /// `symlink_metadata`) e o `load` recusa sem criar mestra nem `device.key`. O FIFO (que trava em
-    /// `read_primary_id`, não caracterizado) segue como lacuna no PENDING.
+    /// P31 (ae): `primary.id` como link pendurado **sem `device.key`** continua sendo modo pareado
+    /// (`present` usa `symlink_metadata`) e o `load` recusa sem criar mestra nem `device.key`; o FIFO
+    /// (que trava em `read_primary_id`) e o caso com `device.key` presente (o `decide` pede senha antes
+    /// da falha) seguem como lacunas no PENDING, não cobertos aqui.
     #[cfg(unix)]
     #[test]
     fn a_dangling_primary_id_symlink_is_paired_and_fails_the_load_without_creating_keys() {

@@ -3287,12 +3287,17 @@ mod tests {
             );
         }
         let device_bytes = std::fs::read(&device_path).unwrap();
+        let db_key_path = dir.join(keys::DB_KEY_FILE);
+        let db_key_bytes = std::fs::read(&db_key_path).unwrap();
+        let db_bytes = std::fs::read(&db_path).unwrap();
         let (again, device_again, db_key_again, _, _) = open_keys(&args, FAST).unwrap();
         let again = again.expect("pareado devolve a identidade");
         assert_eq!(again.id().to_base58(), identity);
         assert_eq!(device_again.peer_id(), peer_before);
         assert!(db_key_again.is_some());
         assert_eq!(std::fs::read(&device_path).unwrap(), device_bytes);
+        assert_eq!(std::fs::read(&db_key_path).unwrap(), db_key_bytes);
+        assert_eq!(std::fs::read(&db_path).unwrap(), db_bytes);
     }
 
     /// P31 (ab): pareado sem `device.key` recusa antes de ler o arquivo de senha (sem prompt duplo).
