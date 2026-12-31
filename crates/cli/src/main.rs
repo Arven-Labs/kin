@@ -623,11 +623,17 @@ fn prompt_passphrase(
 /// Lê o link de pareamento de um arquivo ou do stdin (`-`, até o EOF: o chat do mesmo processo não
 /// recebe mais linhas). Teto de 4 KiB (o link tem ~100 caracteres) contra arquivo gigante ou
 /// `/dev/zero`.
+/// `-` literal é stdin; comparar `Path` por `==` iguala `-/` e `-/.` (o `PartialEq` de `Path`
+/// compara componentes normalizados), o que fura a recusa de `pair answer --request -`.
+fn is_stdin_path(source: &Path) -> bool {
+    source.as_os_str() == std::ffi::OsStr::new("-")
+}
+
 fn read_pair_link(source: &Path) -> Result<String, Box<dyn std::error::Error>> {
     use std::io::Read as _;
     const LIMIT: u64 = 4096;
     let mut text = String::new();
-    let read = if source == Path::new("-") {
+    let read = if is_stdin_path(source) {
         std::io::stdin().take(LIMIT).read_to_string(&mut text)?
     } else {
         std::fs::File::open(source)?
@@ -1637,8 +1643,18 @@ mod tests {
         parse_from(argv.iter().map(|s| s.to_string()), env.map(str::to_string))
     }
 
+    /// P31 (y): só o `-` literal é stdin; `Path` compara componentes normalizados, então `-/` não
+    /// pode cair no ramo do stdin (o parser do `pair answer` só recusa `-` exato).
+    #[test]
+    fn only_the_literal_dash_is_stdin() {
+        assert!(is_stdin_path(Path::new("-")));
+        for path in ["-/", "-//", "-/.", "-x"] {
+            assert!(!is_stdin_path(Path::new(path)), "{path:?}");
+        }
+    }
+
     /// P31 (y): o caminho do link de pareamento é aberto como `Path`, sem `to_string_lossy` (que
-    /// trocaria os bytes inválidos por U+FFFD e abriria outro arquivo ou falharia com ENOENT).
+    /// trocaria os bytes inválidos por U+FFFD e leria o arquivo com o nome decoy, ou daria ENOENT).
     #[cfg(unix)]
     #[test]
     fn read_pair_link_opens_a_non_utf8_path_without_lossy_conversion() {
@@ -1646,6 +1662,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(std::ffi::OsStr::from_bytes(b"link-\xff"));
         std::fs::write(&path, "kin://pair-request/abc").unwrap();
+        let decoy = dir.path().join("link-\u{FFFD}");
+        std::fs::write(&decoy, "kin://pair-request/decoy").unwrap();
         assert_eq!(read_pair_link(&path).unwrap(), "kin://pair-request/abc");
     }
 
