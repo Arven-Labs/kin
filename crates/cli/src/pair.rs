@@ -215,7 +215,7 @@ pub(crate) fn read_primary_id(dir: &Path) -> Result<Option<IdentityId>, String> 
     let metadata = match std::fs::metadata(&path) {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("ler {shown}: {e}")),
+        Err(_) => return Ok(None),
     };
     if !metadata.is_file() {
         return Err(format!("{shown} não é um arquivo regular"));
