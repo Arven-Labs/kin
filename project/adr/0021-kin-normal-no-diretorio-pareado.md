@@ -46,14 +46,21 @@ pareamento autenticado existe para evitar.
 ## Limites conhecidos e o que não foi validado
 
 - **Lab com 2 processos e NATs** (2d-iii) e uso real em 2 máquinas; `Chat` aberto pela CLI não tem teste (só o `load`).
-- **Prompt de senha antes de falhar** (S1): `files_state` não conhece `primary.id`; num pareado sem `device.key`, o `kin` pede a senha
-  duas vezes e só então falha; num pendente termina em `NotPaired` com mensagem que não cita `kin pair accept`.
-- `Mixed` + `--protect` em pareado dá mensagem incoerente com a primeira (S2); `Chat::open_paired` abre o banco v3 e cria o
-  `.outbox.db` antes de a CLI recusar (S4, resíduo baixo).
+- ~~**Prompt de senha antes de falhar** (S1): `files_state` não conhece `primary.id`; num pareado sem `device.key`, o `kin` pede a senha
+  duas vezes e só então falha; num pendente termina em `NotPaired` com mensagem que não cita `kin pair accept`.~~ **Fechado na Sessão 123
+  (PR #1153):** `files_state`/`decide` reconhecem `primary.id` (`PairedWithoutDeviceKey`/`PairedWithForbiddenKey`, recusa antes de qualquer
+  prompt/leitura de senha) e o `NotPaired` em modo pareado vira `PairedCertificateMissing` (`Debug` = `Display`) citando `kin pair accept`/
+  `kin pair request`; redação do erro novo escolhida pelo dono por delegação em 2026-12-30. Limite restante: `primary.id` como link
+  pendurado/FIFO/diretório com `device.key` ausente cai na mensagem de `device.key` ausente; com `device.key` presente, o prompt ainda vem
+  antes de `read_primary_id` falhar (P31 (ae)).
+- ~~`Mixed` + `--protect` em pareado dá mensagem incoerente com a primeira~~ (S2), **fechado na Sessão 123 (PR #1153)** (chave de
+  mestra/autoridade junto de `primary.id` é `PairedWithForbiddenKey` e `decide` recusa antes de `--protect`); `Chat::open_paired` abre o
+  banco v3 e cria o `.outbox.db` antes de a CLI recusar (S4, resíduo baixo).
 - **`primary.id` não é autenticado nem ligado ao `device.key`** (S5): quem escreve no diretório troca `primary.id` e o certificado do
   banco juntos. É a premissa do ADR 0017; endurecer (gravá-lo dentro do `device.key` cifrado) fica como ideia.
-- Sem teste de `open_keys`/`decide` com `primary.id`, de `--protect` em pareado, nem de `primary.id` como link pendurado ou FIFO passando
-  por `load` (S7).
+- ~~Sem teste de `open_keys`/`decide` com `primary.id`~~ **coberto em parte na Sessão 123 (PR #1153):** `files_state`/`decide` com
+  `primary.id`, `open_keys`/`--serve-relay` nos dois estados inválidos, chave proibida como link pendurado e pareado pendente real;
+  continuam sem teste `--protect` em pareado válido ponta a ponta, `primary.id` como link pendurado ou FIFO passando por `load` (S7).
 
 ## Parecer do `security-auditor` e como foi tratado
 
@@ -63,10 +70,10 @@ qualquer leitura e que `Chat::open_paired` confere a identidade a cada abertura.
 | Achado | Gravidade | Tratamento |
 |---|---|---|
 | I1: sem `primary.id`, o diretório pareado caía no ramo "novo" e gerava mestra | importante | **feito**: `load` recusa estado sem identidade; mensagem de `primary.id` ajustada; 2 testes falharam antes (run 43642173147) |
-| S1: senha pedida antes de falhar; `NotPaired` sem dica | sugestão | **pendência** (P31) |
-| S2: `Mixed` + `--protect` em pareado | sugestão | **pendência** (P31) |
+| S1: senha pedida antes de falhar; `NotPaired` sem dica | sugestão | **feito** (Sessão 123, PR #1153; redação nova delegada pelo dono) |
+| S2: `Mixed` + `--protect` em pareado | sugestão | **feito** (Sessão 123, PR #1153) |
 | S3: anúncio antes de conferir; texto "próxima fatia" obsoleto; ADR 0021 inexistente | sugestão | **feito** |
 | S4: v3 barrado depois de abrir o `Chat` | sugestão | **pendência** (fatia 3, P31(o)) |
 | S5: `primary.id` não autenticado | sugestão | **documentado** (premissa do ADR 0017) |
 | S6: symlink/TOCTOU | sugestão | sem exploração (mesmo nível de P31(h)) |
-| S7: lacunas de teste | sugestão | **pendência** (P31) |
+| S7: lacunas de teste | sugestão | **feito em parte** (Sessão 123, PR #1153; restam `--protect` em pareado válido ponta a ponta, `primary.id` link/FIFO via `load`) |
