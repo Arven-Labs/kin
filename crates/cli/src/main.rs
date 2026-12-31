@@ -630,7 +630,7 @@ fn read_pair_link(source: &Path) -> Result<String, Box<dyn std::error::Error>> {
     let read = if source == Path::new("-") {
         std::io::stdin().take(LIMIT).read_to_string(&mut text)?
     } else {
-        std::fs::File::open(source.to_string_lossy().as_ref())?
+        std::fs::File::open(source)?
             .take(LIMIT)
             .read_to_string(&mut text)?
     };
