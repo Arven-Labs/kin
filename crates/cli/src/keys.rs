@@ -2939,6 +2939,85 @@ mod tests {
         assert!(!id_path(&dir).exists());
     }
 
+    /// P31 (ae): pareado válido com o `device.key` em claro (pareamento sem senha), ponto de partida do
+    /// `--protect` num pareado.
+    fn paired_plain_dir(root: &Path) -> (PathBuf, kin_identity::IdentityId) {
+        let (primary_dir, identity) = cold_init(root);
+        let primary = load_primary_identity(&primary_dir, Some(PASS)).unwrap();
+        let dir = root.join("paired_plain");
+        let shown = crate::pair::request(&dir, &identity, None, KdfParams::MIN, 1_000).unwrap();
+        let link = crate::pair::answer(&primary, &shown.link, &shown.sas, 1_000).unwrap();
+        crate::pair::accept(&dir, &link, None, 1_000).unwrap();
+        (dir, identity)
+    }
+
+    /// P31 (ae): `--protect` num pareado válido sela o `device.key` em claro e nada mais: mantém a
+    /// identidade e o device, não cria mestra/autoridade, e repetir o `--protect` é idempotente (não
+    /// chama `protect` de novo sobre o arquivo já selado).
+    #[test]
+    fn protect_on_a_valid_paired_dir_seals_only_its_device_key() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, identity) = paired_plain_dir(root.path());
+        let before_names = names(&dir);
+        let plain_bytes = std::fs::read(dev_path(&dir)).unwrap();
+        let peer_before = DeviceKey::load_with(&dev_path(&dir), None)
+            .unwrap()
+            .peer_id();
+        assert!(!kin_identity::key_file_is_sealed(&dev_path(&dir)).unwrap());
+        assert_eq!(files_state(&dir).unwrap(), FilesState::Plain);
+
+        let (loaded, device) = load(&dir, Some(PASS), true, KdfParams::MIN).unwrap();
+
+        assert!(matches!(loaded, LocalIdentity::Paired(_)));
+        assert_eq!(loaded.id(), identity);
+        assert_eq!(device.peer_id(), peer_before);
+        assert!(kin_identity::key_file_is_sealed(&dev_path(&dir)).unwrap());
+        assert_ne!(std::fs::read(dev_path(&dir)).unwrap(), plain_bytes);
+        assert_eq!(
+            names(&dir),
+            before_names,
+            "o --protect do pareado criou/apagou arquivo"
+        );
+        assert_eq!(files_state(&dir).unwrap(), FilesState::Sealed);
+        let sealed_bytes = std::fs::read(dev_path(&dir)).unwrap();
+        let (again, device_again) = load(&dir, Some(PASS), true, KdfParams::MIN).unwrap();
+        assert_eq!(again.id(), identity);
+        assert_eq!(device_again.peer_id(), peer_before);
+        assert_eq!(std::fs::read(dev_path(&dir)).unwrap(), sealed_bytes);
+    }
+
+    /// P31 (ae): `primary.id` como link pendurado continua sendo modo pareado (`present` usa
+    /// `symlink_metadata`) e o `load` recusa sem criar mestra nem `device.key`. O FIFO (que trava em
+    /// `read_primary_id`, não caracterizado) segue como lacuna no PENDING.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_primary_id_symlink_is_paired_and_fails_the_load_without_creating_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        std::os::unix::fs::symlink("nao-existe", dir.join(crate::pair::PRIMARY_ID_FILE)).unwrap();
+        let state = files_state(dir).unwrap();
+        assert_eq!(state, FilesState::PairedWithoutDeviceKey);
+        let err = decide(&opts(None, false, false), state, true).unwrap_err();
+        assert_eq!(
+            err,
+            "device pareado sem device.key: restaure-o do backup ou pareie de novo num --data-dir novo (`kin pair request`)"
+        );
+        let before = names(dir);
+        let err = load(dir, None, false, KdfParams::MIN)
+            .err()
+            .expect("link pendurado em primary.id devia falhar o load");
+        assert_eq!(
+            err.to_string(),
+            "primary.id sumiu enquanto o diretório era aberto"
+        );
+        assert_eq!(
+            names(dir),
+            before,
+            "o load criou arquivo no diretório pareado"
+        );
+        assert!(!id_path(dir).exists() && !dev_path(dir).exists());
+    }
+
     #[test]
     fn a_paired_device_only_runs_with_a_certificate_issued_by_an_authority() {
         let root = tempfile::tempdir().unwrap();
