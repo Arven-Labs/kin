@@ -3228,6 +3228,78 @@ mod tests {
         );
     }
 
+    /// Pareado válido (fluxo real de `pair`) com `device.key` em claro: ponto de partida do `--protect`
+    /// do `open_keys` num pareado.
+    fn plain_paired_dir(root: &Path) -> (PathBuf, String) {
+        let primary = root.join("primary");
+        let outcome = crate::cold::init(
+            &root.join("offline/master.key"),
+            &primary,
+            b"senha da mestra",
+            b"senha de teste",
+            FAST,
+            1_000,
+        )
+        .unwrap();
+        let authority = keys::load_primary_identity(&primary, Some(b"senha de teste")).unwrap();
+        let dir = root.join("paired");
+        let shown = pair::request(&dir, &outcome.identity, None, FAST, 1_000).unwrap();
+        let link = pair::answer(&authority, &shown.link, &shown.sas, 1_000).unwrap();
+        pair::accept(&dir, &link, None, 1_000).unwrap();
+        (dir, outcome.identity.to_base58())
+    }
+
+    /// P31 (ae): `open_keys` com `--protect` num pareado válido sela o `device.key` em claro, cria o
+    /// `db.key`, migra o `mls.sqlite` em claro e mantém identidade/device; repetir é idempotente.
+    #[test]
+    fn open_keys_with_protect_seals_the_device_key_of_a_valid_paired_dir() {
+        let (root, pass) = data_dir_and_passphrase();
+        let (dir, identity) = plain_paired_dir(root.path());
+        let device_path = dir.join("device.key");
+        let db_path = dir.join("mls.sqlite");
+        let peer_before = DeviceKey::load_with(&device_path, None).unwrap().peer_id();
+        assert!(!kin_identity::key_file_is_sealed(&device_path).unwrap());
+        assert_eq!(
+            kin_crypto::db_kind(&db_path).unwrap(),
+            kin_crypto::DbKind::Plain
+        );
+        assert!(!dir.join(keys::DB_KEY_FILE).exists());
+
+        let args = key_args(&dir, &pass, false, &["--protect"]);
+        let (loaded, device, db_key, created, _) = open_keys(&args, FAST).unwrap();
+
+        let loaded = loaded.expect("pareado devolve a identidade");
+        assert!(matches!(loaded, keys::LocalIdentity::Paired(_)));
+        assert_eq!(loaded.id().to_base58(), identity);
+        assert_eq!(device.peer_id(), peer_before);
+        assert!(db_key.is_some(), "open_keys devia criar/abrir o db.key");
+        assert!(!created.device_created(), "pareado não cria device.key");
+        assert!(kin_identity::key_file_is_sealed(&device_path).unwrap());
+        assert!(kin_identity::key_file_is_sealed(&dir.join(keys::DB_KEY_FILE)).unwrap());
+        assert_eq!(
+            kin_crypto::db_kind(&db_path).unwrap(),
+            kin_crypto::DbKind::Encrypted
+        );
+        for name in ["identity.key", "authority.key", "authority.cert"] {
+            assert!(
+                !dir.join(name).exists(),
+                "o --protect do pareado criou {name}"
+            );
+        }
+        let device_bytes = std::fs::read(&device_path).unwrap();
+        let db_key_path = dir.join(keys::DB_KEY_FILE);
+        let db_key_bytes = std::fs::read(&db_key_path).unwrap();
+        let db_bytes = std::fs::read(&db_path).unwrap();
+        let (again, device_again, db_key_again, _, _) = open_keys(&args, FAST).unwrap();
+        let again = again.expect("pareado devolve a identidade");
+        assert_eq!(again.id().to_base58(), identity);
+        assert_eq!(device_again.peer_id(), peer_before);
+        assert!(db_key_again.is_some());
+        assert_eq!(std::fs::read(&device_path).unwrap(), device_bytes);
+        assert_eq!(std::fs::read(&db_key_path).unwrap(), db_key_bytes);
+        assert_eq!(std::fs::read(&db_path).unwrap(), db_bytes);
+    }
+
     /// P31 (ab): pareado sem `device.key` recusa antes de ler o arquivo de senha (sem prompt duplo).
     #[test]
     fn open_keys_refuses_a_paired_directory_without_device_key_before_reading_the_passphrase_file()

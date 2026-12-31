@@ -52,15 +52,20 @@ pareamento autenticado existe para evitar.
   prompt/leitura de senha) e o `NotPaired` em modo pareado vira `PairedCertificateMissing` (`Debug` = `Display`) citando `kin pair accept`/
   `kin pair request`; redação do erro novo escolhida pelo dono por delegação em 2026-12-30. Limite restante: `primary.id` como link
   pendurado/FIFO/diretório com `device.key` ausente cai na mensagem de `device.key` ausente; com `device.key` presente, o prompt ainda vem
-  antes de `read_primary_id` falhar (P31 (ae)).
+  antes de `read_primary_id` falhar; o link pendurado via `load` foi coberto na Sessão 124 (PR #1164), e o FIFO trava em `read_primary_id`
+  (P31 (ae)).
 - ~~`Mixed` + `--protect` em pareado dá mensagem incoerente com a primeira~~ (S2), **fechado na Sessão 123 (PR #1153)** (chave de
   mestra/autoridade junto de `primary.id` é `PairedWithForbiddenKey` e `decide` recusa antes de `--protect`); `Chat::open_paired` abre o
   banco v3 e cria o `.outbox.db` antes de a CLI recusar (S4, resíduo baixo).
 - **`primary.id` não é autenticado nem ligado ao `device.key`** (S5): quem escreve no diretório troca `primary.id` e o certificado do
   banco juntos. É a premissa do ADR 0017; endurecer (gravá-lo dentro do `device.key` cifrado) fica como ideia.
 - ~~Sem teste de `open_keys`/`decide` com `primary.id`~~ **coberto em parte na Sessão 123 (PR #1153):** `files_state`/`decide` com
-  `primary.id`, `open_keys`/`--serve-relay` nos dois estados inválidos, chave proibida como link pendurado e pareado pendente real;
-  continuam sem teste `--protect` em pareado válido ponta a ponta, `primary.id` como link pendurado ou FIFO passando por `load` (S7).
+  `primary.id`, `open_keys`/`--serve-relay` nos dois estados inválidos, chave proibida como link pendurado e pareado pendente real.
+  **Fechado o que é testável na Sessão 124 (PR #1164):** `--protect` em pareado válido ponta a ponta (`load` e `open_keys`, com
+  idempotência) e `primary.id` como link pendurado via `load` (`PairedWithoutDeviceKey` + falha "primary.id sumiu..." sem criar chave).
+  **Continua aberto:** `primary.id` como FIFO **trava** em `read_primary_id` (`pair.rs:207-220` abre com `File::open` antes do
+  `is_file()`; confirmado com `mkfifo` + `open` sob `timeout 2`), com `device.key` presente o `decide` ainda pede senha antes de
+  `read_primary_id` falhar, e o `Chat` aberto pela CLI segue só no lab (2d-iii).
 
 ## Parecer do `security-auditor` e como foi tratado
 
@@ -76,4 +81,4 @@ qualquer leitura e que `Chat::open_paired` confere a identidade a cada abertura.
 | S4: v3 barrado depois de abrir o `Chat` | sugestão | **pendência** (fatia 3, P31(o)) |
 | S5: `primary.id` não autenticado | sugestão | **documentado** (premissa do ADR 0017) |
 | S6: symlink/TOCTOU | sugestão | sem exploração (mesmo nível de P31(h)) |
-| S7: lacunas de teste | sugestão | **feito em parte** (Sessão 123, PR #1153; restam `--protect` em pareado válido ponta a ponta, `primary.id` link/FIFO via `load`) |
+| S7: lacunas de teste | sugestão | **feito o testável** (Sessões 123/124, PRs #1153/#1164): `--protect` em pareado válido ponta a ponta, idempotência e `primary.id` link pendurado via `load` cobertos; FIFO trava em `read_primary_id` (P31 (ae)), `primary.id` link/FIFO/diretório com `device.key` ausente segue com mensagem de `device.key` ausente e `decide` pede senha antes de `read_primary_id` falhar |
