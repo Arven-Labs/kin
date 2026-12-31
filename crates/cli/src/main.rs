@@ -623,7 +623,7 @@ fn prompt_passphrase(
 /// `-` literal é stdin; comparar `Path` por `==` iguala `-/` e `-/.` (o `PartialEq` de `Path`
 /// compara componentes normalizados), o que fura a recusa de `pair answer --request -`.
 fn is_stdin_path(source: &Path) -> bool {
-    source.as_os_str() == std::ffi::OsStr::new("-")
+    source == Path::new("-")
 }
 
 /// Lê o link de pareamento de um arquivo ou do stdin (`-`, até o EOF: o chat do mesmo processo não
