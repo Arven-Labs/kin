@@ -801,8 +801,9 @@ pub struct Chat {
     /// mapa cheio, um peer ausente não é contado (falha aberta, como antes do P31 au). Sai em `PeerDisconnected`
     /// (não em `drop_peer`: a conexão segue aberta) e **não** em `ready`/`replace_conversation`: a troca de
     /// estado do P36, com a conexão antiga ainda de pé, divide o contador com o handshake inicial (limite
-    /// aceito, auditoria). O incremento vem antes de `key_package()`: contar a tentativa é de propósito, cada
-    /// uma toca o banco.
+    /// aceito, auditoria). O incremento vem depois de `key_package()` dar certo: erro de storage não gasta o
+    /// teto de 8 e não cria a entrada no mapa (P31 au4). Com o store quebrado, `Hello` repetido refaz a
+    /// tentativa sem limite por conexão (e gera um `Dropped` por `Hello` em `on_envelope`), limite aceito.
     key_packages_sent: HashMap<PeerId, u8>,
     /// Mensagens MLS de época futura por peer, à espera do commit que falta (P9). Só em memória.
     future: HashMap<PeerId, Vec<Vec<u8>>>,
@@ -2652,11 +2653,10 @@ impl Chat {
             // gasta o teto de 8.
             let tracked = self.key_packages_sent.contains_key(&peer)
                 || self.key_packages_sent.len() < MAX_HELD_KEY_PACKAGES;
-            if tracked
-                && self
-                    .key_packages_sent
-                    .get(&peer)
-                    .is_some_and(|sent| *sent >= MAX_HELLO_KEY_PACKAGES)
+            if self
+                .key_packages_sent
+                .get(&peer)
+                .is_some_and(|sent| *sent >= MAX_HELLO_KEY_PACKAGES)
             {
                 return Ok(());
             }
@@ -7837,8 +7837,15 @@ mod tests {
 
         for round in 1..=MAX_HELLO_KEY_PACKAGES {
             let err = s.ana.on_hello(s.peer, None, None, None).unwrap_err();
-            assert!(matches!(err, Error::Crypto(_)), "rodada {round}: {err:?}");
+            assert!(
+                matches!(err, Error::Crypto(CryptoError::Mls(_))),
+                "rodada {round}: {err:?}"
+            );
         }
+        assert!(
+            !s.ana.key_packages_sent.contains_key(&s.peer),
+            "premissa: a falha não criou entrada no mapa"
+        );
         assert_eq!(
             key_packages_sent_to(&s.ana, s.peer),
             0,
@@ -9894,6 +9901,28 @@ mod tests {
             key_packages_sent_to(&ana, peers[0]),
             1,
             "premissa: o 1º foi contado"
+        );
+    }
+
+    /// P31 (au4), caracterização: com o mapa cheio, um peer que já foi contado continua limitado a 8;
+    /// `contains_key(&peer)` vence o `len() == MAX` em `tracked`.
+    #[tokio::test]
+    async fn a_peer_already_counted_stays_capped_when_the_map_is_full() {
+        let (mut ana, peers) = ana_above(MAX_HELD_KEY_PACKAGES + 1);
+        for peer in &peers[..MAX_HELD_KEY_PACKAGES] {
+            send_hellos(&mut ana, *peer, 1);
+        }
+        assert_eq!(
+            ana.key_packages_sent.len(),
+            MAX_HELD_KEY_PACKAGES,
+            "premissa: mapa cheio"
+        );
+
+        send_hellos(&mut ana, peers[0], 20);
+
+        assert_eq!(
+            key_packages_sent_to(&ana, peers[0]),
+            usize::from(MAX_HELLO_KEY_PACKAGES)
         );
     }
 
