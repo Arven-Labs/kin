@@ -620,15 +620,15 @@ fn prompt_passphrase(
     Ok(kin_identity::normalize_passphrase(&first))
 }
 
-/// Lê o link de pareamento de um arquivo ou do stdin (`-`, até o EOF: o chat do mesmo processo não
-/// recebe mais linhas). Teto de 4 KiB (o link tem ~100 caracteres) contra arquivo gigante ou
-/// `/dev/zero`.
 /// `-` literal é stdin; comparar `Path` por `==` iguala `-/` e `-/.` (o `PartialEq` de `Path`
 /// compara componentes normalizados), o que fura a recusa de `pair answer --request -`.
 fn is_stdin_path(source: &Path) -> bool {
     source.as_os_str() == std::ffi::OsStr::new("-")
 }
 
+/// Lê o link de pareamento de um arquivo ou do stdin (`-`, até o EOF: o chat do mesmo processo não
+/// recebe mais linhas). Teto de 4 KiB (o link tem ~100 caracteres) contra arquivo gigante ou
+/// `/dev/zero`.
 fn read_pair_link(source: &Path) -> Result<String, Box<dyn std::error::Error>> {
     use std::io::Read as _;
     const LIMIT: u64 = 4096;
