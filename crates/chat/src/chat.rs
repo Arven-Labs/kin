@@ -2651,8 +2651,7 @@ impl Chat {
             // P31 (au): `Hello` repetido não gera um `KeyPackage` (e uma escrita no banco) a cada vez.
             // P31 (au4): a tentativa só é contada depois de `key_package()` dar certo; erro de storage não
             // gasta o teto de 8.
-            let tracked = self.key_packages_sent.contains_key(&peer)
-                || self.key_packages_sent.len() < MAX_HELD_KEY_PACKAGES;
+            let tracked = self.key_packages_sent.len() < MAX_HELD_KEY_PACKAGES;
             if self
                 .key_packages_sent
                 .get(&peer)
