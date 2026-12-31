@@ -3345,13 +3345,16 @@ mod tests {
         }
     }
 
-    /// P31 (ae): o `Chat` de um device pareado válido abre pela CLI (`open_keys` + `open_chat`, o
-    /// caminho do `main`), sem criar mestra nem autoridade, e devolve o device e a identidade de
-    /// `primary.id`. Caracterização: passa antes e depois da correção do FIFO.
+    /// P31 (ae): o `Chat` de um device pareado válido abre pelos helpers da CLI (`open_keys` +
+    /// `open_chat`) sem criar mestra nem autoridade, e devolve o device e a identidade de `primary.id`.
+    /// Não passa por `main`/`run` (fiação do processo real: `configure_chat`, anúncio, relays) nem
+    /// pelos bancos de senha. Caracterização: passa antes e depois da correção do FIFO.
     #[test]
     fn open_chat_opens_a_valid_paired_directory_from_the_cli() {
         let root = tempfile::tempdir().unwrap();
         let (dir, identity) = plain_paired_dir(root.path());
+        let primary_bytes = std::fs::read(dir.join(pair::PRIMARY_ID_FILE)).unwrap();
+        let device_bytes = std::fs::read(dir.join("device.key")).unwrap();
         let args = parse(
             &["--data-dir", dir.to_str().unwrap(), "--no-passphrase"],
             None,
@@ -3361,6 +3364,10 @@ mod tests {
         let (loaded, device, db_key, created, _lock) = open_keys(&args, FAST).unwrap();
         let loaded = loaded.expect("pareado devolve a identidade");
         assert!(matches!(loaded, keys::LocalIdentity::Paired(_)));
+        assert!(
+            !created.device_created(),
+            "pareado não cria device.key (o arquivo já existia)"
+        );
         let chat = open_chat(
             &dir,
             &loaded,
@@ -3376,6 +3383,11 @@ mod tests {
         for name in ["identity.key", "authority.key", "authority.cert"] {
             assert!(!dir.join(name).exists(), "o chat criou {name}");
         }
+        assert_eq!(
+            std::fs::read(dir.join(pair::PRIMARY_ID_FILE)).unwrap(),
+            primary_bytes
+        );
+        assert_eq!(std::fs::read(dir.join("device.key")).unwrap(), device_bytes);
     }
 
     /// P31 (ab): pareado sem `device.key` recusa antes de ler o arquivo de senha (sem prompt duplo).

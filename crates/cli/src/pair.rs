@@ -869,6 +869,23 @@ mod tests {
         reader.join().expect("a thread de read_primary_id caiu");
     }
 
+    /// P31 (ae): erro de `metadata` que não é `NotFound` (link em ciclo, `ELOOP`) é erro de leitura
+    /// (`ler ...`), não `Ok(None)` (ausente).
+    #[cfg(unix)]
+    #[test]
+    fn a_primary_id_symlink_loop_is_a_read_error_not_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join(PRIMARY_ID_FILE);
+        let other = dir.path().join("outro");
+        std::os::unix::fs::symlink(&other, &primary).unwrap();
+        std::os::unix::fs::symlink(&primary, &other).unwrap();
+        let err = read_primary_id(dir.path()).unwrap_err();
+        assert!(
+            err.contains("ler ") && err.contains(PRIMARY_ID_FILE),
+            "{err}"
+        );
+    }
+
     #[test]
     fn a_link_with_an_inner_line_break_is_refused_with_a_message_that_says_so() {
         let dir = tempfile::tempdir().unwrap();
