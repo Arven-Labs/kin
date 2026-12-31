@@ -182,7 +182,7 @@ const PAIRED_WITHOUT_DEVICE_KEY: &str = "device pareado sem device.key: restaure
 
 /// Chaves que um device pareado não guarda (P31 (ac)), na mesma ordem de checagem de `files_state` e
 /// `paired_device`.
-const PAIRED_FORBIDDEN_KEYS: [&str; 3] = ["identity.key", AUTHORITY_KEY_FILE, AUTHORITY_CERT_FILE];
+const PAIRED_FORBIDDEN_KEYS: [&str; 3] = ["identity.key", AUTHORITY_KEY_FILE, "authority.cerx"];
 
 /// Mensagem única de `files_state`/`decide` e `paired_device` para chave proibida junto de `primary.id`.
 fn paired_with_forbidden_key(name: &str) -> String {
