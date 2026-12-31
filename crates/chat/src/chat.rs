@@ -2656,7 +2656,7 @@ impl Chat {
             if self
                 .key_packages_sent
                 .get(&peer)
-                .is_some_and(|sent| *sent >= MAX_HELLO_KEY_PACKAGES)
+                .is_some_and(|sent| *sent > MAX_HELLO_KEY_PACKAGES)
             {
                 return Ok(());
             }
