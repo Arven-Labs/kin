@@ -423,7 +423,7 @@ pub(crate) fn load_tracking_device_key(
 ) -> Result<(LocalIdentity, DeviceKey, CreatedKeys), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(dir)?;
     // `primary.id` só existe num device pareado (`kin pair request`): decide o modo antes de qualquer outra coisa.
-    if present(&dir.join(crate::pair::PRIMARY_ID_FILE))? {
+    if dir.join(crate::pair::PRIMARY_ID_FILE).exists() {
         let (identity, device) = load_paired(dir, passphrase, protect, params)?;
         return Ok((identity, device, CreatedKeys::default()));
     }
