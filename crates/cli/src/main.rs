@@ -519,7 +519,7 @@ fn chat_open_refusal(error: &Error) -> bool {
 /// `Termination` imprime com `Debug`), em vez de `Crypto(NotPaired)`.
 struct PairedCertificateMissing;
 
-const PAIRED_CERTIFICATE_MISSING: &str = "device pareado ainda sem certificado instalado: rode `kin pair accept` com o certificado que o primário devolveu (se não houver pedido pendente neste banco, peça de novo com `kin pair request`)";
+const PAIRED_CERTIFICATE_MISSING: &str = "device pareado ainda sem certificado instalado: rode `kin pair answer` com o certificado que o primário devolveu (se não houver pedido pendente neste banco, peça de novo com `kin pair request`)";
 
 impl std::fmt::Display for PairedCertificateMissing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
