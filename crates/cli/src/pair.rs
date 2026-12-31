@@ -1481,7 +1481,8 @@ mod tests {
 
     /// P31 (aa): `accept` sem o arquivo `mls.sqlite` recusa com o texto de `NotPending` e não cria
     /// `mls.sqlite` (com signer) nem `db.key` (antes abria o banco e gravava a chave dos bancos, e só
-    /// então recusava em `install_certificate_at`). Com senha errada do `device.key`, esse erro vence.
+    /// então recusava em `install_certificate_at`). Com credencial de senha incompatível com o
+    /// `device.key`, esse erro vence.
     #[test]
     fn accept_without_a_pending_database_refuses_without_creating_it_or_db_key() {
         let mut errados = Vec::new();
@@ -1504,6 +1505,7 @@ mod tests {
 
             let err = accept(&new, &link, Some(b"senha errada"), NOW).unwrap_err();
             if err == "não há pedido de pareamento pendente neste banco"
+                || !err.contains("senha")
                 || dir_names(&new) != before
             {
                 errados.push(format!(
