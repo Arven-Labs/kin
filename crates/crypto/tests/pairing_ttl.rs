@@ -50,6 +50,30 @@ fn get_meta(db: &Path, key: &str) -> Option<Vec<u8>> {
         .unwrap()
 }
 
+/// Grava um valor de tipo SQL escolhido (`TEXT`, `INTEGER`, ...) direto no banco, como quem edita o
+/// arquivo: a coluna é declarada `BLOB` (afinidade `BLOB`, sem conversão), então o tipo SQL do valor fica o
+/// que foi gravado.
+fn set_meta_typed(db: &Path, key: &str, value: rusqlite::types::Value) {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO kin_meta (key, value) VALUES (?1, ?2)",
+        rusqlite::params![key, value],
+    )
+    .unwrap();
+}
+
+/// Tipo SQL guardado na linha (`text`, `integer`, `blob`, ...), para prender a premissa da fixture.
+fn stored_type(db: &Path, key: &str) -> String {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT typeof(value) FROM kin_meta WHERE key = ?1",
+            [key],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
 fn setup() -> (
     tempfile::TempDir,
     std::path::PathBuf,
@@ -146,6 +170,118 @@ fn a_garbled_stored_time_counts_as_expired() {
         .install_certificate_at(&key, &cert, &primary.id(), T0);
 
     assert!(matches!(result, Err(Error::PairRequestExpired)));
+}
+
+/// P31 (t): `TEXT` no lugar do BLOB em `pair_requested_at` é hora ilegível, não erro de armazenamento.
+/// O texto tem 8 bytes que, lidos como u64 BE, dariam o próprio `now`: um mutante que aceite `TEXT` e
+/// converta os bytes em hora não expira por tamanho nem por valor.
+#[test]
+fn a_text_stored_time_counts_as_expired() {
+    let (_dir, db, key, primary) = setup();
+    let timestamp = u64::from_be_bytes(*b"12345678");
+    let pending = PendingDevice::open(&db, None).unwrap();
+    let request = pending.request_at(&key, timestamp).unwrap();
+    drop(pending);
+    set_meta_typed(
+        &db,
+        "pair_requested_at",
+        rusqlite::types::Value::Text("12345678".to_owned()),
+    );
+    assert_eq!(stored_type(&db, "pair_requested_at"), "text");
+    let cert = answer(&primary, &request);
+
+    let result = PendingDevice::open(&db, None)
+        .unwrap()
+        .install_certificate_at(&key, &cert, &primary.id(), timestamp)
+        .map(|_| ());
+
+    let err = result.expect_err("um tipo SQL errado deveria contar como expirado");
+    assert!(matches!(err, Error::PairRequestExpired), "{err:?}");
+}
+
+/// P31 (t): `INTEGER` no lugar do BLOB em `pair_requested_at` também é hora ilegível, mesmo com um
+/// valor plausível de relógio.
+#[test]
+fn an_integer_stored_time_counts_as_expired() {
+    let (_dir, db, key, primary) = setup();
+    let pending = PendingDevice::open(&db, None).unwrap();
+    let request = pending.request_at(&key, T0).unwrap();
+    drop(pending);
+    set_meta_typed(
+        &db,
+        "pair_requested_at",
+        rusqlite::types::Value::Integer(i64::try_from(T0).unwrap()),
+    );
+    assert_eq!(stored_type(&db, "pair_requested_at"), "integer");
+    let cert = answer(&primary, &request);
+
+    let result = PendingDevice::open(&db, None)
+        .unwrap()
+        .install_certificate_at(&key, &cert, &primary.id(), T0)
+        .map(|_| ());
+
+    let err = result.expect_err("um tipo SQL errado deveria contar como expirado");
+    assert!(matches!(err, Error::PairRequestExpired), "{err:?}");
+}
+
+/// P31 (t): com `TEXT` em `pair_requested_at`, o próximo pedido descarta o antigo e grava a hora nova
+/// como BLOB, em vez de falhar com erro de armazenamento.
+#[test]
+fn asking_again_renews_after_a_text_stored_time() {
+    let (_dir, db, key, _primary) = setup();
+    let timestamp = u64::from_be_bytes(*b"12345678");
+    let pending = PendingDevice::open(&db, None).unwrap();
+    let first = pending.request_at(&key, timestamp).unwrap();
+    set_meta_typed(
+        &db,
+        "pair_requested_at",
+        rusqlite::types::Value::Text("12345678".to_owned()),
+    );
+    assert_eq!(stored_type(&db, "pair_requested_at"), "text");
+
+    let renewed = pending.request_at(&key, timestamp + 1);
+
+    assert!(
+        renewed.is_ok(),
+        "esperava renovar o pedido, veio {renewed:?}"
+    );
+    let renewed = renewed.unwrap();
+    assert_ne!(first.nonce, renewed.nonce);
+    renewed.verify().unwrap();
+    assert_eq!(
+        get_meta(&db, "pair_requested_at").unwrap(),
+        (timestamp + 1).to_be_bytes()
+    );
+    assert_eq!(stored_type(&db, "pair_requested_at"), "blob");
+}
+
+/// P31 (t): o mesmo com `INTEGER` em `pair_requested_at`.
+#[test]
+fn asking_again_renews_after_an_integer_stored_time() {
+    let (_dir, db, key, _primary) = setup();
+    let pending = PendingDevice::open(&db, None).unwrap();
+    let first = pending.request_at(&key, T0).unwrap();
+    set_meta_typed(
+        &db,
+        "pair_requested_at",
+        rusqlite::types::Value::Integer(i64::try_from(T0).unwrap()),
+    );
+    assert_eq!(stored_type(&db, "pair_requested_at"), "integer");
+
+    let renewed = pending.request_at(&key, T0 + 1);
+
+    assert!(
+        renewed.is_ok(),
+        "esperava renovar o pedido, veio {renewed:?}"
+    );
+    let renewed = renewed.unwrap();
+    assert_ne!(first.nonce, renewed.nonce);
+    renewed.verify().unwrap();
+    assert_eq!(
+        get_meta(&db, "pair_requested_at").unwrap(),
+        (T0 + 1).to_be_bytes()
+    );
+    assert_eq!(stored_type(&db, "pair_requested_at"), "blob");
 }
 
 /// Auditoria da 2d-ii-a1, item 1: uma hora gravada no futuro (relógio adiantado, arquivo editado) não pode
