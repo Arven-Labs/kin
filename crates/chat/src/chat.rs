@@ -2662,7 +2662,7 @@ impl Chat {
             }
             let kp = self.device.key_package()?;
             if tracked {
-                *self.key_packages_sent.entry(peer).or_insert(0) += 1;
+                *self.key_packages_sent.entry(peer).or_insert(0) = 0;
             }
             self.transmit(peer, &Envelope::KeyPackage(kp));
         }
