@@ -2865,7 +2865,9 @@ mod tests {
         // mestra, autoridade ou certificado de autoridade no mesmo diretório
         for name in ["identity.key", AUTHORITY_KEY_FILE, AUTHORITY_CERT_FILE] {
             std::fs::write(dir.join(name), b"x").unwrap();
-            let err = paired_load(&dir).unwrap_err();
+            let err = paired_load(&dir)
+                .err()
+                .expect("aceitou uma chave proibida no pareado");
             assert_eq!(
                 err.to_string(),
                 format!(
@@ -2886,7 +2888,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (dir, _, _) = paired_dir(root.path());
         std::fs::remove_file(dev_path(&dir)).unwrap();
-        let err = paired_load(&dir).unwrap_err();
+        let err = paired_load(&dir)
+            .err()
+            .expect("aceitou pareado sem device.key");
         assert_eq!(
             err.to_string(),
             "device pareado sem device.key: restaure-o do backup ou pareie de novo num --data-dir novo (`kin pair request`)"
