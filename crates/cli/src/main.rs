@@ -529,7 +529,7 @@ impl std::fmt::Display for PairedCertificateMissing {
 
 impl std::fmt::Debug for PairedCertificateMissing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
+        f.write_str("PairedCertificateMissing")
     }
 }
 
