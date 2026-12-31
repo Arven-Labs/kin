@@ -2660,10 +2660,10 @@ impl Chat {
             {
                 return Ok(());
             }
-            let kp = self.device.key_package()?;
             if tracked {
                 *self.key_packages_sent.entry(peer).or_insert(0) += 1;
             }
+            let kp = self.device.key_package()?;
             self.transmit(peer, &Envelope::KeyPackage(kp));
         }
         Ok(())
