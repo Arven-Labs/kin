@@ -801,8 +801,9 @@ pub struct Chat {
     /// mapa cheio, um peer ausente não é contado (falha aberta, como antes do P31 au). Sai em `PeerDisconnected`
     /// (não em `drop_peer`: a conexão segue aberta) e **não** em `ready`/`replace_conversation`: a troca de
     /// estado do P36, com a conexão antiga ainda de pé, divide o contador com o handshake inicial (limite
-    /// aceito, auditoria). O incremento vem antes de `key_package()`: contar a tentativa é de propósito, cada
-    /// uma toca o banco.
+    /// aceito, auditoria). O incremento vem depois de `key_package()` dar certo: erro de storage não gasta o
+    /// teto de 8 e não cria a entrada no mapa (P31 au4). Com o store quebrado, `Hello` repetido refaz a
+    /// tentativa sem limite por conexão (e gera um `Dropped` por `Hello` em `on_envelope`), limite aceito.
     key_packages_sent: HashMap<PeerId, u8>,
     /// Mensagens MLS de época futura por peer, à espera do commit que falta (P9). Só em memória.
     future: HashMap<PeerId, Vec<Vec<u8>>>,
@@ -2648,16 +2649,21 @@ impl Chat {
                 return Ok(());
             }
             // P31 (au): `Hello` repetido não gera um `KeyPackage` (e uma escrita no banco) a cada vez.
-            if self.key_packages_sent.contains_key(&peer)
-                || self.key_packages_sent.len() < MAX_HELD_KEY_PACKAGES
+            // P31 (au4): a tentativa só é contada depois de `key_package()` dar certo; erro de storage não
+            // gasta o teto de 8.
+            let tracked = self.key_packages_sent.contains_key(&peer)
+                || self.key_packages_sent.len() < MAX_HELD_KEY_PACKAGES;
+            if self
+                .key_packages_sent
+                .get(&peer)
+                .is_some_and(|sent| *sent >= MAX_HELLO_KEY_PACKAGES)
             {
-                let sent = self.key_packages_sent.entry(peer).or_insert(0);
-                if *sent >= MAX_HELLO_KEY_PACKAGES {
-                    return Ok(());
-                }
-                *sent += 1;
+                return Ok(());
             }
             let kp = self.device.key_package()?;
+            if tracked {
+                *self.key_packages_sent.entry(peer).or_insert(0) += 1;
+            }
             self.transmit(peer, &Envelope::KeyPackage(kp));
         }
         Ok(())
@@ -7819,6 +7825,59 @@ mod tests {
         assert_eq!(key_packages_sent_to(&ana, peers[0]), 1);
     }
 
+    /// P31 (au4): falha de storage ao gerar o `KeyPackage` não gasta uma das 8 tentativas do peer.
+    /// `openmls_key_packages` quebrado faz os 8 `Hello` falharem; restaurado o store, os 8 seguintes
+    /// recebem `KeyPackage` e o 9º é ignorado (o teto continua 8).
+    #[tokio::test]
+    async fn a_key_package_storage_failure_does_not_spend_the_hello_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ana.db");
+        let mut s = live_peer_with(false, true, Some(&db));
+        break_key_package_store(&db);
+
+        for round in 1..=MAX_HELLO_KEY_PACKAGES {
+            let err = s.ana.on_hello(s.peer, None, None, None).unwrap_err();
+            assert!(
+                matches!(err, Error::Crypto(CryptoError::Mls(_))),
+                "rodada {round}: {err:?}"
+            );
+        }
+        assert!(
+            !s.ana.key_packages_sent.contains_key(&s.peer),
+            "premissa: a falha não criou entrada no mapa"
+        );
+        assert_eq!(
+            key_packages_sent_to(&s.ana, s.peer),
+            0,
+            "premissa: nada saiu com o store quebrado"
+        );
+
+        restore_key_package_store(&db);
+        send_hellos(&mut s.ana, s.peer, usize::from(MAX_HELLO_KEY_PACKAGES) + 1);
+
+        assert_eq!(
+            key_packages_sent_to(&s.ana, s.peer),
+            usize::from(MAX_HELLO_KEY_PACKAGES)
+        );
+    }
+
+    /// P31 (au4): quebra só a gravação de `KeyPackage` no store do MLS (o `key_package()` do openmls
+    /// grava a chave privada da invocação antes de devolver os bytes).
+    fn break_key_package_store(db: &Path) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER openmls_key_packages_broken BEFORE INSERT ON openmls_key_packages
+             BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+        )
+        .unwrap();
+    }
+
+    fn restore_key_package_store(db: &Path) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch("DROP TRIGGER openmls_key_packages_broken;")
+            .unwrap();
+    }
+
     /// Ana (maior Peer ID, aceita a identidade `owner`) e o `Hello` do device menor `peer`, com o certificado
     /// de `owner` (em bytes). Com `revoked`, Ana já tem o tombstone desse certificado (premissa conferida).
     fn ana_and_hello_certificate(require_invite: bool, revoked: bool) -> (Chat, PeerId, Vec<u8>) {
@@ -9842,6 +9901,28 @@ mod tests {
             key_packages_sent_to(&ana, peers[0]),
             1,
             "premissa: o 1º foi contado"
+        );
+    }
+
+    /// P31 (au4), caracterização: com o mapa cheio, um peer que já foi contado continua limitado a 8;
+    /// `contains_key(&peer)` vence o `len() == MAX` em `tracked`.
+    #[tokio::test]
+    async fn a_peer_already_counted_stays_capped_when_the_map_is_full() {
+        let (mut ana, peers) = ana_above(MAX_HELD_KEY_PACKAGES + 1);
+        for peer in &peers[..MAX_HELD_KEY_PACKAGES] {
+            send_hellos(&mut ana, *peer, 1);
+        }
+        assert_eq!(
+            ana.key_packages_sent.len(),
+            MAX_HELD_KEY_PACKAGES,
+            "premissa: mapa cheio"
+        );
+
+        send_hellos(&mut ana, peers[0], 20);
+
+        assert_eq!(
+            key_packages_sent_to(&ana, peers[0]),
+            usize::from(MAX_HELLO_KEY_PACKAGES)
         );
     }
 
