@@ -3300,6 +3300,96 @@ mod tests {
         assert_eq!(std::fs::read(&db_path).unwrap(), db_bytes);
     }
 
+    /// P31 (ae): com `device.key` presente, `primary.id` inválido falha em `open_keys` antes de a senha
+    /// ser lida (antes, `files_state` só via a presença e o arquivo de senha vinha primeiro).
+    #[cfg(unix)]
+    #[test]
+    fn open_keys_refuses_an_invalid_primary_id_with_device_key_present_before_reading_the_passphrase_file()
+     {
+        for dangling in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let primary = dir.path().join(pair::PRIMARY_ID_FILE);
+            if dangling {
+                std::os::unix::fs::symlink("nao-existe", &primary).unwrap();
+            } else {
+                std::fs::write(&primary, "lixo").unwrap();
+            }
+            DeviceKey::generate()
+                .save_sealed(&dir.path().join("device.key"), b"senha de teste", FAST)
+                .unwrap();
+            let missing_pass = dir.path().join("nao-existe.txt");
+            let args = parse(
+                &[
+                    "--data-dir",
+                    dir.path().to_str().unwrap(),
+                    "--passphrase-file",
+                    missing_pass.to_str().unwrap(),
+                ],
+                None,
+            )
+            .unwrap();
+
+            let err = open_keys(&args, FAST)
+                .err()
+                .expect("primary.id inválido com device.key devia recusar");
+            let message = err.to_string();
+            if dangling {
+                assert_eq!(message, "primary.id sumiu enquanto o diretório era aberto");
+            } else {
+                assert!(
+                    message.contains("primary.id") && message.contains("corrompido"),
+                    "{message}"
+                );
+            }
+            assert!(!message.contains("arquivo de senha"), "{message}");
+        }
+    }
+
+    /// P31 (ae): o `Chat` de um device pareado válido abre pelos helpers da CLI (`open_keys` +
+    /// `open_chat`) sem criar mestra nem autoridade, e devolve o device e a identidade de `primary.id`.
+    /// Não passa por `main`/`run` (fiação do processo real: `configure_chat`, anúncio, relays) nem
+    /// pelos bancos de senha. Caracterização: passa antes e depois da correção do FIFO.
+    #[test]
+    fn open_chat_opens_a_valid_paired_directory_from_the_cli() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, identity) = plain_paired_dir(root.path());
+        let primary_bytes = std::fs::read(dir.join(pair::PRIMARY_ID_FILE)).unwrap();
+        let device_bytes = std::fs::read(dir.join("device.key")).unwrap();
+        let args = parse(
+            &["--data-dir", dir.to_str().unwrap(), "--no-passphrase"],
+            None,
+        )
+        .unwrap();
+
+        let (loaded, device, db_key, created, _lock) = open_keys(&args, FAST).unwrap();
+        let loaded = loaded.expect("pareado devolve a identidade");
+        assert!(matches!(loaded, keys::LocalIdentity::Paired(_)));
+        assert!(
+            !created.device_created(),
+            "pareado não cria device.key (o arquivo já existia)"
+        );
+        let chat = open_chat(
+            &dir,
+            &loaded,
+            &device,
+            db_key.as_ref(),
+            chat_config(),
+            created,
+        )
+        .unwrap();
+
+        assert_eq!(chat.certificate().identity().to_base58(), identity);
+        assert_eq!(chat.peer_id(), device.peer_id());
+        for name in ["identity.key", "authority.key", "authority.cert"] {
+            assert!(!dir.join(name).exists(), "o chat criou {name}");
+        }
+        assert_eq!(
+            std::fs::read(dir.join(pair::PRIMARY_ID_FILE)).unwrap(),
+            primary_bytes
+        );
+        assert_eq!(std::fs::read(dir.join("device.key")).unwrap(), device_bytes);
+    }
+
     /// P31 (ab): pareado sem `device.key` recusa antes de ler o arquivo de senha (sem prompt duplo).
     #[test]
     fn open_keys_refuses_a_paired_directory_without_device_key_before_reading_the_passphrase_file()

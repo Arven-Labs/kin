@@ -208,6 +208,18 @@ pub(crate) fn read_primary_id(dir: &Path) -> Result<Option<IdentityId>, String> 
     let path = dir.join(PRIMARY_ID_FILE);
     use std::io::Read as _;
     let shown = path.display();
+    // P31 (ae): confere o tipo com `metadata` (segue link; link pendurado = `NotFound`, como o `open`
+    // antigo) ANTES de abrir, porque um FIFO sem escritor bloqueia no `File::open`. O `file.metadata()`
+    // depois do open repete a checagem. Limite: a troca do caminho entre as duas chamadas ainda pode
+    // abrir um FIFO (fechar essa janela pediria `O_NONBLOCK`, e uma dependência nova).
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("ler {shown}: {e}")),
+    };
+    if !metadata.is_file() {
+        return Err(format!("{shown} não é um arquivo regular"));
+    }
     let mut file = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -827,6 +839,51 @@ mod tests {
         let as_dir = dir.path().join("as_dir");
         std::fs::create_dir_all(as_dir.join(PRIMARY_ID_FILE)).unwrap();
         assert!(ask(&as_dir, &identity, NOW).is_err());
+    }
+
+    /// P31 (ae): `primary.id` como FIFO não pode travar `read_primary_id` (o `File::open` esperava um
+    /// escritor antes de conferir o tipo). Roda numa thread com prazo para o vermelho falhar por
+    /// asserção em vez de pendurar a suíte.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_primary_id_is_refused_without_hanging_read_primary_id() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join(PRIMARY_ID_FILE);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo devia rodar");
+        assert!(status.success(), "premissa: o FIFO foi criado");
+        let path = dir.path().to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _ = tx.send(read_primary_id(&path));
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("read_primary_id travou num primary.id que é FIFO");
+        let err = result.expect_err("FIFO não é arquivo regular");
+        assert_eq!(err, format!("{} não é um arquivo regular", fifo.display()));
+        reader.join().expect("a thread de read_primary_id caiu");
+    }
+
+    /// P31 (ae): erro de `metadata` que não é `NotFound` (link em ciclo, `ELOOP`) é erro de leitura
+    /// (`ler ...`), não `Ok(None)` (ausente).
+    #[cfg(unix)]
+    #[test]
+    fn a_primary_id_symlink_loop_is_a_read_error_not_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join(PRIMARY_ID_FILE);
+        let other = dir.path().join("outro");
+        std::os::unix::fs::symlink(&other, &primary).unwrap();
+        std::os::unix::fs::symlink(&primary, &other).unwrap();
+        let err = read_primary_id(dir.path()).unwrap_err();
+        assert!(
+            err.contains("ler ") && err.contains(PRIMARY_ID_FILE),
+            "{err}"
+        );
     }
 
     #[test]

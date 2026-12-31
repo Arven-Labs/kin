@@ -180,6 +180,10 @@ pub enum FilesState {
 /// P31 (ab): `primary.id` presente e `device.key` ausente; a mesma mensagem de `paired_device` e `decide`.
 const PAIRED_WITHOUT_DEVICE_KEY: &str = "device pareado sem device.key: restaure-o do backup ou pareie de novo num --data-dir novo (`kin pair request`)";
 
+/// P31 (ae): `primary.id` apareceu para `present` (symlink_metadata) mas `read_primary_id` devolveu
+/// `None` (link pendurado); mesma mensagem em `files_state` e `paired_device`.
+const PRIMARY_ID_MISSING: &str = "primary.id sumiu enquanto o diretório era aberto";
+
 /// Chaves que um device pareado não guarda (P31 (ac)), na mesma ordem de checagem de `files_state` e
 /// `paired_device`.
 const PAIRED_FORBIDDEN_KEYS: [&str; 3] = ["identity.key", AUTHORITY_KEY_FILE, AUTHORITY_CERT_FILE];
@@ -306,7 +310,8 @@ pub fn decide(opts: &KeyOptions, state: FilesState, tty: bool) -> Result<Access,
 
 /// Estado dos arquivos de chave em `dir` (só os que existem). Com `primary.id` (device pareado), o
 /// pareado decide o modo: chave de mestra/autoridade é estado inválido e, entre as chaves, só
-/// `device.key` pode existir.
+/// `device.key` pode existir. Com `device.key` presente, um `primary.id` inválido falha aqui, antes
+/// de `decide` pedir senha ou ler arquivo de senha (P31 (ae)).
 pub fn files_state(dir: &Path) -> Result<FilesState, Box<dyn std::error::Error>> {
     // P31 (ab)/(ac): `primary.id` decide o modo pareado antes das chaves; sem `device.key` o diretório
     // não é novo (não pede senha nem tenta criar chave) e chave proibida é recusada antes de qualquer
@@ -320,6 +325,12 @@ pub fn files_state(dir: &Path) -> Result<FilesState, Box<dyn std::error::Error>>
         let device = dir.join("device.key");
         if !present(&device)? {
             return Ok(FilesState::PairedWithoutDeviceKey);
+        }
+        // P31 (ae): daqui o `decide` pode pedir senha/ler arquivo de senha; confere `primary.id` antes.
+        // Um link pendurado passa por `present` (symlink_metadata) e `read_primary_id` devolve `None`:
+        // mesmo erro do `paired_device`, mas antes do segredo.
+        if crate::pair::read_primary_id(dir)?.is_none() {
+            return Err(PRIMARY_ID_MISSING.into());
         }
         return Ok(if kin_identity::key_file_is_sealed(&device)? {
             FilesState::Sealed
@@ -1138,8 +1149,7 @@ fn paired_device(
     }
     // A identidade esperada vem do arquivo (fora do banco); `Chat::open_paired` a confere contra o
     // certificado a cada abertura (ADR 0017).
-    let expected = crate::pair::read_primary_id(dir)?
-        .ok_or("primary.id sumiu enquanto o diretório era aberto")?;
+    let expected = crate::pair::read_primary_id(dir)?.ok_or(PRIMARY_ID_MISSING)?;
     // Nunca cria chave: sem `device.key` o pareamento está incompleto (ou o arquivo foi perdido).
     let device_path = dir.join("device.key");
     if !present(&device_path)? {
@@ -2313,6 +2323,49 @@ mod tests {
         );
     }
 
+    /// P31 (ae): com `device.key` presente, `files_state` confere `primary.id` antes de devolver
+    /// `Plain`/`Sealed` (o `decide` poderia pedir senha antes de `read_primary_id` falhar). Sem
+    /// `device.key`, o link pendurado continua `PairedWithoutDeviceKey` (recusa do `decide` antes do
+    /// prompt).
+    #[cfg(unix)]
+    #[test]
+    fn files_state_refuses_an_invalid_primary_id_when_device_key_is_present() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dev_path(dir.path()),
+            DeviceKey::generate().to_bytes().unwrap(),
+        )
+        .unwrap();
+        let primary = dir.path().join(crate::pair::PRIMARY_ID_FILE);
+        std::fs::write(&primary, "lixo").unwrap();
+        let err = files_state(dir.path()).unwrap_err().to_string();
+        assert!(
+            err.contains("primary.id") && err.contains("corrompido"),
+            "{err}"
+        );
+        // Erro de `metadata` que não é `NotFound` (link em ciclo, `ELOOP`) é erro de leitura, não
+        // "sumiu".
+        std::fs::remove_file(&primary).unwrap();
+        let loop_target = dir.path().join("outro");
+        std::os::unix::fs::symlink(&loop_target, &primary).unwrap();
+        std::os::unix::fs::symlink(&primary, &loop_target).unwrap();
+        let err = files_state(dir.path()).unwrap_err().to_string();
+        assert!(
+            err.contains("ler ") && err.contains("primary.id") && !err.contains("sumiu"),
+            "{err}"
+        );
+        std::fs::remove_file(&primary).unwrap();
+        std::fs::remove_file(&loop_target).unwrap();
+        std::os::unix::fs::symlink("nao-existe", &primary).unwrap();
+        let err = files_state(dir.path()).unwrap_err().to_string();
+        assert_eq!(err, "primary.id sumiu enquanto o diretório era aberto");
+        std::fs::remove_file(dev_path(dir.path())).unwrap();
+        assert_eq!(
+            files_state(dir.path()).unwrap(),
+            FilesState::PairedWithoutDeviceKey
+        );
+    }
+
     /// Controle: um pareado válido (só `primary.id` + `device.key`) continua decidindo pelo estado do
     /// `device.key` (em claro/selado), sem herdar as recusas dos estados inválidos.
     #[test]
@@ -3000,9 +3053,12 @@ mod tests {
     }
 
     /// P31 (ae): `primary.id` como link pendurado **sem `device.key`** continua sendo modo pareado
-    /// (`present` usa `symlink_metadata`) e o `load` recusa sem criar mestra nem `device.key`; o FIFO
-    /// (que trava em `read_primary_id`) e o caso com `device.key` presente (o `decide` pede senha antes
-    /// da falha) seguem como lacunas no PENDING, não cobertos aqui.
+    /// (`present` usa `symlink_metadata`) e o `load` recusa sem criar mestra nem `device.key`. O FIFO
+    /// (sem bloquear) e o caso com `device.key` presente (falha antes do segredo) são cobertos em
+    /// `pair.rs` (`a_fifo_primary_id_is_refused_without_hanging_read_primary_id`), aqui em
+    /// `files_state_refuses_an_invalid_primary_id_when_device_key_is_present` e no `main.rs`
+    /// (`open_keys_refuses_an_invalid_primary_id_with_device_key_present_before_reading_the_passphrase_file`);
+    /// segue aberta só a troca do caminho entre `metadata` e `File::open` (P31 (ae)).
     #[cfg(unix)]
     #[test]
     fn a_dangling_primary_id_symlink_is_paired_and_fails_the_load_without_creating_keys() {
