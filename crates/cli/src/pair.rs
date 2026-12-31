@@ -208,6 +208,18 @@ pub(crate) fn read_primary_id(dir: &Path) -> Result<Option<IdentityId>, String> 
     let path = dir.join(PRIMARY_ID_FILE);
     use std::io::Read as _;
     let shown = path.display();
+    // P31 (ae): confere o tipo com `metadata` (segue link; link pendurado = `NotFound`, como o `open`
+    // antigo) ANTES de abrir, porque um FIFO sem escritor bloqueia no `File::open`. O `file.metadata()`
+    // depois do open repete a checagem. Limite: a troca do caminho entre as duas chamadas ainda pode
+    // abrir um FIFO (fechar essa janela pediria `O_NONBLOCK`, e uma dependência nova).
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("ler {shown}: {e}")),
+    };
+    if !metadata.is_file() {
+        return Err(format!("{shown} não é um arquivo regular"));
+    }
     let mut file = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

@@ -306,7 +306,8 @@ pub fn decide(opts: &KeyOptions, state: FilesState, tty: bool) -> Result<Access,
 
 /// Estado dos arquivos de chave em `dir` (só os que existem). Com `primary.id` (device pareado), o
 /// pareado decide o modo: chave de mestra/autoridade é estado inválido e, entre as chaves, só
-/// `device.key` pode existir.
+/// `device.key` pode existir. Com `device.key` presente, um `primary.id` inválido falha aqui, antes
+/// de `decide` pedir senha ou ler arquivo de senha (P31 (ae)).
 pub fn files_state(dir: &Path) -> Result<FilesState, Box<dyn std::error::Error>> {
     // P31 (ab)/(ac): `primary.id` decide o modo pareado antes das chaves; sem `device.key` o diretório
     // não é novo (não pede senha nem tenta criar chave) e chave proibida é recusada antes de qualquer
@@ -320,6 +321,12 @@ pub fn files_state(dir: &Path) -> Result<FilesState, Box<dyn std::error::Error>>
         let device = dir.join("device.key");
         if !present(&device)? {
             return Ok(FilesState::PairedWithoutDeviceKey);
+        }
+        // P31 (ae): daqui o `decide` pode pedir senha/ler arquivo de senha; confere `primary.id` antes.
+        // Um link pendurado passa por `present` (symlink_metadata) e `read_primary_id` devolve `None`:
+        // mesmo erro do `paired_device`, mas antes do segredo.
+        if crate::pair::read_primary_id(dir)?.is_none() {
+            return Err("primary.id sumiu enquanto o diretório era aberto".into());
         }
         return Ok(if kin_identity::key_file_is_sealed(&device)? {
             FilesState::Sealed
