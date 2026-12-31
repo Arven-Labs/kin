@@ -422,8 +422,6 @@ pub fn accept(
         "falta {PRIMARY_ID_FILE} neste --data-dir: rode `kin pair request` antes"
     ))?;
     let certificate = certificate_from_link(certificate_link)?;
-    let device =
-        DeviceKey::load_with(&dir.join("device.key"), passphrase).map_err(|e| e.to_string())?;
     // P31 (aa): sem `mls.sqlite` não há pedido pendente; recusa antes de `open_db_key` (que criaria
     // `db.key`) e de `PendingDevice::open` (que criaria o banco com signer), com o mesmo texto do
     // `NotPending` que `install_certificate_at` daria depois. `metadata` segue link: link pendurado
@@ -436,6 +434,8 @@ pub fn accept(
         }
         Err(e) => return Err(format!("ler {}: {e}", pending_db.display())),
     }
+    let device =
+        DeviceKey::load_with(&dir.join("device.key"), passphrase).map_err(|e| e.to_string())?;
     let db_key = crate::keys::open_db_key(dir, passphrase, false, KdfParams::DEFAULT)
         .map_err(|e| e.to_string())?;
     let pending =
