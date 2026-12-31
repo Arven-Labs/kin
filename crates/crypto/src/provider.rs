@@ -145,6 +145,23 @@ impl Provider {
             .map_err(Error::storage)
     }
 
+    /// Lê `value` de `kin_meta` só quando o valor guardado é **BLOB**; linha com outro tipo SQL (`TEXT`,
+    /// `INTEGER`, ...) devolve `Ok(None)` (valor ilegível para quem espera bytes), não erro. Erro do SQLite
+    /// continua `Error::Storage`. Serve a quem trata tipo errado como "sem valor" (P31 t, hora do pedido).
+    pub(crate) fn meta_if_blob(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        let value: Option<rusqlite::types::Value> = self
+            .conn
+            .query_row("SELECT value FROM kin_meta WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(Error::storage)?;
+        Ok(match value {
+            Some(rusqlite::types::Value::Blob(bytes)) => Some(bytes),
+            _ => None,
+        })
+    }
+
     pub(crate) fn set_meta(&self, key: &str, value: &[u8]) -> Result<(), Error> {
         self.conn
             .execute(
