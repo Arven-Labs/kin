@@ -311,7 +311,7 @@ pub fn files_state(dir: &Path) -> Result<FilesState, Box<dyn std::error::Error>>
     // P31 (ab)/(ac): `primary.id` decide o modo pareado antes das chaves; sem `device.key` o diretório
     // não é novo (não pede senha nem tenta criar chave) e chave proibida é recusada antes de qualquer
     // orientação sobre `--protect`.
-    if present(&dir.join(crate::pair::PRIMARY_ID_FILE))? {
+    if dir.join(crate::pair::PRIMARY_ID_FILE).exists() {
         for name in PAIRED_FORBIDDEN_KEYS {
             if present(&dir.join(name))? {
                 return Ok(FilesState::PairedWithForbiddenKey(name));
