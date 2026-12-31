@@ -424,6 +424,18 @@ pub fn accept(
     let certificate = certificate_from_link(certificate_link)?;
     let device =
         DeviceKey::load_with(&dir.join("device.key"), passphrase).map_err(|e| e.to_string())?;
+    // P31 (aa): sem `mls.sqlite` não há pedido pendente; recusa antes de `open_db_key` (que criaria
+    // `db.key`) e de `PendingDevice::open` (que criaria o banco com signer), com o mesmo texto do
+    // `NotPending` que `install_certificate_at` daria depois. `metadata` segue link: link pendurado
+    // também conta como ausente; erro de leitura que não é `NotFound` (ELOOP) vira erro com o caminho.
+    let pending_db = dir.join("mls.sqlite");
+    match std::fs::metadata(&pending_db) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(kin_crypto::Error::NotPending.to_string());
+        }
+        Err(e) => return Err(format!("ler {}: {e}", pending_db.display())),
+    }
     let db_key = crate::keys::open_db_key(dir, passphrase, false, KdfParams::DEFAULT)
         .map_err(|e| e.to_string())?;
     let pending =
@@ -567,6 +579,20 @@ mod tests {
 
     fn ask(dir: &Path, identity: &IdentityId, now: u64) -> Result<RequestShown, String> {
         request(dir, identity, Some(PASS), KdfParams::MIN, now)
+    }
+
+    fn dir_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("listar o diretório de teste")
+            .map(|e| {
+                e.expect("entrada do diretório de teste")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
     }
 
     /// O intruso certifica o pedido interceptado digitando o SAS calculado com a **identidade dele**
@@ -1451,6 +1477,113 @@ mod tests {
         let new = dir.path().join("new");
         std::fs::remove_file(new.join(PRIMARY_ID_FILE)).unwrap();
         assert!(accept(&new, &link, Some(PASS), NOW).is_err());
+    }
+
+    /// P31 (aa): `accept` sem o arquivo `mls.sqlite` recusa com o texto de `NotPending` e não cria
+    /// `mls.sqlite` (com signer) nem `db.key` (antes abria o banco e gravava a chave dos bancos, e só
+    /// então recusava em `install_certificate_at`). Com credencial de senha incompatível com o
+    /// `device.key`, esse erro vence.
+    #[test]
+    fn accept_without_a_pending_database_refuses_without_creating_it_or_db_key() {
+        let mut errados = Vec::new();
+        for passphrase in [Some(PASS), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let (primary, identity) = primary_in(dir.path());
+            let new = dir.path().join("new");
+            let shown = request(&new, &identity, passphrase, KdfParams::MIN, NOW).unwrap();
+            let link = answer(&primary, &shown.link, &shown.sas, NOW).unwrap();
+            // Sem o banco pendente: ficam só `primary.id` e `device.key`.
+            std::fs::remove_file(new.join("mls.sqlite")).unwrap();
+            let _ = std::fs::remove_file(new.join(crate::keys::DB_KEY_FILE));
+            let before = dir_names(&new);
+            assert_eq!(
+                before,
+                vec!["device.key".to_string(), "primary.id".to_string()],
+                "premissa"
+            );
+            assert!(!new.join("mls.sqlite").exists() && !new.join("db.key").exists());
+
+            let err = accept(&new, &link, Some(b"senha errada"), NOW).unwrap_err();
+            if err == "não há pedido de pareamento pendente neste banco"
+                || !err.contains("senha")
+                || dir_names(&new) != before
+            {
+                errados.push(format!(
+                    "passphrase={passphrase:?}: senha errada deu {err:?}, nomes {:?}",
+                    dir_names(&new)
+                ));
+            }
+
+            let err = accept(&new, &link, passphrase, NOW).unwrap_err();
+            if err != "não há pedido de pareamento pendente neste banco"
+                || dir_names(&new) != before
+            {
+                errados.push(format!(
+                    "passphrase={passphrase:?}: deu {err:?}, nomes {:?}",
+                    dir_names(&new)
+                ));
+            }
+        }
+        assert!(errados.is_empty(), "{errados:#?}");
+    }
+
+    /// P31 (aa): `mls.sqlite` como link pendurado conta como ausente (`metadata` segue link): recusa
+    /// com `NotPending`, sem `db.key` e sem criar o alvo do link.
+    #[cfg(unix)]
+    #[test]
+    fn accept_with_a_dangling_mls_sqlite_symlink_refuses_without_creating_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let (primary, identity) = primary_in(dir.path());
+        let new = dir.path().join("new");
+        let shown = ask(&new, &identity, NOW).unwrap();
+        let link = answer(&primary, &shown.link, &shown.sas, NOW).unwrap();
+        std::fs::remove_file(new.join("mls.sqlite")).unwrap();
+        let _ = std::fs::remove_file(new.join(crate::keys::DB_KEY_FILE));
+        let target = new.join("alvo-ausente.sqlite");
+        std::os::unix::fs::symlink(&target, new.join("mls.sqlite")).unwrap();
+        let before = dir_names(&new);
+        assert_eq!(
+            before,
+            vec![
+                "device.key".to_string(),
+                "mls.sqlite".to_string(),
+                "primary.id".to_string()
+            ],
+            "premissa"
+        );
+
+        let err = accept(&new, &link, Some(PASS), NOW).unwrap_err();
+
+        assert_eq!(err, "não há pedido de pareamento pendente neste banco");
+        assert_eq!(dir_names(&new), before);
+        assert!(!target.exists(), "criou o alvo do link pendurado");
+        assert!(!new.join("db.key").exists());
+    }
+
+    /// P31 (aa): erro de `metadata` que não é `NotFound` (link em ciclo, `ELOOP`) vira erro de leitura
+    /// com o caminho, não `NotPending`; não cria `db.key`.
+    #[cfg(unix)]
+    #[test]
+    fn accept_with_an_mls_sqlite_symlink_loop_is_a_read_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (primary, identity) = primary_in(dir.path());
+        let new = dir.path().join("new");
+        let shown = ask(&new, &identity, NOW).unwrap();
+        let link = answer(&primary, &shown.link, &shown.sas, NOW).unwrap();
+        std::fs::remove_file(new.join("mls.sqlite")).unwrap();
+        let _ = std::fs::remove_file(new.join(crate::keys::DB_KEY_FILE));
+        let path = new.join("mls.sqlite");
+        let other = new.join("outro");
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        std::os::unix::fs::symlink(&path, &other).unwrap();
+        let before = dir_names(&new);
+
+        let err = accept(&new, &link, Some(PASS), NOW).unwrap_err();
+
+        assert!(err.contains("ler ") && err.contains("mls.sqlite"), "{err}");
+        assert_ne!(err, "não há pedido de pareamento pendente neste banco");
+        assert_eq!(dir_names(&new), before);
+        assert!(!new.join("db.key").exists());
     }
 
     #[test]
