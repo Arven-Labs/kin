@@ -569,6 +569,15 @@ mod tests {
         request(dir, identity, Some(PASS), KdfParams::MIN, now)
     }
 
+    fn dir_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     /// O intruso certifica o pedido interceptado digitando o SAS calculado com a **identidade dele**
     /// (com o SAS da identidade verdadeira o próprio `answer` recusa: o SAS cobre a identidade).
     fn forge(intruder: &AuthorityIdentity, shown: &RequestShown) -> String {
@@ -1451,6 +1460,39 @@ mod tests {
         let new = dir.path().join("new");
         std::fs::remove_file(new.join(PRIMARY_ID_FILE)).unwrap();
         assert!(accept(&new, &link, Some(PASS), NOW).is_err());
+    }
+
+    /// P31 (aa): `accept` sem pedido pendente (sem `mls.sqlite`) recusa com o texto de `NotPending`
+    /// e não cria `mls.sqlite` (com signer) nem `db.key` (antes abria o banco e gravava a chave dos
+    /// bancos, e só então recusava em `install_certificate_at`).
+    #[test]
+    fn accept_without_a_pending_database_refuses_without_creating_it_or_db_key() {
+        for passphrase in [Some(PASS), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let (primary, identity) = primary_in(dir.path());
+            let new = dir.path().join("new");
+            let shown = request(&new, &identity, passphrase, KdfParams::MIN, NOW).unwrap();
+            let link = answer(&primary, &shown.link, &shown.sas, NOW).unwrap();
+            // Sem o banco pendente: ficam só `primary.id` e `device.key`.
+            std::fs::remove_file(new.join("mls.sqlite")).unwrap();
+            let _ = std::fs::remove_file(new.join(crate::keys::DB_KEY_FILE));
+            let before = dir_names(&new);
+            assert_eq!(
+                before,
+                vec!["device.key".to_string(), "primary.id".to_string()],
+                "premissa"
+            );
+            assert!(!new.join("mls.sqlite").exists() && !new.join("db.key").exists());
+
+            let err = accept(&new, &link, passphrase, NOW).unwrap_err();
+
+            assert_eq!(err, "não há pedido de pareamento pendente neste banco");
+            assert_eq!(
+                dir_names(&new),
+                before,
+                "passphrase={passphrase:?}: criou arquivo na recusa"
+            );
+        }
     }
 
     #[test]
