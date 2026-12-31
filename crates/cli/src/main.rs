@@ -514,6 +514,27 @@ fn chat_open_refusal(error: &Error) -> bool {
     )
 }
 
+/// P31 (ab): o banco de um device pareado não tem certificado instalado (`Error::NotPaired`). O erro
+/// próprio dá o caminho de saída (`kin pair accept`) e `Debug` é o texto (o `main` devolve `Result` e o
+/// `Termination` imprime com `Debug`), em vez de `Crypto(NotPaired)`.
+struct PairedCertificateMissing;
+
+const PAIRED_CERTIFICATE_MISSING: &str = "device pareado ainda sem certificado instalado: rode `kin pair accept` com o certificado que o primário devolveu (se não houver pedido pendente neste banco, peça de novo com `kin pair request`)";
+
+impl std::fmt::Display for PairedCertificateMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(PAIRED_CERTIFICATE_MISSING)
+    }
+}
+
+impl std::fmt::Debug for PairedCertificateMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for PairedCertificateMissing {}
+
 /// Abre o `Chat` e confere o emissor do certificado em uso. Numa recusa, apaga os arquivos de chave
 /// criados por esta execução e ainda não usados pelo estado (P31 (e)); um arquivo preexistente fica.
 /// A checagem de emissor fica dentro do guard como defesa em profundidade, embora com um `device.key`
@@ -539,6 +560,11 @@ fn open_chat(
         Err(error) => {
             if !chat_open_refusal(&error) {
                 created_keys_guard.keep();
+            }
+            if matches!(identity, keys::LocalIdentity::Paired(_))
+                && matches!(&error, Error::Crypto(kin_crypto::Error::NotPaired))
+            {
+                return Err(Box::new(PairedCertificateMissing));
             }
             return Err(error.into());
         }
@@ -3147,6 +3173,9 @@ mod tests {
         );
     }
 
+    /// Texto do P31 (ab), em cópia própria do teste (mudar a produção sem querer derruba o teste).
+    const PAIRED_CERTIFICATE_MISSING_TEXT: &str = "device pareado ainda sem certificado instalado: rode `kin pair accept` com o certificado que o primário devolveu (se não houver pedido pendente neste banco, peça de novo com `kin pair request`)";
+
     #[test]
     fn a_refused_open_paired_keeps_the_paired_device_key() {
         let dir = tempfile::tempdir().unwrap();
@@ -3187,12 +3216,11 @@ mod tests {
         .map(|_| ())
         .unwrap_err();
 
-        assert!(
-            matches!(
-                err.downcast_ref::<Error>(),
-                Some(Error::Crypto(kin_crypto::Error::NotPaired))
-            ),
-            "erro inesperado: {err}"
+        assert_eq!(err.to_string(), PAIRED_CERTIFICATE_MISSING_TEXT);
+        assert_eq!(
+            format!("{err:?}"),
+            PAIRED_CERTIFICATE_MISSING_TEXT,
+            "Debug tem de imprimir o texto"
         );
         assert_eq!(
             std::fs::read(dir.path().join("device.key")).unwrap(),
@@ -3277,11 +3305,10 @@ mod tests {
         .map(|_| ())
         .unwrap_err();
 
-        let expected = "device pareado ainda sem certificado instalado: rode `kin pair accept` com o certificado que o primário devolveu (se não houver pedido pendente neste banco, peça de novo com `kin pair request`)";
-        assert_eq!(err.to_string(), expected);
+        assert_eq!(err.to_string(), PAIRED_CERTIFICATE_MISSING_TEXT);
         assert_eq!(
             format!("{err:?}"),
-            expected,
+            PAIRED_CERTIFICATE_MISSING_TEXT,
             "Debug tem de imprimir o texto"
         );
     }

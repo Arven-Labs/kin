@@ -170,6 +170,25 @@ pub enum FilesState {
     Plain,
     /// Um cifrado e outro em claro.
     Mixed,
+    /// P31 (ab): há `primary.id` (device pareado) mas falta `device.key`; não é diretório novo.
+    PairedWithoutDeviceKey,
+    /// P31 (ac): há `primary.id` junto de uma chave que um pareado não guarda (`identity.key`,
+    /// `authority.key` ou `authority.cert`).
+    PairedWithForbiddenKey(&'static str),
+}
+
+/// P31 (ab): `primary.id` presente e `device.key` ausente; a mesma mensagem de `paired_device` e `decide`.
+const PAIRED_WITHOUT_DEVICE_KEY: &str = "device pareado sem device.key: restaure-o do backup ou pareie de novo num --data-dir novo (`kin pair request`)";
+
+/// Chaves que um device pareado não guarda (P31 (ac)), na mesma ordem de checagem de `files_state` e
+/// `paired_device`.
+const PAIRED_FORBIDDEN_KEYS: [&str; 3] = ["identity.key", AUTHORITY_KEY_FILE, AUTHORITY_CERT_FILE];
+
+/// Mensagem única de `files_state`/`decide` e `paired_device` para chave proibida junto de `primary.id`.
+fn paired_with_forbidden_key(name: &str) -> String {
+    format!(
+        "este --data-dir tem {name} e primary.id: um device pareado não guarda a mestra nem a autoridade; leve {name} para fora"
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,6 +218,14 @@ pub enum Access {
 
 /// Decisão pura: dado o pedido, o estado dos arquivos e se há terminal, o que fazer (ou por que recusar).
 pub fn decide(opts: &KeyOptions, state: FilesState, tty: bool) -> Result<Access, String> {
+    // P31 (ab)/(ac): o modo pareado (`primary.id`) recusa antes de qualquer decisão de senha/`--protect`:
+    // sem `device.key` não é diretório novo; chave de mestra/autoridade junto do `primary.id` não vira
+    // orientação sobre `--protect`.
+    match state {
+        FilesState::PairedWithoutDeviceKey => return Err(PAIRED_WITHOUT_DEVICE_KEY.into()),
+        FilesState::PairedWithForbiddenKey(name) => return Err(paired_with_forbidden_key(name)),
+        _ => {}
+    }
     // `--keyring` (P13, ADR 0047) só lê a senha de chaves já cifradas; não cria nem migra nada.
     if opts.keyring {
         if opts.no_passphrase || opts.passphrase_file.is_some() || opts.protect {
@@ -220,6 +247,9 @@ pub fn decide(opts: &KeyOptions, state: FilesState, tty: bool) -> Result<Access,
                 "--keyring: há chave em claro neste --data-dir; rode uma vez com --protect (senha por prompt ou arquivo) e depois `kin keyring save`"
                     .into(),
             ),
+            FilesState::PairedWithoutDeviceKey | FilesState::PairedWithForbiddenKey(_) => {
+                unreachable!("estados pareados inválidos são recusados no início de decide")
+            }
         };
     }
     if opts.no_passphrase {
@@ -234,6 +264,9 @@ pub fn decide(opts: &KeyOptions, state: FilesState, tty: bool) -> Result<Access,
                 Err("as chaves estão cifradas: informe a senha (sem --no-passphrase)".into())
             }
             FilesState::New | FilesState::Plain => Ok(Access::Plain(PlainReason::Explicit)),
+            FilesState::PairedWithoutDeviceKey | FilesState::PairedWithForbiddenKey(_) => {
+                unreachable!("estados pareados inválidos são recusados no início de decide")
+            }
         };
     }
     match (state, opts.protect) {
@@ -271,8 +304,28 @@ pub fn decide(opts: &KeyOptions, state: FilesState, tty: bool) -> Result<Access,
     })
 }
 
-/// Estado dos arquivos de chave em `dir` (só os que existem).
+/// Estado dos arquivos de chave em `dir` (só os que existem). Com `primary.id` (device pareado), o
+/// pareado decide o modo: chave de mestra/autoridade é estado inválido e só `device.key` pode existir.
 pub fn files_state(dir: &Path) -> Result<FilesState, Box<dyn std::error::Error>> {
+    // P31 (ab)/(ac): `primary.id` decide o modo pareado antes das chaves; sem `device.key` o diretório
+    // não é novo (não pede senha nem tenta criar chave) e chave proibida é recusada antes de qualquer
+    // orientação sobre `--protect`.
+    if present(&dir.join(crate::pair::PRIMARY_ID_FILE))? {
+        for name in PAIRED_FORBIDDEN_KEYS {
+            if present(&dir.join(name))? {
+                return Ok(FilesState::PairedWithForbiddenKey(name));
+            }
+        }
+        let device = dir.join("device.key");
+        if !present(&device)? {
+            return Ok(FilesState::PairedWithoutDeviceKey);
+        }
+        return Ok(if kin_identity::key_file_is_sealed(&device)? {
+            FilesState::Sealed
+        } else {
+            FilesState::Plain
+        });
+    }
     let mut sealed = Vec::new();
     // O `authority.key` do primário (P30 2b) conta como os outros: cifrado = pedir a senha uma vez.
     for name in ["identity.key", AUTHORITY_KEY_FILE, "device.key"] {
@@ -1077,12 +1130,9 @@ fn paired_device(
     protect: bool,
     params: KdfParams,
 ) -> Result<(kin_identity::IdentityId, DeviceKey), Box<dyn std::error::Error>> {
-    for name in ["identity.key", AUTHORITY_KEY_FILE, AUTHORITY_CERT_FILE] {
+    for name in PAIRED_FORBIDDEN_KEYS {
         if present(&dir.join(name))? {
-            return Err(format!(
-                "este --data-dir tem {name} e primary.id: um device pareado não guarda a mestra nem a autoridade; leve {name} para fora"
-            )
-            .into());
+            return Err(paired_with_forbidden_key(name).into());
         }
     }
     // A identidade esperada vem do arquivo (fora do banco); `Chat::open_paired` a confere contra o
@@ -1092,10 +1142,7 @@ fn paired_device(
     // Nunca cria chave: sem `device.key` o pareamento está incompleto (ou o arquivo foi perdido).
     let device_path = dir.join("device.key");
     if !present(&device_path)? {
-        return Err(
-            "device pareado sem device.key: restaure-o do backup ou pareie de novo num --data-dir novo (`kin pair request`)"
-                .into(),
-        );
+        return Err(PAIRED_WITHOUT_DEVICE_KEY.into());
     }
     if protect {
         let pass = passphrase.ok_or("--protect exige uma senha")?;
@@ -2818,7 +2865,14 @@ mod tests {
         // mestra, autoridade ou certificado de autoridade no mesmo diretório
         for name in ["identity.key", AUTHORITY_KEY_FILE, AUTHORITY_CERT_FILE] {
             std::fs::write(dir.join(name), b"x").unwrap();
-            assert!(paired_load(&dir).is_err(), "aceitou com {name}");
+            let err = paired_load(&dir).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "este --data-dir tem {name} e primary.id: um device pareado não guarda a mestra nem a autoridade; leve {name} para fora"
+                ),
+                "aceitou com {name}"
+            );
             std::fs::remove_file(dir.join(name)).unwrap();
         }
         // senha errada
@@ -2832,7 +2886,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (dir, _, _) = paired_dir(root.path());
         std::fs::remove_file(dev_path(&dir)).unwrap();
-        assert!(paired_load(&dir).is_err());
+        let err = paired_load(&dir).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "device pareado sem device.key: restaure-o do backup ou pareie de novo num --data-dir novo (`kin pair request`)"
+        );
         assert!(!dev_path(&dir).exists(), "criou device.key");
         assert!(!id_path(&dir).exists());
     }
