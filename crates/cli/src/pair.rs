@@ -212,7 +212,7 @@ pub(crate) fn read_primary_id(dir: &Path) -> Result<Option<IdentityId>, String> 
     // antigo) ANTES de abrir, porque um FIFO sem escritor bloqueia no `File::open`. O `file.metadata()`
     // depois do open repete a checagem. Limite: a troca do caminho entre as duas chamadas ainda pode
     // abrir um FIFO (fechar essa janela pediria `O_NONBLOCK`, e uma dependência nova).
-    let metadata = match std::fs::metadata(&path) {
+    let metadata = match std::fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("ler {shown}: {e}")),
