@@ -159,7 +159,7 @@ impl Provider {
             .map_err(Error::storage)?;
         Ok(match value {
             Some(rusqlite::types::Value::Blob(bytes)) => Some(bytes),
-            _ => None,
+            _ => Some(Vec::new()),
         })
     }
 
