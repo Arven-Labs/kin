@@ -178,7 +178,7 @@ pub enum FilesState {
 }
 
 /// P31 (ab): `primary.id` presente e `device.key` ausente; a mesma mensagem de `paired_device` e `decide`.
-const PAIRED_WITHOUT_DEVICE_KEY: &str = "device pareado sem device.key: restaure-o do backup ou pareie de novo num --data-dir novo (`kin pair request`)";
+const PAIRED_WITHOUT_DEVICE_KEY: &str = "device pareado sem device.key: restaure-o do backup ou pareie de novo num --data-dir novo (`kin pair answer`)";
 
 /// Chaves que um device pareado não guarda (P31 (ac)), na mesma ordem de checagem de `files_state` e
 /// `paired_device`.
