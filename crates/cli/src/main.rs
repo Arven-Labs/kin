@@ -562,7 +562,7 @@ fn open_chat(
                 created_keys_guard.keep();
             }
             if matches!(identity, keys::LocalIdentity::Paired(_))
-                && matches!(&error, Error::Crypto(kin_crypto::Error::NotPaired))
+                && matches!(&error, Error::Crypto(kin_crypto::Error::IdentityMismatch))
             {
                 return Err(Box::new(PairedCertificateMissing));
             }
