@@ -2175,6 +2175,92 @@ mod tests {
         assert_eq!(files_state(plain.path()).unwrap(), FilesState::Plain);
     }
 
+    /// P31 (ab): `primary.id` decide o modo pareado; sem `device.key` não é diretório novo e o `decide`
+    /// recusa antes de qualquer prompt ou leitura de senha (com qualquer combinação de opções).
+    #[test]
+    fn a_paired_directory_without_device_key_is_refused_before_any_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(crate::pair::PRIMARY_ID_FILE),
+            StandaloneIdentity::generate().id().to_base58(),
+        )
+        .unwrap();
+        let state = files_state(dir.path()).unwrap();
+        assert_ne!(
+            state,
+            FilesState::New,
+            "pareado sem device.key não pode parecer diretório novo"
+        );
+        let expected = "device pareado sem device.key: restaure-o do backup ou pareie de novo num --data-dir novo (`kin pair request`)";
+        for key_opts in [
+            opts(None, false, false),
+            opts(Some("/s"), false, false),
+            opts(None, true, false),
+            opts(None, false, true),
+            keyring_opts(),
+        ] {
+            for tty in [false, true] {
+                let err = decide(&key_opts, state, tty).unwrap_err();
+                assert_eq!(err, expected, "opts={key_opts:?} tty={tty}");
+            }
+        }
+    }
+
+    /// P31 (ac): `identity.key`/`authority.key`/`authority.cert` junto de `primary.id` é estado de pareado
+    /// inválido; a recusa é a do pareado antes de qualquer orientação de `--protect` ou fonte de senha.
+    #[test]
+    fn a_paired_directory_with_a_foreign_key_is_refused_as_paired_before_protect() {
+        for name in ["identity.key", AUTHORITY_KEY_FILE, AUTHORITY_CERT_FILE] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::write(
+                root.join(crate::pair::PRIMARY_ID_FILE),
+                StandaloneIdentity::generate().id().to_base58(),
+            )
+            .unwrap();
+            DeviceKey::generate()
+                .save_sealed(&dev_path(root), PASS, KdfParams::MIN)
+                .unwrap();
+            // `device.key` selado + chave em claro dá `Mixed` hoje; a chave proibida é o
+            // problema real (não "rode --protect").
+            std::fs::write(root.join(name), b"conteudo da chave proibida").unwrap();
+            let before = names(root);
+            let state = files_state(root).unwrap();
+            let expected = format!(
+                "este --data-dir tem {name} e primary.id: um device pareado não guarda a mestra nem a autoridade; leve {name} para fora"
+            );
+            for protect in [false, true] {
+                for tty in [false, true] {
+                    let err = decide(&opts(None, false, protect), state, tty).unwrap_err();
+                    assert_eq!(err, expected, "name={name} protect={protect} tty={tty}");
+                }
+            }
+            let err = decide(&keyring_opts(), state, true).unwrap_err();
+            assert_eq!(err, expected, "name={name} keyring");
+            assert_eq!(names(root), before, "decidiu com efeito colateral");
+        }
+    }
+
+    /// Controle: um pareado válido (só `primary.id` + `device.key`) continua decidindo pelo estado do
+    /// `device.key` (em claro/selado), sem herdar as recusas dos estados inválidos.
+    #[test]
+    fn a_paired_directory_with_only_device_key_keeps_the_plain_or_sealed_state() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(crate::pair::PRIMARY_ID_FILE),
+            StandaloneIdentity::generate().id().to_base58(),
+        )
+        .unwrap();
+        std::fs::write(
+            dev_path(dir.path()),
+            DeviceKey::generate().to_bytes().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(files_state(dir.path()).unwrap(), FilesState::Plain);
+        DeviceKey::protect(&dev_path(dir.path()), PASS, KdfParams::MIN).unwrap();
+        assert_eq!(files_state(dir.path()).unwrap(), FilesState::Sealed);
+    }
+
     #[test]
     fn load_creates_sealed_keys_that_reopen_with_the_same_passphrase() {
         let dir = tempfile::tempdir().unwrap();

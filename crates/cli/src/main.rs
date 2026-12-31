@@ -3200,6 +3200,92 @@ mod tests {
         );
     }
 
+    /// P31 (ab): pareado sem `device.key` recusa antes de ler o arquivo de senha (sem prompt duplo).
+    #[test]
+    fn open_keys_refuses_a_paired_directory_without_device_key_before_reading_the_passphrase_file()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(pair::PRIMARY_ID_FILE),
+            StandaloneIdentity::generate().id().to_base58(),
+        )
+        .unwrap();
+        let missing_pass = dir.path().join("nao-existe.txt");
+        let args = parse(
+            &[
+                "--data-dir",
+                dir.path().to_str().unwrap(),
+                "--passphrase-file",
+                missing_pass.to_str().unwrap(),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let err = open_keys(&args, FAST)
+            .err()
+            .expect("pareado sem device.key devia recusar");
+
+        let expected = "device pareado sem device.key: restaure-o do backup ou pareie de novo num --data-dir novo (`kin pair request`)";
+        assert_eq!(err.to_string(), expected);
+        assert!(!err.to_string().contains("arquivo de senha"), "{err}");
+    }
+
+    /// P31 (ab): diretório pendente (request feito, certificado ainda não instalado) nomeia o comando
+    /// que falta, em vez de `Crypto(NotPaired)`; o `Termination` imprime `Debug`, então `Debug` é o texto.
+    #[test]
+    fn opening_a_pending_paired_directory_points_to_kin_pair_accept() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let pass = root.path().join("senha.txt");
+        std::fs::write(&pass, "senha de teste\n").unwrap();
+        std::fs::set_permissions(&pass, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let primary = root.path().join("primary");
+        let outcome = crate::cold::init(
+            &root.path().join("offline/master.key"),
+            &primary,
+            b"senha da mestra",
+            b"senha de teste",
+            FAST,
+            1_000,
+        )
+        .unwrap();
+        let pending = root.path().join("pending");
+        crate::pair::request(
+            &pending,
+            &outcome.identity,
+            Some(b"senha de teste"),
+            FAST,
+            1_000,
+        )
+        .unwrap();
+        let args = key_args(&pending, &pass, false, &[]);
+        let (identity, device, db_key, created, _) = open_keys(&args, FAST).unwrap();
+        assert!(
+            matches!(identity, Some(keys::LocalIdentity::Paired(_))),
+            "premissa: modo pareado"
+        );
+
+        let err = open_chat(
+            &pending,
+            identity.as_ref().unwrap(),
+            &device,
+            db_key.as_ref(),
+            chat_config(),
+            created,
+        )
+        .map(|_| ())
+        .unwrap_err();
+
+        let expected = "device pareado ainda sem certificado instalado: rode `kin pair accept` com o certificado que o primário devolveu (se não houver pedido pendente neste banco, peça de novo com `kin pair request`)";
+        assert_eq!(err.to_string(), expected);
+        assert_eq!(
+            format!("{err:?}"),
+            expected,
+            "Debug tem de imprimir o texto"
+        );
+    }
+
     #[test]
     fn a_refused_db_key_open_removes_the_device_key_it_created() {
         let (dir, pass) = data_dir_and_passphrase();
