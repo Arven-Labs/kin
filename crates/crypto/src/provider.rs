@@ -157,10 +157,10 @@ impl Provider {
             })
             .optional()
             .map_err(Error::storage)?;
-        Ok(match value {
-            Some(rusqlite::types::Value::Blob(bytes)) => Some(bytes),
-            _ => None,
-        })
+        match value {
+            Some(rusqlite::types::Value::Blob(bytes)) => Ok(Some(bytes)),
+            _ => Err(Error::storage("valor de kin_meta não é BLOB")),
+        }
     }
 
     pub(crate) fn set_meta(&self, key: &str, value: &[u8]) -> Result<(), Error> {
