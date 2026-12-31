@@ -2660,6 +2660,9 @@ impl Chat {
             {
                 return Ok(());
             }
+            if tracked {
+                self.key_packages_sent.entry(peer).or_insert(0);
+            }
             let kp = self.device.key_package()?;
             if tracked {
                 *self.key_packages_sent.entry(peer).or_insert(0) += 1;
