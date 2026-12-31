@@ -326,12 +326,6 @@ pub fn files_state(dir: &Path) -> Result<FilesState, Box<dyn std::error::Error>>
         if !present(&device)? {
             return Ok(FilesState::PairedWithoutDeviceKey);
         }
-        // P31 (ae): daqui o `decide` pode pedir senha/ler arquivo de senha; confere `primary.id` antes.
-        // Um link pendurado passa por `present` (symlink_metadata) e `read_primary_id` devolve `None`:
-        // mesmo erro do `paired_device`, mas antes do segredo.
-        if crate::pair::read_primary_id(dir)?.is_none() {
-            return Err(PRIMARY_ID_MISSING.into());
-        }
         return Ok(if kin_identity::key_file_is_sealed(&device)? {
             FilesState::Sealed
         } else {
