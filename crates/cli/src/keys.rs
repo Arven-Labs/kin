@@ -182,7 +182,7 @@ const PAIRED_WITHOUT_DEVICE_KEY: &str = "device pareado sem device.key: restaure
 
 /// P31 (ae): `primary.id` apareceu para `present` (symlink_metadata) mas `read_primary_id` devolveu
 /// `None` (link pendurado); mesma mensagem em `files_state` e `paired_device`.
-const PRIMARY_ID_MISSING: &str = "primary.id sumiu enquanto o diretório era aberto";
+const PRIMARY_ID_MISSING: &str = "primary.id ausente";
 
 /// Chaves que um device pareado não guarda (P31 (ac)), na mesma ordem de checagem de `files_state` e
 /// `paired_device`.
