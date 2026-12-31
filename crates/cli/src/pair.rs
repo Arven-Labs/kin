@@ -829,6 +829,34 @@ mod tests {
         assert!(ask(&as_dir, &identity, NOW).is_err());
     }
 
+    /// P31 (ae): `primary.id` como FIFO não pode travar `read_primary_id` (o `File::open` esperava um
+    /// escritor antes de conferir o tipo). Roda numa thread com prazo para o vermelho falhar por
+    /// asserção em vez de pendurar a suíte.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_primary_id_is_refused_without_hanging_read_primary_id() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join(PRIMARY_ID_FILE);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo devia rodar");
+        assert!(status.success(), "premissa: o FIFO foi criado");
+        let path = dir.path().to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _ = tx.send(read_primary_id(&path));
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("read_primary_id travou num primary.id que é FIFO");
+        let err = result.expect_err("FIFO não é arquivo regular");
+        assert_eq!(err, format!("{} não é um arquivo regular", fifo.display()));
+        reader.join().expect("a thread de read_primary_id caiu");
+    }
+
     #[test]
     fn a_link_with_an_inner_line_break_is_refused_with_a_message_that_says_so() {
         let dir = tempfile::tempdir().unwrap();

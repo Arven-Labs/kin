@@ -2315,6 +2315,37 @@ mod tests {
 
     /// Controle: um pareado válido (só `primary.id` + `device.key`) continua decidindo pelo estado do
     /// `device.key` (em claro/selado), sem herdar as recusas dos estados inválidos.
+    /// P31 (ae): com `device.key` presente, `files_state` confere `primary.id` antes de devolver
+    /// `Plain`/`Sealed` (o `decide` poderia pedir senha antes de `read_primary_id` falhar). Sem
+    /// `device.key`, o link pendurado continua `PairedWithoutDeviceKey` (recusa do `decide` antes do
+    /// prompt).
+    #[cfg(unix)]
+    #[test]
+    fn files_state_refuses_an_invalid_primary_id_when_device_key_is_present() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dev_path(dir.path()),
+            DeviceKey::generate().to_bytes().unwrap(),
+        )
+        .unwrap();
+        let primary = dir.path().join(crate::pair::PRIMARY_ID_FILE);
+        std::fs::write(&primary, "lixo").unwrap();
+        let err = files_state(dir.path()).unwrap_err().to_string();
+        assert!(
+            err.contains("primary.id") && err.contains("corrompido"),
+            "{err}"
+        );
+        std::fs::remove_file(&primary).unwrap();
+        std::os::unix::fs::symlink("nao-existe", &primary).unwrap();
+        let err = files_state(dir.path()).unwrap_err().to_string();
+        assert_eq!(err, "primary.id sumiu enquanto o diretório era aberto");
+        std::fs::remove_file(dev_path(dir.path())).unwrap();
+        assert_eq!(
+            files_state(dir.path()).unwrap(),
+            FilesState::PairedWithoutDeviceKey
+        );
+    }
+
     #[test]
     fn a_paired_directory_with_only_device_key_keeps_the_plain_or_sealed_state() {
         let dir = tempfile::tempdir().unwrap();
