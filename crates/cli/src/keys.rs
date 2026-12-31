@@ -1147,7 +1147,7 @@ fn paired_device(
     }
     if protect {
         let pass = passphrase.ok_or("--protect exige uma senha")?;
-        if !kin_identity::key_file_is_sealed(&device_path)? {
+        if kin_identity::key_file_is_sealed(&device_path)? {
             DeviceKey::protect(&device_path, pass, params)?;
         }
     }
