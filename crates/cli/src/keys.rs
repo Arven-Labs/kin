@@ -1138,8 +1138,7 @@ fn paired_device(
     }
     // A identidade esperada vem do arquivo (fora do banco); `Chat::open_paired` a confere contra o
     // certificado a cada abertura (ADR 0017).
-    let expected = crate::pair::read_primary_id(dir)?
-        .ok_or("primary.id sumiu enquanto o diretório era aberto")?;
+    let expected = crate::pair::read_primary_id(dir)?.ok_or("primary.id ausente")?;
     // Nunca cria chave: sem `device.key` o pareamento está incompleto (ou o arquivo foi perdido).
     let device_path = dir.join("device.key");
     if !present(&device_path)? {
