@@ -145,9 +145,10 @@ impl Provider {
             .map_err(Error::storage)
     }
 
-    /// Lê `value` de `kin_meta` só quando o valor guardado é **BLOB**; linha com outro tipo SQL (`TEXT`,
-    /// `INTEGER`, ...) devolve `Ok(None)` (valor ilegível para quem espera bytes), não erro. Erro do SQLite
-    /// continua `Error::Storage`. Serve a quem trata tipo errado como "sem valor" (P31 t, hora do pedido).
+    /// Lê `value` de `kin_meta` só quando o valor guardado é **BLOB**; linha ausente ou com outro tipo SQL
+    /// (`TEXT`, `INTEGER`, ...) devolve `Ok(None)` (valor ilegível para quem espera bytes), não erro. Erro do
+    /// SQLite continua `Error::Storage`. Serve a quem trata tipo errado como "sem valor" (P31 t, hora do
+    /// pedido).
     pub(crate) fn meta_if_blob(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
         let value: Option<rusqlite::types::Value> = self
             .conn
@@ -2358,6 +2359,34 @@ mod tests {
                 .unwrap()
                 .is_authority_regime(&id)
                 .unwrap()
+        );
+    }
+
+    /// P31 (t): `meta_if_blob` lê BLOB, devolve `None` para chave ausente ou tipo SQL diferente de BLOB
+    /// (`TEXT`/`INTEGER`) e mantém erro real do SQLite como `Error::Storage`.
+    #[test]
+    fn meta_if_blob_reads_only_blobs_and_propagates_storage_errors() {
+        let provider = Provider::open(None, None).unwrap();
+        provider.set_meta("k", b"abc").unwrap();
+        assert_eq!(provider.meta_if_blob("k").unwrap(), Some(b"abc".to_vec()));
+        assert_eq!(provider.meta_if_blob("ausente").unwrap(), None);
+
+        provider
+            .conn
+            .execute("UPDATE kin_meta SET value = ?1 WHERE key = 'k'", ["texto"])
+            .unwrap();
+        assert_eq!(provider.meta_if_blob("k").unwrap(), None);
+        provider
+            .conn
+            .execute("UPDATE kin_meta SET value = 123 WHERE key = 'k'", [])
+            .unwrap();
+        assert_eq!(provider.meta_if_blob("k").unwrap(), None);
+
+        provider.conn.execute("DROP TABLE kin_meta", []).unwrap();
+        let err = provider.meta_if_blob("k").unwrap_err();
+        assert!(
+            matches!(&err, Error::Storage(msg) if msg.contains("no such table")),
+            "{err:?}"
         );
     }
 }

@@ -51,7 +51,8 @@ fn get_meta(db: &Path, key: &str) -> Option<Vec<u8>> {
 }
 
 /// Grava um valor de tipo SQL escolhido (`TEXT`, `INTEGER`, ...) direto no banco, como quem edita o
-/// arquivo: a coluna é `BLOB`, mas tem afinidade `BLOB` (o SQLite não converte o tipo).
+/// arquivo: a coluna é declarada `BLOB` (afinidade `BLOB`, sem conversão), então o tipo SQL do valor fica o
+/// que foi gravado.
 fn set_meta_typed(db: &Path, key: &str, value: rusqlite::types::Value) {
     let conn = rusqlite::Connection::open(db).unwrap();
     conn.execute(
@@ -172,23 +173,26 @@ fn a_garbled_stored_time_counts_as_expired() {
 }
 
 /// P31 (t): `TEXT` no lugar do BLOB em `pair_requested_at` é hora ilegível, não erro de armazenamento.
+/// O texto tem 8 bytes que, lidos como u64 BE, dariam o próprio `now`: um mutante que aceite `TEXT` e
+/// converta os bytes em hora não expira por tamanho nem por valor.
 #[test]
 fn a_text_stored_time_counts_as_expired() {
     let (_dir, db, key, primary) = setup();
+    let timestamp = u64::from_be_bytes(*b"12345678");
     let pending = PendingDevice::open(&db, None).unwrap();
-    let request = pending.request_at(&key, T0).unwrap();
+    let request = pending.request_at(&key, timestamp).unwrap();
     drop(pending);
     set_meta_typed(
         &db,
         "pair_requested_at",
-        rusqlite::types::Value::Text("lixo".to_owned()),
+        rusqlite::types::Value::Text("12345678".to_owned()),
     );
     assert_eq!(stored_type(&db, "pair_requested_at"), "text");
     let cert = answer(&primary, &request);
 
     let result = PendingDevice::open(&db, None)
         .unwrap()
-        .install_certificate_at(&key, &cert, &primary.id(), T0)
+        .install_certificate_at(&key, &cert, &primary.id(), timestamp)
         .map(|_| ());
 
     let err = result.expect_err("um tipo SQL errado deveria contar como expirado");
@@ -225,16 +229,17 @@ fn an_integer_stored_time_counts_as_expired() {
 #[test]
 fn asking_again_renews_after_a_text_stored_time() {
     let (_dir, db, key, _primary) = setup();
+    let timestamp = u64::from_be_bytes(*b"12345678");
     let pending = PendingDevice::open(&db, None).unwrap();
-    let first = pending.request_at(&key, T0).unwrap();
+    let first = pending.request_at(&key, timestamp).unwrap();
     set_meta_typed(
         &db,
         "pair_requested_at",
-        rusqlite::types::Value::Text("lixo".to_owned()),
+        rusqlite::types::Value::Text("12345678".to_owned()),
     );
     assert_eq!(stored_type(&db, "pair_requested_at"), "text");
 
-    let renewed = pending.request_at(&key, T0 + 1);
+    let renewed = pending.request_at(&key, timestamp + 1);
 
     assert!(
         renewed.is_ok(),
@@ -245,7 +250,7 @@ fn asking_again_renews_after_a_text_stored_time() {
     renewed.verify().unwrap();
     assert_eq!(
         get_meta(&db, "pair_requested_at").unwrap(),
-        (T0 + 1).to_be_bytes()
+        (timestamp + 1).to_be_bytes()
     );
     assert_eq!(stored_type(&db, "pair_requested_at"), "blob");
 }
