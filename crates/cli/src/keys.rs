@@ -187,7 +187,7 @@ const PAIRED_FORBIDDEN_KEYS: [&str; 3] = ["identity.key", AUTHORITY_KEY_FILE, AU
 /// Mensagem única de `files_state`/`decide` e `paired_device` para chave proibida junto de `primary.id`.
 fn paired_with_forbidden_key(name: &str) -> String {
     format!(
-        "este --data-dir tem {name} e primary.id: um device pareado não guarda a mestra nem a autoridade; leve {name} para fora"
+        "este --data-dir tem {name} e primary.id: um device pareado não guarda a mestra nem a autoridade; apague {name}"
     )
 }
 
