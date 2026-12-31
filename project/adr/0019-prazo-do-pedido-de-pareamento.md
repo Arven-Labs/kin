@@ -42,8 +42,7 @@ assunto da fatia 4), então o prazo mora no device novo.
 ## O que não foi validado
 
 - `now_secs` com erro (relógio antes de 1970): não é testável sem injetar o relógio do sistema.
-- Valor de tipo SQLite inesperado (`TEXT`/`INTEGER`) em `pair_requested_at`: `meta()` pode devolver erro de armazenamento em vez de
-  "ausente"; só `discard_request` desbloqueia. Não verifiquei o `FromSql` do rusqlite fixado (P31).
+- Valor de tipo SQLite inesperado (`TEXT`/`INTEGER`) em `pair_requested_at`: **fechado na Sessão 122 (P31 t, PR #1147)** — `Provider::meta_if_blob` lê `rusqlite::types::Value` e só aceita `BLOB`; `TEXT`/`INTEGER`/ausente contam como hora ilegível/expirada (`is_expired`), mantendo erro real do SQLite como `Error::Storage`. Testes em `pairing_ttl.rs` e unitário de `meta_if_blob`; 4 mutações válidas. Outras chaves de `kin_meta` (`pair_request`, `device_certificate`, `signer_public`, `state_id`) seguem por `meta()` (tipo errado é `Storage`); `REAL`/`NULL` não testados.
 - Concorrência real entre processos; a conclusão sobre a corrida vem da leitura do compare-and-swap.
 
 ## Parecer do `security-auditor` e como foi tratado
@@ -54,7 +53,7 @@ Sem críticos e sem bypass por quem não escreve no arquivo do banco.
 |---|---|---|
 | 1: hora no futuro ou relógio falho deixa o pedido imortal | importante | **feito** (decisão do dono): tolerância de 300 s, `Error::Clock`; 4 testes falharam antes (run 43623210121) |
 | 2: `pair_requested_at` órfão depois de parear | sugestão | **feito**: apagada na transação de `finish_pairing`; teste falhou antes |
-| 3: hora com tipo SQLite inesperado não falha fechado | sugestão | **pendência** (P31), não verificado no rusqlite |
+| 3: hora com tipo SQLite inesperado não falha fechado | sugestão | **feito na Sessão 122 (PR #1147)**: conta como ilegível/expirada (`meta_if_blob`); erro real do SQLite segue `Storage`; ver P31 (t) e teste `meta_if_blob_reads_only_blobs_and_propagates_storage_errors` |
 | 4: pedido vencido com outra `device_key` é recriado em silêncio (antes: `DeviceMismatch`) | sugestão | **pendência** (P31); não é bypass, o pedido novo ainda exige o SAS |
 | 5: lacunas de teste | sugestão | **feito**: futuro, `u64::MAX`, hora órfã, `discard`, cert do pedido antigo |
 | 6: ADRs 0016 e 0017 diziam "TTL é da CLI" | sugestão | **feito**: linhas atualizadas |
