@@ -432,7 +432,7 @@ pub fn accept(
     match std::fs::metadata(&pending_db) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(kin_crypto::Error::NotPending.to_string());
+            return Err(kin_crypto::Error::AlreadyPaired.to_string());
         }
         Err(e) => return Err(format!("ler {}: {e}", pending_db.display())),
     }
