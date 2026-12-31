@@ -116,7 +116,7 @@ impl PendingDevice {
     /// P31 (t): valor de tipo SQL diferente de BLOB (`TEXT`, `INTEGER`, ...) em `pair_requested_at` conta
     /// como ilegível (expirado), não como erro de armazenamento.
     fn is_expired(&self, now: u64) -> Result<bool, Error> {
-        let Some(raw) = self.provider.meta_if_blob(META_REQUESTED_AT)? else {
+        let Some(raw) = self.provider.meta(META_REQUESTED_AT)? else {
             return Ok(true);
         };
         let Ok(bytes) = <[u8; 8]>::try_from(raw.as_slice()) else {
