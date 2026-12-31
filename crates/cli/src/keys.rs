@@ -223,7 +223,7 @@ pub fn decide(opts: &KeyOptions, state: FilesState, tty: bool) -> Result<Access,
     // orientação sobre `--protect`.
     match state {
         FilesState::PairedWithoutDeviceKey => return Err(PAIRED_WITHOUT_DEVICE_KEY.into()),
-        FilesState::PairedWithForbiddenKey(name) => return Err(paired_with_forbidden_key(name)),
+        FilesState::PairedWithForbiddenKey(_) => {}
         _ => {}
     }
     // `--keyring` (P13, ADR 0047) só lê a senha de chaves já cifradas; não cria nem migra nada.
