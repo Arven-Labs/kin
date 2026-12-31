@@ -1648,9 +1648,11 @@ mod tests {
     #[test]
     fn only_the_literal_dash_is_stdin() {
         assert!(is_stdin_path(Path::new("-")));
-        for path in ["-/", "-//", "-/.", "-x"] {
-            assert!(!is_stdin_path(Path::new(path)), "{path:?}");
-        }
+        let aceitos: Vec<_> = ["-/", "-//", "-/.", "-x"]
+            .into_iter()
+            .filter(|path| is_stdin_path(Path::new(path)))
+            .collect();
+        assert!(aceitos.is_empty(), "{aceitos:?}");
     }
 
     /// P31 (y): o caminho do link de pareamento é aberto como `Path`, sem `to_string_lossy` (que
