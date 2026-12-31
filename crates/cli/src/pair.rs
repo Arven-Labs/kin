@@ -431,10 +431,7 @@ pub fn accept(
     let pending_db = dir.join("mls.sqlite");
     match std::fs::metadata(&pending_db) {
         Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(kin_crypto::Error::NotPending.to_string());
-        }
-        Err(e) => return Err(format!("ler {}: {e}", pending_db.display())),
+        Err(_) => return Err(kin_crypto::Error::NotPending.to_string()),
     }
     let db_key = crate::keys::open_db_key(dir, passphrase, false, KdfParams::DEFAULT)
         .map_err(|e| e.to_string())?;
