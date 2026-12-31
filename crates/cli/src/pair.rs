@@ -472,7 +472,7 @@ fn secret(
 
 /// Executa o subcomando (senhas e terminal ficam aqui; a lógica está nas funções acima).
 pub fn run(command: PairCommand) -> Result<(), String> {
-    let read_link = |source: &str| crate::read_pair_link(source).map_err(|e| e.to_string());
+    let read_link = |source: &Path| crate::read_pair_link(source).map_err(|e| e.to_string());
     match command {
         PairCommand::Request {
             data_dir,
@@ -507,7 +507,7 @@ pub fn run(command: PairCommand) -> Result<(), String> {
             request,
             passphrase_file,
         } => {
-            let link = read_link(&request.to_string_lossy())?;
+            let link = read_link(&request)?;
             let pass = secret(passphrase_file, "senha da autoridade", false)?;
             let primary = crate::keys::load_primary_identity(&data_dir, Some(pass.as_slice()))
                 .map_err(|e| e.to_string())?;
@@ -524,7 +524,7 @@ pub fn run(command: PairCommand) -> Result<(), String> {
             certificate,
             passphrase_file,
         } => {
-            let link = read_link(&certificate)?;
+            let link = read_link(Path::new(&certificate))?;
             let pass = secret(passphrase_file, "senha do device", false)?;
             let identity = accept(&data_dir, &link, Some(pass.as_slice()), now_secs()?)?;
             println!(

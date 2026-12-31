@@ -623,14 +623,14 @@ fn prompt_passphrase(
 /// Lê o link de pareamento de um arquivo ou do stdin (`-`, até o EOF: o chat do mesmo processo não
 /// recebe mais linhas). Teto de 4 KiB (o link tem ~100 caracteres) contra arquivo gigante ou
 /// `/dev/zero`.
-fn read_pair_link(source: &str) -> Result<String, Box<dyn std::error::Error>> {
+fn read_pair_link(source: &Path) -> Result<String, Box<dyn std::error::Error>> {
     use std::io::Read as _;
     const LIMIT: u64 = 4096;
     let mut text = String::new();
-    let read = if source == "-" {
+    let read = if source == Path::new("-") {
         std::io::stdin().take(LIMIT).read_to_string(&mut text)?
     } else {
-        std::fs::File::open(source)?
+        std::fs::File::open(source.to_string_lossy().as_ref())?
             .take(LIMIT)
             .read_to_string(&mut text)?
     };
@@ -1635,6 +1635,18 @@ mod tests {
 
     fn parse(argv: &[&str], env: Option<&str>) -> Result<Args, String> {
         parse_from(argv.iter().map(|s| s.to_string()), env.map(str::to_string))
+    }
+
+    /// P31 (y): o caminho do link de pareamento é aberto como `Path`, sem `to_string_lossy` (que
+    /// trocaria os bytes inválidos por U+FFFD e abriria outro arquivo ou falharia com ENOENT).
+    #[cfg(unix)]
+    #[test]
+    fn read_pair_link_opens_a_non_utf8_path_without_lossy_conversion() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(std::ffi::OsStr::from_bytes(b"link-\xff"));
+        std::fs::write(&path, "kin://pair-request/abc").unwrap();
+        assert_eq!(read_pair_link(&path).unwrap(), "kin://pair-request/abc");
     }
 
     // ---- convite com token de uso único (P18, ADR 0039) ----
