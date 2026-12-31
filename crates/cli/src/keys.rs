@@ -305,7 +305,8 @@ pub fn decide(opts: &KeyOptions, state: FilesState, tty: bool) -> Result<Access,
 }
 
 /// Estado dos arquivos de chave em `dir` (só os que existem). Com `primary.id` (device pareado), o
-/// pareado decide o modo: chave de mestra/autoridade é estado inválido e só `device.key` pode existir.
+/// pareado decide o modo: chave de mestra/autoridade é estado inválido e, entre as chaves, só
+/// `device.key` pode existir.
 pub fn files_state(dir: &Path) -> Result<FilesState, Box<dyn std::error::Error>> {
     // P31 (ab)/(ac): `primary.id` decide o modo pareado antes das chaves; sem `device.key` o diretório
     // não é novo (não pede senha nem tenta criar chave) e chave proibida é recusada antes de qualquer
@@ -2286,6 +2287,30 @@ mod tests {
             assert_eq!(err, expected, "name={name} keyring");
             assert_eq!(names(root), before, "decidiu com efeito colateral");
         }
+    }
+
+    /// P31 (ac): a chave proibida é detectada só por presença (`present`): um link pendurado também é
+    /// recusado, sem tentar abri-lo.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_foreign_key_symlink_next_to_primary_id_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join(crate::pair::PRIMARY_ID_FILE),
+            StandaloneIdentity::generate().id().to_base58(),
+        )
+        .unwrap();
+        DeviceKey::generate()
+            .save_sealed(&dev_path(root), PASS, KdfParams::MIN)
+            .unwrap();
+        std::os::unix::fs::symlink("nao-existe", root.join("identity.key")).unwrap();
+        let state = files_state(root).unwrap();
+        let err = decide(&opts(None, false, true), state, true).unwrap_err();
+        assert_eq!(
+            err,
+            "este --data-dir tem identity.key e primary.id: um device pareado não guarda a mestra nem a autoridade; leve identity.key para fora"
+        );
     }
 
     /// Controle: um pareado válido (só `primary.id` + `device.key`) continua decidindo pelo estado do

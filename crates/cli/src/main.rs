@@ -3259,6 +3259,73 @@ mod tests {
         assert!(!err.to_string().contains("arquivo de senha"), "{err}");
     }
 
+    /// P31 (ac): chave proibida junto de `primary.id` também recusa em `open_keys` antes de ler o arquivo
+    /// de senha (mesmo com `--protect`, que antes motivava a orientação de chave em claro).
+    #[test]
+    fn open_keys_refuses_a_paired_directory_with_a_forbidden_key_before_reading_the_passphrase_file()
+     {
+        for name in ["identity.key", "authority.key", "authority.cert"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join(pair::PRIMARY_ID_FILE),
+                StandaloneIdentity::generate().id().to_base58(),
+            )
+            .unwrap();
+            std::fs::write(dir.path().join(name), b"conteudo").unwrap();
+            let missing_pass = dir.path().join("nao-existe.txt");
+            let args = parse(
+                &[
+                    "--data-dir",
+                    dir.path().to_str().unwrap(),
+                    "--passphrase-file",
+                    missing_pass.to_str().unwrap(),
+                    "--protect",
+                ],
+                None,
+            )
+            .unwrap();
+            let err = open_keys(&args, FAST)
+                .err()
+                .expect("chave proibida no pareado devia recusar");
+            let expected = format!(
+                "este --data-dir tem {name} e primary.id: um device pareado não guarda a mestra nem a autoridade; leve {name} para fora"
+            );
+            assert_eq!(err.to_string(), expected);
+            assert!(!err.to_string().contains("arquivo de senha"), "{err}");
+        }
+    }
+
+    /// P31 (ab)/(ac): o ramo `--serve-relay` passa pelo mesmo `files_state`/`decide` e recusa os dois
+    /// estados pareados inválidos antes de ler o arquivo de senha.
+    #[test]
+    fn the_relay_refuses_invalid_paired_directories_before_reading_the_passphrase_file() {
+        for (forbidden, expected) in [
+            (
+                None,
+                "device pareado sem device.key: restaure-o do backup ou pareie de novo num --data-dir novo (`kin pair request`)",
+            ),
+            (
+                Some("authority.key"),
+                "este --data-dir tem authority.key e primary.id: um device pareado não guarda a mestra nem a autoridade; leve authority.key para fora",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join(pair::PRIMARY_ID_FILE),
+                StandaloneIdentity::generate().id().to_base58(),
+            )
+            .unwrap();
+            if let Some(name) = forbidden {
+                std::fs::write(dir.path().join(name), b"conteudo").unwrap();
+            }
+            let missing_pass = dir.path().join("nao-existe.txt");
+            let args = key_args(dir.path(), &missing_pass, true, &[]);
+            let err = open_keys(&args, FAST).err().expect("o relay devia recusar");
+            assert_eq!(err.to_string(), expected, "forbidden={forbidden:?}");
+            assert!(!err.to_string().contains("arquivo de senha"), "{err}");
+        }
+    }
+
     /// P31 (ab): diretório pendente (request feito, certificado ainda não instalado) nomeia o comando
     /// que falta, em vez de `Crypto(NotPaired)`; o `Termination` imprime `Debug`, então `Debug` é o texto.
     #[test]
