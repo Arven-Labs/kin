@@ -429,7 +429,7 @@ pub fn accept(
     // `NotPending` que `install_certificate_at` daria depois. `metadata` segue link: link pendurado
     // também conta como ausente; erro de leitura que não é `NotFound` (ELOOP) vira erro com o caminho.
     let pending_db = dir.join("mls.sqlite");
-    match std::fs::metadata(&pending_db) {
+    match std::fs::symlink_metadata(&pending_db) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(kin_crypto::Error::NotPending.to_string());
