@@ -56,7 +56,7 @@ três comandos **offline** (sem rede e sem `Chat`, como o `kin cold`); o transpo
   sem aviso (S3).
 - ~~`accept` abre o `mls.sqlite` com `PendingDevice::open`, que cria o arquivo e um signer novo se faltar (inofensivo, sem pedido).~~ **Fechado em parte na Sessão 126 (PR #1177):** sem `mls.sqlite` (ou com link pendurado) `accept` recusa com o texto de `NotPending` depois de `DeviceKey::load_with` e antes de `open_db_key`/`PendingDevice::open`, sem criar `db.key` nem banco; `ELOOP` vira erro de leitura com o caminho. Continua aberto o `mls.sqlite` existente sem pedido (vazio ou depois de `discard_request`), que ainda passa por `open_db_key`/`PendingDevice::open` (criando `db.key` e/ou signer quando ausentes, p.ex. num `mls.sqlite` vazio; depois de `discard_request` eles já existem e são reusados) e só então recebe `NotPending`; com o arquivo ausente, `NotPending` vence erros de `open_db_key` (ex.: `db.key` presente com `--no-passphrase`).
 - Sobra de queda com o mesmo PID: o `create_new` do temporário falha com erro claro (não é apagada às cegas).
-- O caminho do pedido passa por `to_string_lossy` (S7); caminho não UTF-8 viraria outro arquivo.
+- ~~O caminho do pedido passa por `to_string_lossy` (S7); caminho não UTF-8 viraria outro arquivo.~~ **Fechado na Sessão 127 (PR #1184):** `read_pair_link` recebe `&Path` e abre o caminho direto (`File::open(source)`), sem `to_string_lossy`; `is_stdin_path` compara `as_os_str()` com `OsStr::new("-")` para só o `-` literal ser stdin (`Path::eq` igualava `-/` e `-/.`); teste com arquivo `link-\xff` e decoy `link-\u{FFFD}`. **Limite:** `std::env::args()` e `certificate: String` do parser mantêm caminho não-UTF-8 fora do binário; a prova é unitária em `read_pair_link`.
 - `IdentityId::from_base58`: a ramificação "não Ed25519" e a checagem de tamanho são defensivas e sem teste que as isole (sem chave
   secp256k1 construível aqui); sem proptest. O `/dev/zero` em `primary.id` não tem prova de vermelho (antes da correção o teste não
   terminaria).
@@ -77,5 +77,5 @@ Sem bypass do SAS, sem uso da identidade do certificado, sem panic ou alocação
 | S4: identidade não mostrada ao device novo | sugestão | **feito**: `request` e `accept` imprimem |
 | S5: ADR 0020 inexistente | sugestão | **feito**: este arquivo |
 | S6: link com quebra de linha interna | sugestão | **feito**: a mensagem diz "numa linha só" |
-| S7: `to_string_lossy` no caminho do pedido | sugestão | **pendência** (P31) |
+| S7: `to_string_lossy` no caminho do pedido | sugestão | **feito** (Sessão 127, PR #1184): `read_pair_link` recebe `&Path`; teste com caminho não-UTF-8 e decoy; limite em `std::env::args()`/`certificate: String` |
 | S8: lacunas de teste (`run`, symlink pendurado de `authority.key`, estado após senha errada) | sugestão | **pendência** (P31) |
