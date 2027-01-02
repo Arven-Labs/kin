@@ -11114,6 +11114,37 @@ mod tests {
         }
     }
 
+    /// P32 (i): o prazo agendado se espalha para os dois lados da espera base; sem jitter, ou com ele
+    /// menor que ±15% ou só para um lado, cai. É sorteio: cada lado passa dos 15% em 1 de cada 8 amostras,
+    /// então a chance de falhar no código certo é de 2 x (7/8)^200, cerca de 5 em 10^12.
+    #[tokio::test]
+    async fn the_redial_jitter_spreads_the_deadlines_both_ways() {
+        let (mut bia, _ana, ana_peer) = bia_and_raw_ana();
+        bia.redial_base = Duration::from_secs(3600);
+        bia.redial_cap = Duration::from_secs(86_400);
+
+        let waits: Vec<Duration> = (0..200)
+            .map(|_| {
+                let before = Instant::now();
+                bia.redial_next(ana_peer, 1);
+                bia.redial[&ana_peer].due.duration_since(before)
+            })
+            .collect();
+
+        let shortest = waits.iter().min().unwrap();
+        let longest = waits.iter().max().unwrap();
+        assert!(
+            *shortest < Duration::from_secs(3060) && *longest > Duration::from_secs(4140),
+            "o jitter não chega a 15% nos dois lados de 3600 s: de {shortest:?} a {longest:?}"
+        );
+        // O teto de ±20% também entra aqui: com 20 sorteios, o teste vizinho só pega um jitter um pouco
+        // mais largo por sorte. O segundo a mais cobre o tempo entre o `before` e o `now` do prazo.
+        assert!(
+            *shortest >= Duration::from_secs(2880) && *longest <= Duration::from_secs(4321),
+            "o jitter passa de 20%: de {shortest:?} a {longest:?}"
+        );
+    }
+
     /// P32:o dial falhou: agenda o próximo, com espera maior (2 falhas = o dobro da base).
     #[tokio::test]
     async fn a_failed_dial_schedules_the_next_one_with_a_longer_wait() {
