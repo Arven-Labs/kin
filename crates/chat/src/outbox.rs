@@ -963,6 +963,7 @@ impl Outbox {
                 i64::try_from(limit).unwrap_or(i64::MAX),
             ],
         )
+        .or_else(|_| Ok(Vec::new()))
     }
 
     /// Até `limit` linhas do histórico com `contact`, do mais antigo ao mais novo, depois do cursor
