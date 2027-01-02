@@ -372,8 +372,8 @@ async fn after_a_dropped_connection_the_worker_reconnects_and_resubscribes() {
 }
 
 /// A espera do laço de reconexão cresce: com o relay derrubando toda conexão antes do handshake, as bases são
-/// 50, 100 e 200 ms, então o 3º intervalo não fica abaixo de 160 ms (200 menos o jitter). Só o limite de
-/// baixo: uma máquina lenta só aumenta o intervalo.
+/// 50, 100 e 200 ms, então o 3º intervalo é de pelo menos 160 ms (200 menos o jitter); o teste exige 150,
+/// com folga para o momento do `accept`. Só o limite de baixo: uma máquina lenta só aumenta o intervalo.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relay_that_keeps_dropping_is_retried_less_and_less_often() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
