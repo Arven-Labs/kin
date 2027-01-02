@@ -953,16 +953,9 @@ impl Outbox {
         contact: &IdentityId,
         limit: usize,
     ) -> Result<Vec<HistoryEntry>, Error> {
-        self.history_lines(
-            "SELECT seq, outgoing, id, parent, sent_at_ms, text FROM (
-                 SELECT seq, outgoing, id, parent, sent_at_ms, text FROM kin_history
-                 WHERE contact = ?1 ORDER BY seq DESC LIMIT ?2)
-             ORDER BY seq",
-            params![
-                contact.public_key().encode_protobuf(),
-                i64::try_from(limit).unwrap_or(i64::MAX),
-            ],
-        )
+        let mut all = self.history(contact, None, usize::MAX)?;
+        all.drain(..all.len().saturating_sub(limit));
+        Ok(all)
     }
 
     /// Até `limit` linhas do histórico com `contact`, do mais antigo ao mais novo, depois do cursor
