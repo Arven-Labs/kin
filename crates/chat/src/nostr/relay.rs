@@ -45,7 +45,7 @@ pub(super) async fn run(
             }
         }
         // Desconectado: o que for pedido agora falha rápido (a outbox repete no próximo gatilho).
-        let (wait, next) = reconnect_pause(backoff, config.backoff_max);
+        let (next, wait) = reconnect_pause(backoff, config.backoff_max);
         backoff = next;
         let pause = sleep(wait);
         tokio::pin!(pause);
