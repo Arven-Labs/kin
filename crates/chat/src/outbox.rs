@@ -947,6 +947,16 @@ impl Outbox {
             .map_err(Error::storage)
     }
 
+    /// As últimas `limit` linhas do histórico com `contact`, do mais antigo ao mais novo.
+    pub(crate) fn history_tail(
+        &self,
+        contact: &IdentityId,
+        limit: usize,
+    ) -> Result<Vec<HistoryEntry>, Error> {
+        let _ = (contact, limit);
+        Ok(Vec::new())
+    }
+
     /// Até `limit` linhas do histórico com `contact`, do mais antigo ao mais novo, depois do cursor
     /// `after` (o `seq` da última linha já lida; `None` = do começo).
     pub(crate) fn history(
@@ -2062,6 +2072,79 @@ mod tests {
                 .unwrap()
                 .inserted
         );
+    }
+
+    fn tail_texts(outbox: &Outbox, contact: &IdentityId, limit: usize) -> Vec<String> {
+        outbox
+            .history_tail(contact, limit)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.message.text)
+            .collect()
+    }
+
+    /// P29 b: as linhas do fim, na ordem em que foram gravadas, iguais às que `history` devolve.
+    #[test]
+    fn the_history_tail_is_the_end_of_the_history_in_chronological_order() {
+        let (outbox, ana) = (Outbox::memory().unwrap(), identity());
+        let mut parent = None;
+        for n in 1..=5 {
+            let message = Message::new(format!("ana {n}"), parent);
+            parent = Some(message.id);
+            outbox.record_history(&ana, n % 2 == 0, &message).unwrap();
+        }
+        let whole = outbox.history(&ana, None, 10).unwrap();
+
+        let tail = outbox.history_tail(&ana, 2).unwrap();
+
+        assert_eq!(tail, whole[3..]);
+    }
+
+    /// P29 b: pedir mais do que há devolve tudo; pedir zero devolve nada.
+    #[test]
+    fn the_history_tail_takes_any_limit() {
+        let (outbox, ana) = (Outbox::memory().unwrap(), identity());
+        for n in 1..=3 {
+            record(&outbox, &ana, &format!("ana {n}"));
+        }
+
+        assert_eq!(tail_texts(&outbox, &ana, 10), ["ana 1", "ana 2", "ana 3"]);
+        assert_eq!(
+            tail_texts(&outbox, &ana, usize::MAX),
+            ["ana 1", "ana 2", "ana 3"]
+        );
+        assert!(tail_texts(&outbox, &ana, 0).is_empty());
+    }
+
+    /// P29 b: o fim é o da conversa pedida, mesmo com as linhas de outro contato intercaladas.
+    #[test]
+    fn the_history_tail_is_per_contact() {
+        let (outbox, ana, cleo) = (Outbox::memory().unwrap(), identity(), identity());
+        record(&outbox, &ana, "ana 1");
+        record(&outbox, &cleo, "cleo 1");
+        record(&outbox, &ana, "ana 2");
+        record(&outbox, &cleo, "cleo 2");
+
+        assert_eq!(tail_texts(&outbox, &ana, 2), ["ana 1", "ana 2"]);
+        assert_eq!(tail_texts(&outbox, &cleo, 1), ["cleo 2"]);
+        assert!(tail_texts(&outbox, &identity(), 2).is_empty());
+    }
+
+    /// P29 b: linha ilegível antes do fim não é lida, então não esconde as linhas pedidas.
+    #[test]
+    fn an_unreadable_line_before_the_tail_does_not_hide_it() {
+        let (outbox, ana) = (Outbox::memory().unwrap(), identity());
+        for n in 1..=3 {
+            record(&outbox, &ana, &format!("ana {n}"));
+        }
+        outbox
+            .conn
+            .execute("UPDATE kin_history SET id = x'00' WHERE text = 'ana 1'", [])
+            .unwrap();
+        assert!(outbox.history(&ana, None, 10).is_err(), "premissa");
+
+        assert_eq!(tail_texts(&outbox, &ana, 2), ["ana 2", "ana 3"]);
+        assert!(outbox.history_tail(&ana, 3).is_err(), "pedida, ela falha");
     }
 
     #[test]
