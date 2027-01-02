@@ -64,8 +64,8 @@ pub(super) async fn run(
 /// Quanto esperar antes de reconectar (`backoff` com jitter de ±20%, para os devices não voltarem em
 /// sincronia) e a espera base da falha seguinte (o dobro, até `max`).
 fn reconnect_pause(backoff: Duration, max: Duration) -> (Duration, Duration) {
-    let _ = max;
-    (backoff, backoff)
+    let jitter = 0.8 + rand::random::<f64>() * 0.4;
+    (backoff.mul_f64(jitter), (backoff * 2).min(max))
 }
 
 /// Publica um evento num relay do CONTATO e encerra: conecta, manda o `EVENT`, espera o `OK` (com o
