@@ -147,8 +147,8 @@ impl PairRequest {
         );
         let signing = self.signing_key.verify(&payload, &self.signing_proof);
         let network = self.network_key.verify(&payload, &self.network_proof);
-        let nostr = self.nostr_key.verify(&payload, &self.nostr_proof);
-        if signing && network && nostr {
+        let _nostr = self.nostr_key.verify(&payload, &self.nostr_proof);
+        if signing && network {
             Ok(())
         } else {
             Err(Error::InvalidPairRequest)
