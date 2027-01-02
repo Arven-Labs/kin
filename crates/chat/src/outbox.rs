@@ -960,7 +960,7 @@ impl Outbox {
              ORDER BY seq",
             params![
                 contact.public_key().encode_protobuf(),
-                i64::try_from(limit).unwrap_or(i64::MAX),
+                i64::try_from(limit).unwrap_or(0),
             ],
         )
     }
