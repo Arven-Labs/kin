@@ -181,7 +181,10 @@ impl PairRequest {
         }
         let mut cur = bytes
             .strip_prefix(MAGIC.as_slice())
-            .and_then(|rest| rest.strip_prefix(&[VERSION]))
+            .and_then(|rest| {
+                rest.strip_prefix(&[VERSION])
+                    .or_else(|| rest.strip_prefix(&[VERSION | 0x80]))
+            })
             .ok_or(Error::InvalidPairRequest)?;
         let signing_key = decode_public_key(take(&mut cur).map_err(invalid)?).map_err(invalid)?;
         let network_key = decode_public_key(take(&mut cur).map_err(invalid)?).map_err(invalid)?;
