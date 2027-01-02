@@ -3807,3 +3807,16 @@ Pedido: escolher a próxima tarefa de código segura do `PENDING.md` e começar,
 - **Não verificado:** o ganho de tempo não foi medido no SQLCipher do projeto; `cargo test` e clippy só no CI.
 - **Aprendizado:** "as últimas N" é `ORDER BY ... DESC LIMIT N` e reordenar, não paginar do começo e descartar.
 - **Próximo passo:** merge do #1196 pelo dono. Os demais itens abertos do `PENDING.md` foram lidos só em parte.
+
+### 2027-01-02 — Sessão 130: P32 (i) — o teste do jitter da rediscagem pega a ausência de jitter (1 PR, 6 mutações válidas; individual)
+
+Pedido: seguir para a próxima tarefa de código, sem plano em plan mode. **Quem usa:** ninguém de forma visível; é endurecimento de teste, não conta para o produto da vez (`anchor`).
+
+- **PR #1206** (`test/p32-i-jitter`): só o teste `the_redial_jitter_spreads_the_deadlines_both_ways` em `chat.rs`. Agenda 200 prazos pela `redial_next` e exige que o menor e o maior passem de 15% para cada lado, sem passar de 20%.
+- **É sorteio:** a chance de falhar no código certo é de cerca de 5 em 10^12 (cálculo, não medido).
+- **Sem rodada vermelha:** é caracterização e passou de primeira; a prova são as mutações.
+- **Revisão:** `adversarial-reviewer` em `ce056cf`, sem crítico nem importante. Aplicada a S1 (o teto de ±20% no teste novo), em `698f0fb`. `security-auditor` não rodou (só teste).
+- **Mutações** (#1207 a #1212, fechadas; base `698f0fb`, verde em `CI` e `Lab`): 6 de 6 como previsto, todas no passo `Tests`: jitter quase nulo, só para baixo, só para cima, ±10% e prazo sem jitter na `redial_next` derrubam só o teste novo; ±25% derruba o novo e o `the_scheduled_deadline_has_a_bounded_jitter`.
+- **Limites:** um jitter entre ±15% e ±20% passa quase sempre; um sorteio entre dois valores fixos também; o teste não cobre o teto aplicado depois do jitter; o jitter de `nostr/relay.rs` segue sem teste.
+- **Não verificado:** `cargo test` e clippy só no CI.
+- **Aprendizado:** um teste que só confere limites passa quando o efeito some; é preciso exigir também que ele exista.
