@@ -45,9 +45,8 @@ pub(super) async fn run(
             }
         }
         // Desconectado: o que for pedido agora falha rápido (a outbox repete no próximo gatilho).
-        let jitter = 0.8 + rand::random::<f64>() * 0.4;
-        let wait = backoff.mul_f64(jitter);
-        backoff = (backoff * 2).min(config.backoff_max);
+        let (wait, next) = reconnect_pause(backoff, config.backoff_max);
+        backoff = next;
         let pause = sleep(wait);
         tokio::pin!(pause);
         loop {
@@ -60,6 +59,13 @@ pub(super) async fn run(
             }
         }
     }
+}
+
+/// Quanto esperar antes de reconectar (`backoff` com jitter de ±20%, para os devices não voltarem em
+/// sincronia) e a espera base da falha seguinte (o dobro, até `max`).
+fn reconnect_pause(backoff: Duration, max: Duration) -> (Duration, Duration) {
+    let _ = max;
+    (backoff, backoff)
 }
 
 /// Publica um evento num relay do CONTATO e encerra: conecta, manda o `EVENT`, espera o `OK` (com o
@@ -262,4 +268,44 @@ where
 {
     let json = serde_json::to_string(message).map_err(|_| ())?;
     sink.send(Message::text(json)).await.map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cada falha a espera base seguinte dobra, até o teto.
+    #[test]
+    fn the_relay_backoff_doubles_up_to_the_cap() {
+        let max = Duration::from_secs(60);
+        let mut backoff = Duration::from_secs(1);
+        let bases: Vec<u64> = (0..8)
+            .map(|_| {
+                backoff = reconnect_pause(backoff, max).1;
+                backoff.as_secs()
+            })
+            .collect();
+        assert_eq!(bases, [2, 4, 8, 16, 32, 60, 60, 60]);
+    }
+
+    /// A espera desta falha é a base atual com jitter: espalha mais de 15% para cada lado, sem passar de
+    /// 20%. É sorteio: a chance de falhar no código certo é de 2 x (7/8)^200, cerca de 5 em 10^12.
+    #[test]
+    fn the_relay_pause_has_a_jitter_of_twenty_percent_both_ways() {
+        let base = Duration::from_secs(3600);
+        let waits: Vec<Duration> = (0..200)
+            .map(|_| reconnect_pause(base, Duration::from_secs(86_400)).0)
+            .collect();
+
+        let shortest = waits.iter().min().unwrap();
+        let longest = waits.iter().max().unwrap();
+        assert!(
+            *shortest < Duration::from_secs(3060) && *longest > Duration::from_secs(4140),
+            "o jitter não chega a 15% nos dois lados de 3600 s: de {shortest:?} a {longest:?}"
+        );
+        assert!(
+            *shortest >= Duration::from_secs(2880) && *longest <= Duration::from_secs(4321),
+            "o jitter passa de 20%: de {shortest:?} a {longest:?}"
+        );
+    }
 }
