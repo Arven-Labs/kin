@@ -9,7 +9,7 @@ use std::path::Path;
 
 use kin_identity::{DbKey, IdentityId, PublicKey};
 use kin_transport::{Multiaddr, PeerId};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, ToSql, params};
 
 use crate::payload::HistoryItem;
 use crate::{Error, HistoryEntry, Message, MessageId};
@@ -953,8 +953,16 @@ impl Outbox {
         contact: &IdentityId,
         limit: usize,
     ) -> Result<Vec<HistoryEntry>, Error> {
-        let _ = (contact, limit);
-        Ok(Vec::new())
+        self.history_lines(
+            "SELECT seq, outgoing, id, parent, sent_at_ms, text FROM (
+                 SELECT seq, outgoing, id, parent, sent_at_ms, text FROM kin_history
+                 WHERE contact = ?1 ORDER BY seq DESC LIMIT ?2)
+             ORDER BY seq",
+            params![
+                contact.public_key().encode_protobuf(),
+                i64::try_from(limit).unwrap_or(i64::MAX),
+            ],
+        )
     }
 
     /// Até `limit` linhas do histórico com `contact`, do mais antigo ao mais novo, depois do cursor
@@ -965,31 +973,32 @@ impl Outbox {
         after: Option<u64>,
         limit: usize,
     ) -> Result<Vec<HistoryEntry>, Error> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT seq, outgoing, id, parent, sent_at_ms, text FROM kin_history
-                 WHERE contact = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
-            )
-            .map_err(Error::storage)?;
+        self.history_lines(
+            "SELECT seq, outgoing, id, parent, sent_at_ms, text FROM kin_history
+             WHERE contact = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+            params![
+                contact.public_key().encode_protobuf(),
+                after.map_or(0, |seq| seq as i64),
+                i64::try_from(limit).unwrap_or(i64::MAX),
+            ],
+        )
+    }
+
+    /// Lê as linhas de uma consulta a `kin_history` com as colunas
+    /// `seq, outgoing, id, parent, sent_at_ms, text`.
+    fn history_lines(&self, sql: &str, params: &[&dyn ToSql]) -> Result<Vec<HistoryEntry>, Error> {
+        let mut stmt = self.conn.prepare(sql).map_err(Error::storage)?;
         let rows = stmt
-            .query_map(
-                params![
-                    contact.public_key().encode_protobuf(),
-                    after.map_or(0, |seq| seq as i64),
-                    i64::try_from(limit).unwrap_or(i64::MAX),
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, bool>(1)?,
-                        row.get::<_, Vec<u8>>(2)?,
-                        row.get::<_, Option<Vec<u8>>>(3)?,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, String>(5)?,
-                    ))
-                },
-            )
+            .query_map(params, |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Option<Vec<u8>>>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })
             .map_err(Error::storage)?;
         let mut out = Vec::new();
         for row in rows {
