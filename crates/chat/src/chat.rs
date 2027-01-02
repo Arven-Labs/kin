@@ -11137,6 +11137,12 @@ mod tests {
             *shortest < Duration::from_secs(3060) && *longest > Duration::from_secs(4140),
             "o jitter não chega a 15% nos dois lados de 3600 s: de {shortest:?} a {longest:?}"
         );
+        // O teto de ±20% também entra aqui: com 20 sorteios, o teste vizinho só pega um jitter um pouco
+        // mais largo por sorte. O segundo a mais cobre o tempo entre o `before` e o `now` do prazo.
+        assert!(
+            *shortest >= Duration::from_secs(2880) && *longest <= Duration::from_secs(4321),
+            "o jitter passa de 20%: de {shortest:?} a {longest:?}"
+        );
     }
 
     /// P32:o dial falhou: agenda o próximo, com espera maior (2 falhas = o dobro da base).
