@@ -1392,7 +1392,7 @@ fn history(chat: &Chat, rest: &str, current: Option<PeerId>, met: &[(PeerId, Ide
             return;
         }
     };
-    let last = match chat.history_tail(&identity, n) {
+    let last = match chat.history_tail(&identity, n.max(DEFAULT_HISTORY)) {
         Ok(entries) => entries,
         Err(e) => {
             println!("(não consegui ler o histórico: {e})");
