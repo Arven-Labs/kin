@@ -1337,8 +1337,6 @@ fn should_hint_trust(peer_identity: &IdentityId, own: &IdentityId) -> bool {
 /// Quantas linhas o `/history` mostra sem `N`, e o teto de `N`.
 const DEFAULT_HISTORY: usize = 20;
 const MAX_HISTORY: usize = 200;
-/// Linhas lidas por vez de `Chat::history` (a API pagina do mais antigo ao mais novo).
-const HISTORY_PAGE: usize = 256;
 
 /// Argumentos do `/history`: `[prefixo] [N]`. Um único argumento só de dígitos é `N`; para usar um
 /// prefixo que seja só dígitos, passe também o `N`. `N` acima de `MAX_HISTORY` vira o teto; `N = 0`
@@ -1374,15 +1372,7 @@ fn format_entry(entry: &HistoryEntry) -> String {
     }
 }
 
-/// As últimas `n` linhas, na ordem original.
-fn tail(mut entries: Vec<HistoryEntry>, n: usize) -> Vec<HistoryEntry> {
-    let skip = entries.len().saturating_sub(n);
-    entries.drain(..skip);
-    entries
-}
-
-/// `/history`: as últimas linhas da conversa com a identidade escolhida (como em `/trust`). Lê o
-/// histórico inteiro por cursor, mantendo só a cauda, porque a API pagina do começo.
+/// `/history`: as últimas linhas da conversa com a identidade escolhida (como em `/trust`).
 fn history(chat: &Chat, rest: &str, current: Option<PeerId>, met: &[(PeerId, IdentityId)]) {
     let (prefix, n) = match parse_history_args(rest) {
         Ok(parsed) => parsed,
@@ -1402,23 +1392,13 @@ fn history(chat: &Chat, rest: &str, current: Option<PeerId>, met: &[(PeerId, Ide
             return;
         }
     };
-    let mut last = Vec::new();
-    let mut after = None;
-    loop {
-        let page = match chat.history(&identity, after, HISTORY_PAGE) {
-            Ok(page) => page,
-            Err(e) => {
-                println!("(não consegui ler o histórico: {e})");
-                return;
-            }
-        };
-        let Some(newest) = page.last().map(|entry| entry.seq) else {
-            break;
-        };
-        after = Some(newest);
-        last.extend(page);
-        last = tail(last, n);
-    }
+    let last = match chat.history_tail(&identity, n) {
+        Ok(entries) => entries,
+        Err(e) => {
+            println!("(não consegui ler o histórico: {e})");
+            return;
+        }
+    };
     println!(
         "(histórico com {}: {} linhas)",
         identity.to_base58(),
@@ -2469,24 +2449,6 @@ mod tests {
             format_entry(&entry(4, true, 0xef, Some(0xcd), "ok")),
             "[efefefef] você ↳ cdcdcdcd: ok"
         );
-    }
-
-    #[test]
-    fn tail_keeps_the_last_n_in_the_original_order() {
-        let all: Vec<_> = (1..=5)
-            .map(|i| entry(i, true, i as u8, None, "x"))
-            .collect();
-        let last: Vec<u64> = tail(all, 2).iter().map(|e| e.seq).collect();
-        assert_eq!(last, vec![4, 5]);
-    }
-
-    #[test]
-    fn tail_of_a_short_or_empty_history_returns_all_of_it() {
-        let all: Vec<_> = (1..=3)
-            .map(|i| entry(i, true, i as u8, None, "x"))
-            .collect();
-        assert_eq!(tail(all, 10).len(), 3);
-        assert!(tail(Vec::new(), 10).is_empty());
     }
 
     #[test]

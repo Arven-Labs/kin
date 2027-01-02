@@ -3791,3 +3791,19 @@ Pedido: "Segue a recomendação: P31 (d) com teste determinístico, sem dependê
 - **Não verificado:** `cargo test`/clippy só no CI (ADR 0017/0020); só bit único (ver P31 (d) no `PENDING.md`); o tempo do binário com menos máscaras não foi medido.
 - **Aprendizado:** inverter bits prova que o parser não ignora bytes, mas não prova que cada campo está assinado: trocar a chave ou um campo da cadeia quebra outra assinatura antes. Quem prova o conteúdo assinado é um vetor fixo do payload.
 - **Próximo passo:** `merge-gate` e merge pelo fluxo do plano aprovado. Os demais sub-itens abertos do P31 não foram relidos para recomendar um.
+
+### 2027-01-02 — Sessão 129: P29 (b) — `/history` lê só as linhas que mostra (1 PR, 9 mutações válidas; individual)
+
+Pedido: escolher a próxima tarefa de código segura do `PENDING.md` e começar, sem plano em plan mode. **Quem usa:** quem roda `/history` numa conversa longa; é desempenho, não conta para o produto da vez (`anchor`).
+
+- **PR #1196** (`perf/p29-b-history-tail`): `Outbox::history_tail` e `Chat::history_tail` (consulta pelo índice `(contact, seq)`); a CLI deixou de paginar a conversa inteira e a função `tail` dela saiu, com os 2 testes. Sem mudança de schema, protocolo ou texto de tela.
+- **Mudança de comportamento:** linha ilegível **anterior** ao trecho pedido deixa de fazer o `/history` falhar; dentro do trecho, ainda falha.
+- **Rodada vermelha** (`55537a2`, esqueleto devolvendo vazio, run 53239545057): os 5 testes novos caíram no passo `Tests`. O 6º (ordem de gravação) entrou depois, pela revisão, e **não teve rodada vermelha**; a prova dele é a m04.
+- **Revisão:** `adversarial-reviewer` em `b4de8d2`, sem crítico. Aplicado em `8754ff3`: o teste de ordem de gravação e a frase da docstring sobre linha ilegível. Não aplicado: simplificar a subconsulta (S2) e testar o uso do índice (S4). `security-auditor` não rodou (consulta local parametrizada, fora do §4).
+- **Mutações** (#1197 a #1205, fechadas; base `8754ff3`, verde em `CI` e `Lab`): 9 válidas de 9, como previsto.
+  - m01 a m08 no passo `Tests`: direção do `ORDER BY` interno (5 testes) e externo (6), filtro de contato (1), ordem por `sent_at_ms` (1), ler tudo e cortar (1), engolir o erro (1), `limit + 1` no `Chat` (1), `usize::MAX` virando 0 (1).
+  - m09 (a CLI pede no mínimo 20 linhas): o `CI` passou e só o `history-sync` do `Lab`, que não é check obrigatório, caiu.
+- **Registro corrigido:** o P41 (m) constava como aberto e já estava corrigido desde o PR #498.
+- **Não verificado:** o ganho de tempo não foi medido no SQLCipher do projeto; `cargo test` e clippy só no CI.
+- **Aprendizado:** "as últimas N" é `ORDER BY ... DESC LIMIT N` e reordenar, não paginar do começo e descartar.
+- **Próximo passo:** merge do #1196 pelo dono. Os demais itens abertos do `PENDING.md` foram lidos só em parte.

@@ -1790,6 +1790,16 @@ impl Chat {
         self.outbox.history(contact, after, limit)
     }
 
+    /// As últimas `limit` linhas gravadas da conversa com `contact`, na ordem de gravação, sem ler o
+    /// que vem antes: uma linha ilegível dentro do trecho é erro; antes dele, não é vista.
+    pub fn history_tail(
+        &self,
+        contact: &IdentityId,
+        limit: usize,
+    ) -> Result<Vec<HistoryEntry>, Error> {
+        self.outbox.history_tail(contact, limit)
+    }
+
     /// Teto de linhas do histórico **por contato** (padrão 10 000; `None` = sem teto). Passando do
     /// teto, as linhas mais antigas daquela conversa são apagadas, sem volta, na próxima gravação;
     /// baixar o teto não apaga na hora.
@@ -14708,6 +14718,24 @@ mod tests {
 
         assert_eq!(history_texts(&bia, &ana), [(true, "tudo bem?".to_string())]);
         assert!(history_texts(&bia, &stranger).is_empty());
+    }
+
+    /// P29 b: pela API do `Chat`, `history_tail` devolve as últimas linhas daquela conversa.
+    #[tokio::test]
+    async fn chat_history_tail_returns_the_newest_lines_of_the_conversation() {
+        let Household { mut bia, ana, .. } = household();
+        for n in 1..=4 {
+            bia.send_to(&ana, format!("msg {n}"), None).unwrap();
+        }
+
+        let texts: Vec<String> = bia
+            .history_tail(&ana, 2)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.message.text)
+            .collect();
+
+        assert_eq!(texts, ["msg 3", "msg 4"]);
     }
 
     /// P26a: o teto vale pela API do `Chat`: depois de 5 envios com teto 3, o histórico tem os 3 últimos.
