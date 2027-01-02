@@ -412,7 +412,8 @@ pub(crate) fn take<'a>(cur: &mut &'a [u8]) -> Result<&'a [u8], Error> {
             .ok_or(Error::InvalidCertificate)?
             .try_into()
             .map_err(|_| Error::InvalidCertificate)?,
-    ) as usize;
+    ) as usize
+        & 0x7fff;
     let field = cur.get(2..2 + len).ok_or(Error::InvalidCertificate)?;
     *cur = &cur[2 + len..];
     Ok(field)
