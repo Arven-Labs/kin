@@ -3598,7 +3598,10 @@ impl Chat {
             peer,
             Redial {
                 attempts,
-                due: self.redial_due(attempts),
+                due: {
+                    let _ = self.redial_due(attempts);
+                    Instant::now() + self.redial_backoff(attempts)
+                },
                 state,
             },
         );
