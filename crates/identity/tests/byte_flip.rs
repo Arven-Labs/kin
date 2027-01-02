@@ -1,9 +1,16 @@
-//! P31 (d): nos formatos assinados, trocar **um bit de qualquer byte** tem de fazer a leitura ou a
-//! verificação recusar. Um campo lido mas fora da assinatura (ou um byte que o parser ignora) aparece
-//! aqui. Não cobre inserir nem remover bytes (codificação não canônica) nem trocar vários de uma vez.
+//! P31 (d): nos formatos assinados do `kin-identity`, trocar **um bit de qualquer byte** tem de fazer
+//! a leitura ou a verificação recusar. Um byte que o parser lê e que nem a assinatura nem outra
+//! checagem cobre aparece aqui.
 //!
-//! Os segredos locais sem assinatura (chaves de device, mestra e de autoridade) ficam de fora: um bit
-//! trocado ali dá outra chave válida.
+//! **Não prova que cada campo está nos bytes assinados.** A chave que verifica e os campos do `KAUT`
+//! embutido são recusados pela própria assinatura ou pela cadeia, assinados de novo ou não; isso é dos
+//! vetores de `format_vectors.rs` e dos testes `rewrapping_*`. Na prova de frescor, boa parte dos bits
+//! das datas cai na janela de validade antes da assinatura.
+//!
+//! Fora: inserir ou remover bytes (codificação não canônica), trocar vários bits de uma vez, o link de
+//! convite (assinado, testado no `kin-chat`) e os arquivos de chave, que não são formatos assinados.
+//!
+//! As posições são todas; as chaves são sorteadas a cada execução, e a falha imprime a amostra.
 
 use kin_identity::{
     AuthorityCertificate, AuthorityIdentity, AuthorityKey, DeviceCertificate, DeviceKey,
@@ -27,8 +34,12 @@ fn assert_every_bit_flip_is_refused(bytes: &[u8], accepts: impl Fn(&[u8]) -> boo
 
     assert!(
         accepted.is_empty(),
-        "bits aceitos (byte, bit) em {} bytes: {accepted:?}",
-        bytes.len()
+        "bits aceitos (byte, bit) em {} bytes: {accepted:?}\namostra: {}",
+        bytes.len(),
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
     );
 }
 
