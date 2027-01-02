@@ -1797,7 +1797,7 @@ impl Chat {
         contact: &IdentityId,
         limit: usize,
     ) -> Result<Vec<HistoryEntry>, Error> {
-        self.outbox.history_tail(contact, limit)
+        self.outbox.history_tail(contact, limit.saturating_add(1))
     }
 
     /// Teto de linhas do histórico **por contato** (padrão 10 000; `None` = sem teto). Passando do
