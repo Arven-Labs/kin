@@ -956,8 +956,8 @@ impl Outbox {
         self.history_lines(
             "SELECT seq, outgoing, id, parent, sent_at_ms, text FROM (
                  SELECT seq, outgoing, id, parent, sent_at_ms, text FROM kin_history
-                 WHERE contact = ?1 ORDER BY seq DESC LIMIT ?2)
-             ORDER BY seq",
+                 WHERE contact = ?1 ORDER BY sent_at_ms DESC, seq DESC LIMIT ?2)
+             ORDER BY sent_at_ms, seq",
             params![
                 contact.public_key().encode_protobuf(),
                 i64::try_from(limit).unwrap_or(i64::MAX),
