@@ -371,6 +371,34 @@ async fn after_a_dropped_connection_the_worker_reconnects_and_resubscribes() {
     assert!(relay.reqs().len() >= 2, "devia ter reassinado");
 }
 
+/// A espera do laço de reconexão cresce: com o relay derrubando toda conexão antes do handshake, as bases são
+/// 50, 100 e 200 ms, então o 3º intervalo não fica abaixo de 160 ms (200 menos o jitter). Só o limite de
+/// baixo: uma máquina lenta só aumenta o intervalo.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_that_keeps_dropping_is_retried_less_and_less_often() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let bia = DeviceKey::generate();
+    let mut mb = mailbox(&bia, &[url]);
+    let _rx = attach(&mut mb);
+
+    let mut accepted = Vec::new();
+    for _ in 0..4 {
+        let (socket, _) = timeout(WAIT, listener.accept())
+            .await
+            .expect("o worker parou de tentar")
+            .unwrap();
+        accepted.push(Instant::now());
+        drop(socket);
+    }
+
+    let third = accepted[3] - accepted[2];
+    assert!(
+        third >= Duration::from_millis(150),
+        "o 3º intervalo não cresceu: {third:?} (instantes: {accepted:?})"
+    );
+}
+
 // 13
 #[tokio::test(flavor = "multi_thread")]
 async fn the_subscription_asks_for_the_last_ten_days() {

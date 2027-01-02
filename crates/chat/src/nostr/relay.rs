@@ -289,23 +289,25 @@ mod tests {
     }
 
     /// A espera desta falha é a base atual com jitter: espalha mais de 15% para cada lado, sem passar de
-    /// 20%. É sorteio: a chance de falhar no código certo é de 2 x (7/8)^200, cerca de 5 em 10^12.
+    /// 20%, inclusive quando a base já está no teto (senão metade dos devices voltaria junta). É sorteio: a
+    /// chance de falhar no código certo é de cerca de 1 em 10^11.
     #[test]
     fn the_relay_pause_has_a_jitter_of_twenty_percent_both_ways() {
         let base = Duration::from_secs(3600);
-        let waits: Vec<Duration> = (0..200)
-            .map(|_| reconnect_pause(base, Duration::from_secs(86_400)).0)
-            .collect();
+        let mut problems = Vec::new();
 
-        let shortest = waits.iter().min().unwrap();
-        let longest = waits.iter().max().unwrap();
-        assert!(
-            *shortest < Duration::from_secs(3060) && *longest > Duration::from_secs(4140),
-            "o jitter não chega a 15% nos dois lados de 3600 s: de {shortest:?} a {longest:?}"
-        );
-        assert!(
-            *shortest >= Duration::from_secs(2880) && *longest <= Duration::from_secs(4321),
-            "o jitter passa de 20%: de {shortest:?} a {longest:?}"
-        );
+        for max in [Duration::from_secs(86_400), base] {
+            let waits: Vec<Duration> = (0..200).map(|_| reconnect_pause(base, max).0).collect();
+            let shortest = waits.iter().min().unwrap();
+            let longest = waits.iter().max().unwrap();
+            let spreads =
+                *shortest < Duration::from_secs(3060) && *longest > Duration::from_secs(4140);
+            let bounded =
+                *shortest >= Duration::from_secs(2880) && *longest <= Duration::from_secs(4321);
+            if !spreads || !bounded {
+                problems.push(format!("teto {max:?}: de {shortest:?} a {longest:?}"));
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
     }
 }
