@@ -350,6 +350,7 @@ impl DeviceCertificate {
             Some(rest) => {
                 cur = rest
                     .strip_prefix(&[V4_VERSION])
+                    .or_else(|| rest.strip_prefix(&[V4_VERSION | 0x80]))
                     .ok_or(Error::InvalidCertificate)?;
                 let authority = AuthorityCertificate::from_bytes(take(&mut cur)?)
                     .map_err(|_| Error::InvalidCertificate)?;
