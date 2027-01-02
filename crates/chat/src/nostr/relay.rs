@@ -65,7 +65,7 @@ pub(super) async fn run(
 /// sincronia) e a espera base da falha seguinte (o dobro, até `max`).
 fn reconnect_pause(backoff: Duration, max: Duration) -> (Duration, Duration) {
     let jitter = 0.8 + rand::random::<f64>() * 0.4;
-    (backoff.mul_f64(jitter), (backoff * 2).min(max))
+    (backoff.mul_f64(jitter).min(max), (backoff * 2).min(max))
 }
 
 /// Publica um evento num relay do CONTATO e encerra: conecta, manda o `EVENT`, espera o `OK` (com o
