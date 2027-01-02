@@ -3547,7 +3547,7 @@ impl Chat {
     /// Prazo da rediscagem depois de `attempts` tentativas: a espera com jitter de ±20%, para dois peers
     /// que se rediscam não ficarem em sincronia.
     fn redial_due(&self, attempts: u32) -> Instant {
-        let jitter = 0.8 + rand::random::<f64>() * 0.4;
+        let jitter = 1.0 + rand::random::<f64>() * 0.2;
         Instant::now() + self.redial_backoff(attempts).mul_f64(jitter)
     }
 
