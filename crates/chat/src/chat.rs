@@ -1790,8 +1790,8 @@ impl Chat {
         self.outbox.history(contact, after, limit)
     }
 
-    /// As últimas `limit` linhas da conversa com `contact`, do mais antigo ao mais novo, sem ler o
-    /// que vem antes.
+    /// As últimas `limit` linhas gravadas da conversa com `contact`, na ordem de gravação, sem ler o
+    /// que vem antes: uma linha ilegível dentro do trecho é erro; antes dele, não é vista.
     pub fn history_tail(
         &self,
         contact: &IdentityId,

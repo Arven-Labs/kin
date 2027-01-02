@@ -947,7 +947,7 @@ impl Outbox {
             .map_err(Error::storage)
     }
 
-    /// As últimas `limit` linhas do histórico com `contact`, do mais antigo ao mais novo.
+    /// As últimas `limit` linhas gravadas do histórico com `contact`, na ordem de gravação.
     pub(crate) fn history_tail(
         &self,
         contact: &IdentityId,
@@ -2107,6 +2107,20 @@ mod tests {
         let tail = outbox.history_tail(&ana, 2).unwrap();
 
         assert_eq!(tail, whole[3..]);
+    }
+
+    /// P29 b: o fim é o das últimas gravadas, mesmo que a hora da mensagem seja anterior (um irmão
+    /// sincroniza linhas antigas depois das novas).
+    #[test]
+    fn the_history_tail_follows_the_recording_order_not_the_message_time() {
+        let (outbox, ana) = (Outbox::memory().unwrap(), identity());
+        for (text, sent_at_ms) in [("nova", 3_000), ("meio", 2_000), ("velha", 1_000)] {
+            let mut message = Message::new(text.into(), None);
+            message.sent_at_ms = sent_at_ms;
+            outbox.record_history(&ana, false, &message).unwrap();
+        }
+
+        assert_eq!(tail_texts(&outbox, &ana, 2), ["meio", "velha"]);
     }
 
     /// P29 b: pedir mais do que há devolve tudo; pedir zero devolve nada.
